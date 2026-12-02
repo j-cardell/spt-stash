@@ -78,10 +78,21 @@ class ModInstallerThread(QThread):
         self.archive_path = Path(archive_path)
         self.mod_info = mod_info
         self.excluded_files = set(excluded_files) if excluded_files else set()
+        self._staged_parts = []
+
+    def _share_version_between_parts(self):
+        """A client+server archive is one mod: give parts with no detectable version the version a sibling has."""
+        metas = [(p, load_mod_meta(p) or {}) for p in self._staged_parts]
+        known = next((m["version"] for _, m in metas if m.get("version")), "")
+        for p, m in metas:
+            if known and not m.get("version"):
+                m["version"] = known
+                save_mod_meta(p, m)
 
     def _save_staged_metadata(self, target_staged):
         if not target_staged.is_dir():
             return
+        self._staged_parts.append(target_staged)
         meta = self.mod_info
         if not meta:
             # What the archive actually is: the plugin's own version, else the file name; never the catalog's latest.
@@ -192,6 +203,9 @@ class ModInstallerThread(QThread):
 
                     create_relative_symlink(target_staged, target_live_dir / item.name)
                     self._save_staged_metadata(target_staged)
+
+            if not self.mod_info:
+                self._share_version_between_parts()
 
             if temp_extract.exists():
                 shutil.rmtree(temp_extract)

@@ -352,6 +352,7 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual(detect_version(d, "Pappy-Thing-1.2.1"), "1.2.1")  # falls back to the name
             self.assertEqual(detect_version(d, "Thing"), "")  # genuinely unknown
         self.assertEqual(guess_version("Pappy-TacticalSelector-1.2.1.zip"), "1.2.1")
+        self.assertEqual(guess_version("SAIN.4.5.1"), "4.5.1")  # dot-separated, as in SAIN.4.5.1.zip
         self.assertFalse(version.is_version_newer("1.8.0", "1.8.0.0"))  # same version
         self.assertTrue(version.is_version_newer("1.8.1", "1.8.0.0"))
 

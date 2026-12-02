@@ -37,7 +37,7 @@ def bepinplugin_version(dll):
 
 def guess_version(name):
     """Version from a name like 'AmandsSense-3.1.0' or 'Pappy-TacticalSelector-1.2.1.zip'; '' if none."""
-    m = re.search(r"(?<![\w.])v?(\d+(?:\.\d+)+)", name)
+    m = re.search(r"(?<!\d)v?(\d+(?:\.\d+)+)", name)
     return m.group(1) if m else ""
 
 

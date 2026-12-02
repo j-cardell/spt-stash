@@ -358,6 +358,14 @@ def load_installed_mods(self):
     mods = []
     for key in sorted(list(mods_map.keys())):
         m = mods_map[key]
+        # Client + server halves of one mod share a version; a half that can't read its own borrows its sibling's.
+        parts = [it[0] for it in m["client_items"] + m["server_items"]]
+        metas = [(p, load_mod_meta(p) or {}) for p in parts]
+        known = next((mm["version"] for _, mm in metas if mm.get("version")), "")
+        for p, mm in metas:
+            if known and not mm.get("version"):
+                mm["version"] = known
+                save_mod_meta(p, mm)
         c_on = any(p[2] for p in m["client_items"]) if m["has_client"] else False
         s_on = any(p[2] for p in m["server_items"]) if m["has_server"] else False
 
