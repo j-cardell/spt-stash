@@ -99,7 +99,7 @@ def setup_presets_tab(self):
     bot_p_layout = QHBoxLayout()
     bot_p_layout.setSpacing(8)
 
-    self.btn_apply_preset = QPushButton(" Apply Preset to Game")
+    self.btn_apply_preset = QPushButton("Apply Preset to Game")
     self.btn_apply_preset.setProperty("role", "success")
     self.btn_apply_preset.setProperty("size", "lg")
     self.btn_apply_preset.clicked.connect(self.apply_selected_preset)
@@ -477,12 +477,12 @@ def apply_selected_preset(self):
     self.load_installed_mods()
     self.on_preset_selected()
     if hasattr(self, "toast"):
-        self.toast.success(f" Applied preset '{preset_name}' ({enabled_count} mods enabled)")
+        self.toast.success(f"Applied preset '{preset_name}' ({enabled_count} mods enabled)")
     else:
         QMessageBox.information(
             self,
             "Preset Applied",
-            f" Preset <b>{preset_name}</b> applied successfully!<br><br>"
+            f"Preset <b>{preset_name}</b> applied successfully!<br><br>"
             f"<b>{enabled_count} mod component(s)</b> enabled in live game.",
         )
 
@@ -507,7 +507,7 @@ def export_selected_preset(self):
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(html_out)
         if hasattr(self, "toast"):
-            self.toast.success(f" Exported preset manifest to {Path(file_path).name}")
+            self.toast.success(f"Exported preset manifest to {Path(file_path).name}")
         else:
             QMessageBox.information(self, "Export Complete", f"Preset manifest exported to:\n\n{file_path}")
     except Exception as e:
@@ -548,7 +548,7 @@ def import_preset_file(self):
 
         self.load_presets_list()
         if hasattr(self, "toast"):
-            self.toast.success(f" Imported preset '{name}'")
+            self.toast.success(f"Imported preset '{name}'")
         else:
             QMessageBox.information(self, "Preset Imported", f"Preset <b>{name}</b> imported successfully!")
     except Exception as e:
@@ -574,7 +574,7 @@ def delete_selected_preset(self):
             Path(file_path).unlink()
             self.load_presets_list()
             if hasattr(self, "toast"):
-                self.toast.error(f" Deleted preset '{name}'")
+                self.toast.error(f"Deleted preset '{name}'")
             else:
                 QMessageBox.information(self, "Preset Deleted", f"Preset <b>{name}</b> was deleted.")
         except Exception as e:
@@ -625,7 +625,7 @@ def export_stash_manifest(self):
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(html_out)
         if hasattr(self, "toast"):
-            self.toast.success(f" Exported manifest to {Path(file_path).name}")
+            self.toast.success(f"Exported manifest to {Path(file_path).name}")
         else:
             QMessageBox.information(self, "Export Complete", f"Stash manifest exported to:\n\n{file_path}")
     except Exception as e:

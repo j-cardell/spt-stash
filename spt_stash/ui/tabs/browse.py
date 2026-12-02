@@ -119,10 +119,6 @@ def setup_browse_tab(self):
     action_layout.addWidget(self.lbl_detail_title)
     action_layout.addStretch()
 
-    self.lbl_detail_size = QLabel("")
-    self.lbl_detail_size.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
-    action_layout.addWidget(self.lbl_detail_size)
-
     self.btn_download_mod = QPushButton("Install")
     self.btn_download_mod.setIcon(QIcon(_nav_pixmap("install", size=14, color=BG)))
     self.btn_download_mod.setIconSize(QSize(14, 14))
@@ -348,7 +344,6 @@ def on_remote_mod_selected(self):
         self.btn_download_mod.setEnabled(False)
         self.detail_action_card.setVisible(False)
         self.lbl_detail_title.setText("No mod selected")
-        self.lbl_detail_size.setText("")
         self.web_detail.setHtml(f"""
         <div style='color:{TEXT_MUTED}; text-align:center; padding:48px 24px; font-size:14px;'>
             <div style='color:{TEXT}; font-weight:600; margin-bottom:8px;'>No mod selected</div>
@@ -431,7 +426,7 @@ def start_mod_download(self):
         self.load_installed_mods()
         self.list_remote.viewport().update()
         self.on_remote_mod_selected()
-        QMessageBox.information(self, "Mod Enabled", f" <b>{mod['title']}</b> is now enabled in your game!")
+        QMessageBox.information(self, "Mod Enabled", f"<b>{mod['title']}</b> is now enabled in your game!")
         return
 
     if "dependencies" not in mod or mod["dependencies"] is None or not mod["dependencies"]:

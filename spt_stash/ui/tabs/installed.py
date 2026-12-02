@@ -677,9 +677,9 @@ def bulk_enable_selected(self):
 
     self.load_installed_mods()
     if hasattr(self, "toast"):
-        self.toast.success(f" Enabled {enabled_count} mod package(s)!")
+        self.toast.success(f"Enabled {enabled_count} mod package(s)!")
     else:
-        QMessageBox.information(self, "Bulk Enable Complete", f" Enabled <b>{enabled_count}</b> mod package(s)!")
+        QMessageBox.information(self, "Bulk Enable Complete", f"Enabled <b>{enabled_count}</b> mod package(s)!")
 
 
 def bulk_disable_selected(self):
@@ -727,9 +727,9 @@ def bulk_delete_selected(self):
         self.selected_mod_keys = set()
         self.load_installed_mods()
         if hasattr(self, "toast"):
-            self.toast.error(f" Deleted {len(selected)} mod package(s)!")
+            self.toast.error(f"Deleted {len(selected)} mod package(s)!")
         else:
-            QMessageBox.information(self, "Bulk Delete Complete", f" Deleted <b>{len(selected)}</b> mod package(s)!")
+            QMessageBox.information(self, "Bulk Delete Complete", f"Deleted <b>{len(selected)}</b> mod package(s)!")
 
 
 def open_author_profile(self, mod):
@@ -935,8 +935,8 @@ def show_installed_table_context_menu(self, pos):
         QMenu::separator {{ height: 1px; background-color: {BORDER}; margin: 4px 0px; }}
     """)
 
-    act_open_folder = menu.addAction(" Open Folder in File Manager")
-    act_open_web = menu.addAction(" Open Web Page on sp-mod.com")
+    act_open_folder = menu.addAction("Open Folder in File Manager")
+    act_open_web = menu.addAction("Open Web Page on sp-mod.com")
 
     meta = load_mod_meta(mod["staged_path"]) or {}
     author_str = meta.get("author")
@@ -947,21 +947,21 @@ def show_installed_table_context_menu(self, pos):
 
     act_author_search = None
     if author_str and author_str != "Community":
-        act_author_search = menu.addAction(f" Open {author_str}'s Profile on sp-mod.com")
+        act_author_search = menu.addAction(f"Open {author_str}'s Profile on sp-mod.com")
 
     menu.addSeparator()
 
     is_disabled = mod.get("disabled", False)
-    act_toggle = menu.addAction(" Enable Mod" if is_disabled else " Disable Mod")
-    act_check_upd = menu.addAction(" Check for Updates")
+    act_toggle = menu.addAction("Enable Mod" if is_disabled else "Disable Mod")
+    act_check_upd = menu.addAction("Check for Updates")
     tracked = mod.get("track_updates", True)
-    act_track = menu.addAction(" Stop Checking This Mod for Updates" if tracked else " Check This Mod for Updates Again")
+    act_track = menu.addAction("Stop Checking This Mod for Updates" if tracked else "Check This Mod for Updates Again")
     menu.addSeparator()
 
-    act_copy_path = menu.addAction(" Copy Path to Clipboard")
+    act_copy_path = menu.addAction("Copy Path to Clipboard")
     menu.addSeparator()
 
-    act_delete = menu.addAction(" Delete Mod Package")
+    act_delete = menu.addAction("Delete Mod Package")
 
     global_pos = self.table_mods.viewport().mapToGlobal(pos)
     action = menu.exec(global_pos)
@@ -985,9 +985,9 @@ def show_installed_table_context_menu(self, pos):
         if staged_p:
             QApplication.clipboard().setText(str(staged_p))
             if hasattr(self, "toast"):
-                self.toast.info(" Path copied to clipboard")
+                self.toast.info("Path copied to clipboard")
             else:
-                QMessageBox.information(self, "Copied Path", f" Path copied to clipboard:\n\n{staged_p}")
+                QMessageBox.information(self, "Copied Path", f"Path copied to clipboard:\n\n{staged_p}")
     elif action == act_delete:
         self.delete_mod(mod)
 
@@ -1095,7 +1095,7 @@ def check_installed_mod_updates(self, *args):
     reply = QMessageBox.question(
         self,
         "Mod Updates Available",
-        f" <b>{len(updates)} mod update(s) available</b>:\n\n"
+        f"<b>{len(updates)} mod update(s) available</b>:\n\n"
         f"{upd_list}{extra}{skipped_note}\n\n"
         f"Would you like to download and install all available updates now?",
         QMessageBox.Yes | QMessageBox.No,
@@ -1184,7 +1184,7 @@ def toggle_mod(self, mod):
                 create_relative_symlink(item, live_link)
 
             if hasattr(self, "toast"):
-                self.toast.success(f" Enabled {mod['name']}")
+                self.toast.success(f"Enabled {mod['name']}")
         else:
             client_items = mod.get("client_items", [])
             server_items = mod.get("server_items", [])
@@ -1212,7 +1212,7 @@ def audit_installed_dependencies(self):
         return
 
     progress = QProgressDialog(
-        " Auditing dependencies for installed mods...", "Cancel", 0, len(self.all_installed_mods), self
+        "Auditing dependencies for installed mods...", "Cancel", 0, len(self.all_installed_mods), self
     )
     progress.setWindowModality(Qt.WindowModal)
     progress.show()
@@ -1223,7 +1223,7 @@ def audit_installed_dependencies(self):
         if progress.wasCanceled():
             break
         progress.setValue(i)
-        progress.setLabelText(f" Auditing ({i + 1}/{len(self.all_installed_mods)}): {mod['name']}...")
+        progress.setLabelText(f"Auditing ({i + 1}/{len(self.all_installed_mods)}): {mod['name']}...")
         QApplication.processEvents()
 
         matched = next(
@@ -1245,10 +1245,10 @@ def audit_installed_dependencies(self):
 
     if not issues:
         if hasattr(self, "toast"):
-            self.toast.success(" All dependencies satisfied!")
+            self.toast.success("All dependencies satisfied!")
         else:
             QMessageBox.information(
-                self, "Audit Complete", " All installed mods have their required dependencies installed and enabled!"
+                self, "Audit Complete", "All installed mods have their required dependencies installed and enabled!"
             )
         return
 
@@ -1286,9 +1286,9 @@ def show_audit_issues_dialog(self, issues):
 
         self.load_installed_mods()
         if hasattr(self, "toast"):
-            self.toast.success(" Dependency auto-fix process completed!")
+            self.toast.success("Dependency auto-fix process completed!")
         else:
-            QMessageBox.information(self, "Audit Auto-Fix", " Dependency auto-fix process completed!")
+            QMessageBox.information(self, "Audit Auto-Fix", "Dependency auto-fix process completed!")
 
 
 def delete_mod(self, mod):
@@ -1304,6 +1304,6 @@ def delete_mod(self, mod):
             self.selected_mod_keys.discard(mod["name"])
             self.load_installed_mods()
             if hasattr(self, "toast"):
-                self.toast.error(f" Deleted '{mod['name']}'")
+                self.toast.error(f"Deleted '{mod['name']}'")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to delete mod: {e}")

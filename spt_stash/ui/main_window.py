@@ -180,7 +180,7 @@ class SPTModManagerWindow(QMainWindow):
         status_row.addStretch()
         server_layout.addLayout(status_row)
 
-        self.btn_launch = QPushButton(" Launch SPT")
+        self.btn_launch = QPushButton("Launch SPT")
         self.btn_launch.setProperty("role", "primary")
         self.btn_launch.setProperty("size", "lg")
         self.btn_launch.clicked.connect(self.launch_spt)
@@ -194,7 +194,7 @@ class SPTModManagerWindow(QMainWindow):
         self.btn_server_control.clicked.connect(self.toggle_server_control)
         btn_row.addWidget(self.btn_server_control, 1)
 
-        btn_settings = QPushButton(" Settings")
+        btn_settings = QPushButton("Settings")
         btn_settings.setProperty("role", "ghost")
         btn_settings.setProperty("size", "sm")
         btn_settings.clicked.connect(self.open_settings_dialog)
@@ -350,7 +350,7 @@ class SPTModManagerWindow(QMainWindow):
                     return
             self._server_stop_requested = True
             stop_server()
-            self.toast.error(" Stopping SPT Server...")
+            self.toast.error("Stopping SPT Server...")
             self._await_server_stop(attempts=40)
         else:
             cfg = load_config()
