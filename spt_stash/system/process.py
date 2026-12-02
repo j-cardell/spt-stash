@@ -9,6 +9,8 @@ import threading
 import time
 from pathlib import Path
 
+from .procenv import external_env
+
 
 def perf_launch_spec(cfg, role):
     """Return (command_prefix, env_overrides) for the Performance-tab settings.
@@ -43,7 +45,7 @@ def _server_pids():
     my_pid = os.getpid()
     pids = []
     try:
-        res = subprocess.run(["pgrep", "-f", "SPT\\.Server"], capture_output=True, text=True)
+        res = subprocess.run(["pgrep", "-f", "SPT\\.Server"], capture_output=True, text=True, env=external_env())
         if res.returncode == 0:
             for pid_str in res.stdout.split():
                 try:
@@ -62,7 +64,7 @@ def running_client_apps():
     found = []
     for label, pattern in (("SPT Launcher", "SPT\\.Launcher"), ("Escape From Tarkov", "EscapeFromTarkov\\.exe")):
         try:
-            res = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True)
+            res = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, env=external_env())
         except Exception:
             continue
         if any(int(p) != os.getpid() for p in res.stdout.split()):

@@ -53,6 +53,28 @@ def find_best_catalog_match_global(name):
     return None
 
 
+def find_exact_catalog_match(name):
+    """Catalog entry whose title or slug equals `name` once normalised, or None. No fuzzy/substring guessing."""
+    catalog_mods = []
+    if paths.CATALOG_CACHE_FILE.exists():
+        try:
+            with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
+                catalog_mods = json.load(f)
+        except Exception:
+            return None
+    clean_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", name, flags=re.I))
+    target = re.sub(r"[^a-z0-9]", "", clean_name.lower())
+    stripped = re.sub(r"[^a-z0-9]", "", re.sub(r"^[a-z0-9]+[\.\-_]", "", clean_name, flags=re.I).lower())
+    wanted = {t for t in (target, stripped) if len(t) >= 4}
+    for m in catalog_mods:
+        if wanted & {
+            re.sub(r"[^a-z0-9]", "", m["title"].lower()),
+            re.sub(r"[^a-z0-9]", "", m["link"].split("/")[-1].lower()),
+        }:
+            return m
+    return None
+
+
 def resolve_author_profile_url(mod_dict):
     from ..staging.metadata import load_mod_meta
 

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -86,6 +87,14 @@ def setup_installer_tab(self):
     self.lbl_install_type = QLabel("")
     self.lbl_install_type.setStyleSheet(f"color: {ACCENT}; font-size: 12px;")
     card_layout.addWidget(self.lbl_install_type)
+
+    self.chk_track_updates = QCheckBox("Check the Forge for updates")
+    self.chk_track_updates.setChecked(True)
+    self.chk_track_updates.setToolTip(
+        "Untick to keep exactly this version: it won't be looked up on the Forge or offered updates."
+    )
+    self.chk_track_updates.setStyleSheet(f"QCheckBox {{ color: {TEXT}; font-size: 12px; spacing: 8px; }}")
+    card_layout.addWidget(self.chk_track_updates)
 
     self.btn_install_archive = QPushButton("Install")
     self.btn_install_archive.setProperty("role", "success")
@@ -183,6 +192,7 @@ def clear_local_install(self):
     self.lbl_install_type.setText("")
     self.btn_install_archive.setEnabled(False)
     self.btn_remove_archive.setEnabled(False)
+    self.chk_track_updates.setChecked(True)
     self.install_file_card.setVisible(False)
 
 
@@ -193,7 +203,7 @@ def start_local_install(self):
     self.btn_install_archive.setEnabled(False)
     self.btn_install_archive.setText("Installing...")
     self.show_download_progress(f"Installing {path.name}...")
-    self.installer_thread = ModInstallerThread(path)
+    self.installer_thread = ModInstallerThread(path, track_updates=self.chk_track_updates.isChecked())
     self.installer_thread.finished.connect(self.on_mod_installed)
     self.installer_thread.start()
 

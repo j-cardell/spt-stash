@@ -5,8 +5,6 @@ import logging
 import re
 import shutil
 import subprocess
-import time
-import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -14,11 +12,13 @@ from PySide6.QtCore import QThread, Signal
 
 from .. import paths
 from ..catalog.dependencies import fetch_mod_dependencies_sync
-from ..catalog.http import urlopen_with_certs
-from ..catalog.matching import find_best_catalog_match_global
+from ..catalog.http import urlopen_retry
+from ..catalog.matching import find_best_catalog_match_global, find_exact_catalog_match
 from ..paths import DOWNLOADS_CACHE_DIR
+from ..system.procenv import external_env
 from .links import create_relative_symlink
 from .metadata import load_mod_meta, save_mod_meta
+from .versions import detect_version
 
 logger = logging.getLogger(__name__)
 
@@ -73,17 +73,61 @@ def install_game_root_files(extract_dir, game_root):
 class ModInstallerThread(QThread):
     finished = Signal(bool, str)
 
-    def __init__(self, archive_path, mod_info=None, excluded_files=None):
+    def __init__(self, archive_path, mod_info=None, excluded_files=None, track_updates=True):
         super().__init__()
         self.archive_path = Path(archive_path)
         self.mod_info = mod_info
+        self.track_updates = track_updates  # False: keep this exact version, never look it up on the Forge
         self.excluded_files = set(excluded_files) if excluded_files else set()
+        self._staged_parts = []
+
+    def _share_version_between_parts(self):
+        """A client+server archive is one mod: give parts with no detectable version the version a sibling has."""
+        metas = [(p, load_mod_meta(p) or {}) for p in self._staged_parts]
+        known = next((m["version"] for _, m in metas if m.get("version")), "")
+        for p, m in metas:
+            if known and not m.get("version"):
+                m["version"] = known
+                save_mod_meta(p, m)
 
     def _save_staged_metadata(self, target_staged):
         if not target_staged.is_dir():
             return
-        meta = self.mod_info
-        if not meta:
+        self._staged_parts.append(target_staged)
+        # What the archive actually is: the plugin's own version, else the file name; never the catalog's latest.
+        version = detect_version(target_staged, self.archive_path.stem)
+        clean_disp = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", target_staged.name, flags=re.I))
+
+        if not self.track_updates:
+            meta = {
+                "name": target_staged.name,
+                "title": clean_disp,
+                "link": "",
+                "author": "Local Archive",
+                "version": version,
+                "category": "Custom Local Mod",
+                "description": f"Installed from {self.archive_path.name}; not checked against the Forge.",
+                "source": "local_archive_pinned",
+                "check_updates": False,
+            }
+        elif self.mod_info:
+            meta = self.mod_info
+            # An archive can ship another Forge mod inside it (Epic's All in One ships Project Refresh). That part
+            # gets its own identity and a note of what it came with, not the bundle's title and version.
+            own = find_exact_catalog_match(target_staged.name)
+            if own and own.get("link") and own["link"] != meta.get("link"):
+                meta = {
+                    **own,
+                    "author": own.get("creator", "Community"),
+                    "version": detect_version(target_staged, ""),
+                    "bundled_in": {
+                        "title": meta.get("title", ""),
+                        "version": meta.get("version", ""),
+                        "link": meta.get("link", ""),
+                        "author": meta.get("creator") or meta.get("author", ""),
+                    },
+                }
+        else:
             matched = find_best_catalog_match_global(target_staged.name) or find_best_catalog_match_global(
                 self.archive_path.name
             )
@@ -93,20 +137,19 @@ class ModInstallerThread(QThread):
                     "title": matched.get("title", target_staged.name),
                     "link": matched.get("link", ""),
                     "author": matched.get("creator", "Community"),
-                    "version": matched.get("version", "1.0.0"),
+                    "version": version,
                     "image_url": matched.get("image_url", ""),
                     "category": matched.get("category", "Other"),
                     "description": matched.get("description", ""),
                     "source": "local_archive_matched",
                 }
             else:
-                clean_disp = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", target_staged.name, flags=re.I))
                 meta = {
                     "name": target_staged.name,
                     "title": clean_disp,
                     "link": "",
                     "author": "Local Archive",
-                    "version": "1.0.0",
+                    "version": version,
                     "image_url": "",
                     "category": "Custom Local Mod",
                     "description": f"Locally installed archive package ({self.archive_path.name})",
@@ -129,6 +172,7 @@ class ModInstallerThread(QThread):
                     ["7z", "x", "-y", f"-o{temp_extract}", str(self.archive_path)],
                     capture_output=True,
                     text=True,
+                    env=external_env(),
                 )
                 if res.returncode != 0:
                     self.finished.emit(False, f"7z Extraction error: {res.stderr}")
@@ -189,6 +233,9 @@ class ModInstallerThread(QThread):
 
                     create_relative_symlink(target_staged, target_live_dir / item.name)
                     self._save_staged_metadata(target_staged)
+
+            if not self.mod_info:
+                self._share_version_between_parts()
 
             if temp_extract.exists():
                 shutil.rmtree(temp_extract)
@@ -290,19 +337,11 @@ class ModDownloaderThread(QThread):
     def run(self):
         try:
             self.progress.emit(10, "Connecting to download server...")
-            res = None
-            for attempt in range(4):
-                try:
-                    res = urlopen_with_certs(self.download_url, timeout=15)
-                    break
-                except urllib.error.HTTPError as e:
-                    if e.code not in (429, 503) or attempt == 3:
-                        raise
-                    # sp-mod.com rate-limits bursts (preset/dependency queues): honour Retry-After, else back off.
-                    retry_after = e.headers.get("Retry-After", "")
-                    wait = int(retry_after) if retry_after.isdigit() else 3 * 2**attempt
-                    self.progress.emit(10, f"Rate limited by sp-mod.com, retrying in {wait}s...")
-                    time.sleep(min(wait, 60))
+            res = urlopen_retry(
+                self.download_url,
+                timeout=15,
+                on_wait=lambda w: self.progress.emit(10, f"Rate limited by sp-mod.com, retrying in {w}s..."),
+            )
 
             disposition = res.headers.get("Content-Disposition", "")
             filename = None

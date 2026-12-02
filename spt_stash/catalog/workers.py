@@ -4,16 +4,97 @@
 import html
 import json
 import re
+import time
 
 from PySide6.QtCore import QThread, Signal
 
 from .. import paths
 from .dependencies import fetch_mod_dependencies_sync
-from .http import urlopen_with_certs
+from .http import urlopen_retry, urlopen_with_certs
+
+LISTING_URL = "https://sp-mod.com/mods?perPage=50&page={page}"
+PAGE_DELAY = 0.4  # seconds between pages of a full fetch, so a big catalog doesn't trip sp-mod.com's rate limit
+SYNC_SAFETY_PAGES = 300  # runaway guard only; the sync normally stops after a page or two
+FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
+
+
+def parse_listing(raw_html):
+    """Catalog entries from one sp-mod.com /mods page, newest-first as the site lists them."""
+    entries, seen = [], set()
+    for b in raw_html.split('href="https://sp-mod.com/mod/')[1:]:
+        m_link = re.search(r"^(\d+/[a-zA-Z0-9\-_]+)", b)
+        if not m_link or m_link.group(1) in seen:
+            continue
+        seen.add(m_link.group(1))
+        full_link = f"https://sp-mod.com/mod/{m_link.group(1)}"
+
+        m_title = re.search(r'<span class="group-hover:underline">\s*(.*?)\s*</span>', b, re.DOTALL)
+        title = (
+            html.unescape(m_title.group(1).strip())
+            if m_title
+            else m_link.group(1).split("/")[-1].replace("-", " ").title()
+        )
+        m_ver = re.search(r'<span class="text-nowrap font-light text-gray-400">\s*(.*?)\s*</span>', b, re.DOTALL)
+        ver = m_ver.group(1).strip() if m_ver else ""
+        m_creator = re.search(r"Created by\s+([^<\n]+)", b)
+        creator = m_creator.group(1).strip() if m_creator else "Community"
+        m_spt = re.search(r"badge-version[^>]*>\s*(SPT[^<\n]+)\s*</p>", b)
+        spt_ver = m_spt.group(1).strip() if m_spt else ""
+        m_desc = re.search(r'<p class="@lg:block hidden text-gray-300">\s*(.*?)\s*</p>', b, re.DOTALL)
+        desc = html.unescape(m_desc.group(1).strip()) if m_desc else ""
+        m_img = re.search(r"<img[^>]+src=[\"'](https://files\.sp-mod\.com/mods/[^\"']+)[\"']", b)
+        img_url = m_img.group(1) if m_img else ""
+        img_html = (
+            f"<div style='margin-bottom:12px;'><img src='{img_url}' style='max-width:240px; border-radius:8px;'/></div>"
+            if img_url
+            else ""
+        )
+        m_dl = re.search(r"title=[\"']([0-9,]+)\s+Downloads[\"']", b, re.I)
+        m_end = re.search(r"title=[\"']([0-9,]+)\s+Endorsements[\"']", b, re.I)
+        dl_url = f"https://sp-mod.com/mod/download/{m_link.group(1)}" + (f"/{ver}" if ver else "")
+
+        entries.append(
+            {
+                "title": title,
+                "link": full_link,
+                "download_url": dl_url,
+                "creator": creator,
+                "version": ver,
+                "spt_version": spt_ver,
+                "image_url": img_url,
+                "downloads": int(m_dl.group(1).replace(",", "")) if m_dl else 0,
+                "endorsements": int(m_end.group(1).replace(",", "")) if m_end else 0,
+                "category": "Other",
+                "description": (
+                    f"{img_html}<h2>{title} <span style='font-size:14px; color:#89b4fa;'>v{ver}</span></h2>"
+                    f"<p><b>Created by:</b> {creator} | <b>Target:</b> {spt_ver}</p><hr/><p>{desc}</p>"
+                    f"<p><a href='{full_link}'>Click here to open mod download page on sp-mod.com</a></p>"
+                ),
+                "date": "",
+            }
+        )
+    return entries
+
+
+def merge_catalog(cache, fresh):
+    """Merge fresh listing entries into the cache: new mods go first, changed versions replace in place.
+
+    Returns (merged_list, number_new, number_changed).
+    """
+    index = {m["link"]: i for i, m in enumerate(cache)}
+    merged, new, changed = list(cache), [], 0
+    for entry in fresh:
+        i = index.get(entry["link"])
+        if i is None:
+            new.append(entry)
+        elif merged[i].get("version") != entry["version"] or merged[i].get("spt_version") != entry["spt_version"]:
+            merged[i] = entry
+            changed += 1
+    return new + merged, len(new), changed
 
 
 class RSSFetcherThread(QThread):
-    """Pull the full sp-mod.com mod catalog (paginated) into a disk cache."""
+    """Load the sp-mod.com catalog: cache first, then a cheap incremental sync; a full fetch only when needed."""
 
     fetched = Signal(list)
     progress = Signal(str)
@@ -23,122 +104,103 @@ class RSSFetcherThread(QThread):
         super().__init__(parent)
         self.force_refresh = False
 
+    def _page(self, url):
+        return urlopen_retry(url, timeout=10).read().decode("utf-8")
+
+    def _full_fetch(self):
+        """Every page, with a pause between them. Returns the list, or None if it could not finish."""
+        mods, seen = [], set()
+        for page in range(1, 400):  # safety cap only; the loop ends on the first short/empty page
+            try:
+                entries = parse_listing(self._page(LISTING_URL.format(page=page)))
+            except Exception as e:
+                self.error.emit(f"Catalog fetch failed on page {page}: {e}")
+                return None
+            if not entries:
+                return mods
+            mods += [e for e in entries if e["link"] not in seen]
+            seen.update(e["link"] for e in entries)
+            self.progress.emit(f"Updating online catalog... ({len(mods)} mods found)")
+            if len(entries) < 50:
+                return mods
+            time.sleep(PAGE_DELAY)
+        return mods
+
+    def _sync(self, cache):
+        """Bring a cached catalog up to date. Returns (merged, changed), or None -> do a full fetch.
+
+        New mods: walk the newest-first listing until a page contains a mod we already have, so a few days
+        stale costs ~2 requests and weeks stale costs a few more, never more than a full fetch. Version bumps:
+        walk ?order=updated until two clean pages in a row (a page of description-only edits can precede a bump).
+        Returns None only if the site's ordering looks wrong, so we never silently miss mods.
+        """
+        known = {m["link"] for m in cache}
+        merged, changed_any = list(cache), False
+        for page in range(1, SYNC_SAFETY_PAGES + 1):
+            entries = parse_listing(self._page(LISTING_URL.format(page=page)))
+            if not entries:
+                break  # ran off the end of the catalog
+            ids = [int(re.search(r"/mod/(\d+)/", e["link"]).group(1)) for e in entries]
+            if ids != sorted(ids, reverse=True):
+                return None
+            merged, n_new, n_changed = merge_catalog(merged, entries)
+            changed_any |= bool(n_new or n_changed)
+            if any(e["link"] in known for e in entries):
+                break  # reached mods we already have; everything older is cached
+            time.sleep(PAGE_DELAY)
+        clean = 0
+        for page in range(1, SYNC_SAFETY_PAGES + 1):
+            time.sleep(PAGE_DELAY)
+            entries = parse_listing(self._page(LISTING_URL.format(page=page) + "&order=updated"))
+            if not entries:
+                break
+            merged, n_new, n_changed = merge_catalog(merged, entries)
+            changed_any |= bool(n_new or n_changed)
+            clean = 0 if (n_new or n_changed) else clean + 1
+            if clean == 2:
+                break
+        return merged, changed_any
+
+    def _full_refresh_due(self):
+        stamp = paths.CATALOG_CACHE_FILE.with_suffix(".full")
+        return not stamp.exists() or time.time() - stamp.stat().st_mtime > FULL_REFRESH_DAYS * 86400
+
     def run(self):
         try:
-            # Use the disk cache unless a force refresh is requested
+            cache = None
             if not self.force_refresh and paths.CATALOG_CACHE_FILE.exists():
                 with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
-                    mods = json.load(f)
-                self.progress.emit("Catalog loaded from offline cache")
-                self.fetched.emit(mods)
-                return
+                    cache = json.load(f)
 
-            mods = []
-            seen = set()
-
-            complete = False
-            for page in range(1, 200):  # safety cap only; the loop ends on the first short/empty page
-                url = f"https://sp-mod.com/mods?perPage=50&page={page}"
+            if cache:
+                self.progress.emit("Catalog loaded from cache, checking for new mods...")
+                self.fetched.emit(cache)  # show the cached list immediately
                 try:
-                    raw_html = urlopen_with_certs(url, timeout=8).read().decode("utf-8")
-                except Exception as e:
-                    self.error.emit(f"Catalog fetch failed on page {page}: {e}")
-                    break
+                    result = self._sync(cache)
+                except Exception:
+                    result = None
+                if result is not None:
+                    merged, changed = result
+                    if changed:
+                        self._save(merged)
+                        self.fetched.emit(merged)
+                    if not self._full_refresh_due():
+                        return
+                    self.progress.emit("Refreshing the full catalog in the background...")
+                else:
+                    self.progress.emit("Catalog changed too much since last time, doing a full refresh...")
 
-                blocks = raw_html.split('href="https://sp-mod.com/mod/')[1:]
-                if not blocks:
-                    complete = True
-                    break
-
-                for b in blocks:
-                    m_link = re.search(r"^(\d+/[a-zA-Z0-9\-_]+)", b)
-                    if not m_link:
-                        continue
-                    full_link = f"https://sp-mod.com/mod/{m_link.group(1)}"
-                    if full_link in seen:
-                        continue
-                    seen.add(full_link)
-
-                    m_title = re.search(r'<span class="group-hover:underline">\s*(.*?)\s*</span>', b, re.DOTALL)
-                    title = (
-                        html.unescape(m_title.group(1).strip())
-                        if m_title
-                        else m_link.group(1).split("/")[-1].replace("-", " ").title()
-                    )
-
-                    m_ver = re.search(
-                        r'<span class="text-nowrap font-light text-gray-400">\s*(.*?)\s*</span>',
-                        b,
-                        re.DOTALL,
-                    )
-                    ver = m_ver.group(1).strip() if m_ver else ""
-
-                    m_creator = re.search(r"Created by\s+([^<\n]+)", b)
-                    creator = m_creator.group(1).strip() if m_creator else "Community"
-
-                    m_spt = re.search(r"badge-version[^>]*>\s*(SPT[^<\n]+)\s*</p>", b)
-                    spt_ver = m_spt.group(1).strip() if m_spt else ""
-
-                    m_desc = re.search(r'<p class="@lg:block hidden text-gray-300">\s*(.*?)\s*</p>', b, re.DOTALL)
-                    desc = html.unescape(m_desc.group(1).strip()) if m_desc else ""
-
-                    m_img = re.search(r"<img[^>]+src=[\"'](https://files\.sp-mod\.com/mods/[^\"']+)[\"']", b)
-                    img_url = m_img.group(1) if m_img else ""
-                    img_html = (
-                        f"<div style='margin-bottom:12px;'><img src='{img_url}' "
-                        f"style='max-width:240px; border-radius:8px;'/></div>"
-                        if img_url
-                        else ""
-                    )
-
-                    m_dl = re.search(r"title=[\"']([0-9,]+)\s+Downloads[\"']", b, re.I)
-                    downloads = int(m_dl.group(1).replace(",", "")) if m_dl else 0
-
-                    m_end = re.search(r"title=[\"']([0-9,]+)\s+Endorsements[\"']", b, re.I)
-                    endorsements = int(m_end.group(1).replace(",", "")) if m_end else 0
-
-                    dl_url = (
-                        f"https://sp-mod.com/mod/download/{m_link.group(1)}/{ver}"
-                        if ver
-                        else f"https://sp-mod.com/mod/download/{m_link.group(1)}"
-                    )
-
-                    mods.append(
-                        {
-                            "title": title,
-                            "link": full_link,
-                            "download_url": dl_url,
-                            "creator": creator,
-                            "version": ver,
-                            "spt_version": spt_ver,
-                            "image_url": img_url,
-                            "downloads": downloads,
-                            "endorsements": endorsements,
-                            "category": "Other",
-                            "description": (
-                                f"{img_html}<h2>{title} <span style='font-size:14px; "
-                                f"color:#89b4fa;'>v{ver}</span></h2><p><b>Created by:</b> {creator} "
-                                f"| <b>Target:</b> {spt_ver}</p><hr/><p>{desc}</p>"
-                                f"<p><a href='{full_link}'>Click here to open mod download page "
-                                f"on sp-mod.com</a></p>"
-                            ),
-                            "date": "",
-                        }
-                    )
-
-                self.progress.emit(f"Updating online catalog... ({len(mods)} mods found)")
-                if len(blocks) < 50:
-                    complete = True
-                    break
-
-            # Never cache a truncated catalog, or it would be served as "complete" until the next manual refresh.
-            if complete:
-                with open(paths.CATALOG_CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(mods, f, indent=2)
-
-            self.fetched.emit(mods)
+            mods = self._full_fetch()
+            if mods:  # never cache a truncated catalog
+                self._save(mods)
+                paths.CATALOG_CACHE_FILE.with_suffix(".full").touch()
+                self.fetched.emit(mods)
         except Exception as e:
             self.error.emit(str(e))
+
+    def _save(self, mods):
+        with open(paths.CATALOG_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(mods, f, indent=2)
 
 
 class DependencyFetcherThread(QThread):

@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog.dependencies import fetch_mod_dependencies_sync
-from ...catalog.matching import find_best_catalog_match_global, resolve_author_profile_url
+from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
 from ...catalog.workers import ModDetailFetcherThread
 from ...staging.links import (
     adopt_unmanaged_mods,
@@ -38,7 +38,9 @@ from ...staging.links import (
     remove_path,
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
+from ...staging.versions import detect_version
 from ...staging.workers import FikaSyncThread
+from ...system.procenv import external_env
 from ...version import is_version_newer
 from ..theme import ACCENT, BG, BORDER, DANGER, DISABLED_TEXT, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
 from ..widgets import (
@@ -279,12 +281,6 @@ def _set_chip_filter(self, mode):
     self.filter_installed_mods(self.installed_search.text())
 
 
-def _guess_version(name):
-    """Best-effort version from a folder name like 'AmandsSense-3.1.0'; '' when none is present."""
-    m = re.search(r"(?<![\w.])v?(\d+(?:\.\d+)+)", name)
-    return m.group(1) if m else ""
-
-
 def load_installed_mods(self):
     self.table_mods.setRowCount(0)
     adopt_unmanaged_mods(paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR)
@@ -296,7 +292,10 @@ def load_installed_mods(self):
 
     def get_mod_group_key(item):
         meta = load_mod_meta(item) or {}
-        matched = find_best_catalog_match_global(item.name)
+        tracked = meta.get("check_updates", True)
+        # Mods switched off for update checks are never looked up on the Forge, so they can't be mis-matched.
+        matched = find_best_catalog_match_global(item.name) if tracked else None
+        changed = False
 
         if matched and matched.get("title"):
             official_title = matched.get("title").strip()
@@ -304,13 +303,26 @@ def load_installed_mods(self):
                 meta["title"] = official_title
                 meta["link"] = matched.get("link", meta.get("link", ""))
                 meta["author"] = matched.get("creator", meta.get("author", ""))
-                # Never stamp the catalog's *latest* version as installed — that hides real updates.
-                meta["version"] = meta.get("version") or _guess_version(item.name)
-                save_mod_meta(item, meta)
-            return official_title.lower(), official_title
+                changed = True
+        # Never stamp the catalog's *latest* version as installed (hides updates); read what is really there.
+        if not meta.get("version"):
+            version = detect_version(item, item.name)
+            if version:
+                meta["version"] = version
+                changed = True
+        # Self-repair: an installed copy can't be newer than the Forge's latest release. When it claims to be (an old
+        # install stamped a bundle's version on a part, e.g. Project Refresh "5.0.4"), trust the plugin's own version.
+        exact = find_exact_catalog_match(item.name) if tracked else None
+        if exact and meta.get("version") and is_version_newer(meta["version"], exact.get("version", "")):
+            read = detect_version(item, "")
+            if read and read != meta["version"]:
+                meta["version"] = read
+                changed = True
+        if changed:
+            save_mod_meta(item, meta)
 
         if meta.get("title"):
-            return meta.get("title").strip().lower(), meta.get("title").strip()
+            return meta["title"].strip().lower(), meta["title"].strip()
 
         clean = re.sub(r"(\.dll|\.Server|ServerMod|Server|\.Client|Client)$", "", item.name, flags=re.I).strip()
         return clean.lower(), item.name
@@ -356,6 +368,16 @@ def load_installed_mods(self):
     mods = []
     for key in sorted(list(mods_map.keys())):
         m = mods_map[key]
+        # Client + server halves of one mod share a version; a half that can't read its own borrows its sibling's.
+        parts = [it[0] for it in m["client_items"] + m["server_items"]]
+        metas = [(p, load_mod_meta(p) or {}) for p in parts]
+        known = next((mm["version"] for _, mm in metas if mm.get("version")), "")
+        for p, mm in metas:
+            if known and not mm.get("version"):
+                mm["version"] = known
+                save_mod_meta(p, mm)
+        m["track_updates"] = all(mm.get("check_updates", True) for _, mm in metas)
+        m["bundled_in"] = next((mm["bundled_in"] for _, mm in metas if mm.get("bundled_in")), None)
         c_on = any(p[2] for p in m["client_items"]) if m["has_client"] else False
         s_on = any(p[2] for p in m["server_items"]) if m["has_server"] else False
 
@@ -455,7 +477,22 @@ def render_installed_mods(self, mods):
         else:
             lbl_name.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {TEXT};")
         lbl_name.clicked.connect(lambda _m=mod: self.show_installed_mod_detail(_m))
-        name_layout.addWidget(lbl_name)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        name_row.addWidget(lbl_name)
+        if mod.get("bundled_in"):
+            chip = ClickableLabel("Bundled")
+            chip.setProperty("pill", "muted")
+            chip.setToolTip(f"Installed as part of {mod['bundled_in'].get('title', 'a bundle')}. Click for details.")
+            chip.clicked.connect(lambda _m=mod: show_bundle_info(self, _m))
+            name_row.addWidget(chip)
+        if not mod.get("track_updates", True):
+            chip = QLabel("Pinned")
+            chip.setProperty("pill", "warn")
+            chip.setToolTip("Not checked for updates. Right-click the mod to turn update checks back on.")
+            name_row.addWidget(chip)
+        name_row.addStretch()
+        name_layout.addLayout(name_row)
 
         if author_str and author_str != "Community":
             if mod["disabled"]:
@@ -640,9 +677,9 @@ def bulk_enable_selected(self):
 
     self.load_installed_mods()
     if hasattr(self, "toast"):
-        self.toast.success(f" Enabled {enabled_count} mod package(s)!")
+        self.toast.success(f"Enabled {enabled_count} mod package(s)!")
     else:
-        QMessageBox.information(self, "Bulk Enable Complete", f" Enabled <b>{enabled_count}</b> mod package(s)!")
+        QMessageBox.information(self, "Bulk Enable Complete", f"Enabled <b>{enabled_count}</b> mod package(s)!")
 
 
 def bulk_disable_selected(self):
@@ -690,9 +727,9 @@ def bulk_delete_selected(self):
         self.selected_mod_keys = set()
         self.load_installed_mods()
         if hasattr(self, "toast"):
-            self.toast.error(f" Deleted {len(selected)} mod package(s)!")
+            self.toast.error(f"Deleted {len(selected)} mod package(s)!")
         else:
-            QMessageBox.information(self, "Bulk Delete Complete", f" Deleted <b>{len(selected)}</b> mod package(s)!")
+            QMessageBox.information(self, "Bulk Delete Complete", f"Deleted <b>{len(selected)}</b> mod package(s)!")
 
 
 def open_author_profile(self, mod):
@@ -706,7 +743,7 @@ def open_mod_folder(self, mod):
     if staged_p and staged_p.exists():
         folder_to_open = staged_p if staged_p.is_dir() else staged_p.parent
         try:
-            subprocess.Popen(["xdg-open", str(folder_to_open)])
+            subprocess.Popen(["xdg-open", str(folder_to_open)], env=external_env())
         except Exception as e:
             QMessageBox.warning(self, "Open Folder Error", f"Could not open file manager: {e}")
 
@@ -898,8 +935,8 @@ def show_installed_table_context_menu(self, pos):
         QMenu::separator {{ height: 1px; background-color: {BORDER}; margin: 4px 0px; }}
     """)
 
-    act_open_folder = menu.addAction(" Open Folder in File Manager")
-    act_open_web = menu.addAction(" Open Web Page on sp-mod.com")
+    act_open_folder = menu.addAction("Open Folder in File Manager")
+    act_open_web = menu.addAction("Open Web Page on sp-mod.com")
 
     meta = load_mod_meta(mod["staged_path"]) or {}
     author_str = meta.get("author")
@@ -910,19 +947,21 @@ def show_installed_table_context_menu(self, pos):
 
     act_author_search = None
     if author_str and author_str != "Community":
-        act_author_search = menu.addAction(f" Open {author_str}'s Profile on sp-mod.com")
+        act_author_search = menu.addAction(f"Open {author_str}'s Profile on sp-mod.com")
 
     menu.addSeparator()
 
     is_disabled = mod.get("disabled", False)
-    act_toggle = menu.addAction(" Enable Mod" if is_disabled else " Disable Mod")
-    act_check_upd = menu.addAction(" Check for Updates")
+    act_toggle = menu.addAction("Enable Mod" if is_disabled else "Disable Mod")
+    act_check_upd = menu.addAction("Check for Updates")
+    tracked = mod.get("track_updates", True)
+    act_track = menu.addAction("Stop Checking This Mod for Updates" if tracked else "Check This Mod for Updates Again")
     menu.addSeparator()
 
-    act_copy_path = menu.addAction(" Copy Path to Clipboard")
+    act_copy_path = menu.addAction("Copy Path to Clipboard")
     menu.addSeparator()
 
-    act_delete = menu.addAction(" Delete Mod Package")
+    act_delete = menu.addAction("Delete Mod Package")
 
     global_pos = self.table_mods.viewport().mapToGlobal(pos)
     action = menu.exec(global_pos)
@@ -939,16 +978,59 @@ def show_installed_table_context_menu(self, pos):
         self.toggle_mod(mod)
     elif action == act_check_upd:
         self.check_installed_mod_updates()
+    elif action == act_track:
+        set_update_tracking(self, mod, not tracked)
     elif action == act_copy_path:
         staged_p = mod.get("staged_path")
         if staged_p:
             QApplication.clipboard().setText(str(staged_p))
             if hasattr(self, "toast"):
-                self.toast.info(" Path copied to clipboard")
+                self.toast.info("Path copied to clipboard")
             else:
-                QMessageBox.information(self, "Copied Path", f" Path copied to clipboard:\n\n{staged_p}")
+                QMessageBox.information(self, "Copied Path", f"Path copied to clipboard:\n\n{staged_p}")
     elif action == act_delete:
         self.delete_mod(mod)
+
+
+def set_update_tracking(self, mod, track):
+    """Turn Forge lookups and update checks on or off for every part of an installed mod."""
+    for item in mod.get("client_items", []) + mod.get("server_items", []):
+        staged = item[0]
+        meta = load_mod_meta(staged) or {}
+        if track:
+            meta.pop("check_updates", None)
+        else:
+            meta["check_updates"] = False
+        save_mod_meta(staged, meta)
+    if hasattr(self, "toast"):
+        self.toast.info(f"{mod['name']}: update checks {'on' if track else 'off (pinned)'}")
+    self.load_installed_mods()
+
+
+def show_bundle_info(self, mod):
+    b = mod.get("bundled_in") or {}
+    meta = load_mod_meta(mod["staged_path"]) or {}
+    box = QMessageBox(self)
+    box.setIcon(QMessageBox.Information)
+    box.setWindowTitle("Part of a bundle")
+    ver = f" v{html.escape(str(b.get('version')))}" if b.get("version") else ""
+    box.setText(
+        f"<b>{html.escape(mod['name'])}</b> came inside <b>{html.escape(str(b.get('title', 'another mod')))}</b>{ver}.<br><br>"
+        "The bundle ships its own copy of this mod, so its version can differ from the standalone release on the "
+        "Forge. It is not checked for updates on its own; it updates when its bundle does."
+    )
+    open_bundle = open_standalone = None
+    if b.get("link"):
+        open_bundle = box.addButton("Open the bundle's page", QMessageBox.ActionRole)
+    if meta.get("link") and meta.get("link") != b.get("link"):
+        open_standalone = box.addButton("Open its own Forge page", QMessageBox.ActionRole)
+    box.addButton("Close", QMessageBox.RejectRole)
+    box.exec()
+    clicked = box.clickedButton()
+    if open_bundle is not None and clicked is open_bundle:
+        QDesktopServices.openUrl(QUrl(b["link"]))
+    elif open_standalone is not None and clicked is open_standalone:
+        QDesktopServices.openUrl(QUrl(meta["link"]))
 
 
 def check_installed_mod_updates(self, *args):
@@ -956,13 +1038,24 @@ def check_installed_mod_updates(self, *args):
         self.load_installed_mods()
 
     updates = []
+    unknown_version = []
+    pinned = bundled = 0
     for mod in getattr(self, "all_installed_mods", []):
+        if not mod.get("track_updates", True):
+            pinned += 1
+            continue
+        if mod.get("bundled_in"):
+            bundled += 1  # it updates when its bundle does
+            continue
         staged_p = mod.get("staged_path")
         meta = load_mod_meta(staged_p) if staged_p else {}
         matched = find_best_catalog_match_global(mod["name"])
 
-        curr_ver = (meta.get("version") if meta else "") or "0"  # unknown version → offer the update
+        curr_ver = (meta.get("version") if meta else "") or detect_version(staged_p or "", mod["name"])
         latest_ver = matched.get("version") if matched else None
+        if matched and latest_ver and not curr_ver:
+            unknown_version.append(mod["name"])  # can't compare, so don't offer to reinstall it
+            continue
 
         if matched and latest_ver and is_version_newer(latest_ver, curr_ver):
             updates.append(
@@ -976,15 +1069,21 @@ def check_installed_mod_updates(self, *args):
                 }
             )
 
+    notes = []
+    if unknown_version:
+        notes.append(f"{len(unknown_version)} mod(s) have no detectable version and were skipped.")
+    if pinned:
+        notes.append(f"{pinned} pinned mod(s) are not checked.")
+    if bundled:
+        notes.append(f"{bundled} bundled mod(s) update with their bundle.")
+    skipped_note = ("\n\n" + " ".join(notes)) if notes else ""
     if not updates:
-        if hasattr(self, "toast"):
-            self.toast.success(" All installed mods are up to date!")
-        else:
-            QMessageBox.information(
-                self,
-                "Up to Date!",
-                " <b>All installed mods are up to date!</b><br>No newer versions were found on sp-mod.com.",
-            )
+        QMessageBox.information(
+            self,
+            "Up to Date!",
+            "<b>All mods with a known version are up to date.</b><br>No newer versions were found on sp-mod.com."
+            + skipped_note.replace("\n", "<br>"),
+        )
         return
 
     upd_list = "\n".join(
@@ -996,8 +1095,8 @@ def check_installed_mod_updates(self, *args):
     reply = QMessageBox.question(
         self,
         "Mod Updates Available",
-        f" <b>{len(updates)} mod update(s) available</b>:\n\n"
-        f"{upd_list}{extra}\n\n"
+        f"<b>{len(updates)} mod update(s) available</b>:\n\n"
+        f"{upd_list}{extra}{skipped_note}\n\n"
         f"Would you like to download and install all available updates now?",
         QMessageBox.Yes | QMessageBox.No,
     )
@@ -1085,7 +1184,7 @@ def toggle_mod(self, mod):
                 create_relative_symlink(item, live_link)
 
             if hasattr(self, "toast"):
-                self.toast.success(f" Enabled {mod['name']}")
+                self.toast.success(f"Enabled {mod['name']}")
         else:
             client_items = mod.get("client_items", [])
             server_items = mod.get("server_items", [])
@@ -1113,7 +1212,7 @@ def audit_installed_dependencies(self):
         return
 
     progress = QProgressDialog(
-        " Auditing dependencies for installed mods...", "Cancel", 0, len(self.all_installed_mods), self
+        "Auditing dependencies for installed mods...", "Cancel", 0, len(self.all_installed_mods), self
     )
     progress.setWindowModality(Qt.WindowModal)
     progress.show()
@@ -1124,7 +1223,7 @@ def audit_installed_dependencies(self):
         if progress.wasCanceled():
             break
         progress.setValue(i)
-        progress.setLabelText(f" Auditing ({i + 1}/{len(self.all_installed_mods)}): {mod['name']}...")
+        progress.setLabelText(f"Auditing ({i + 1}/{len(self.all_installed_mods)}): {mod['name']}...")
         QApplication.processEvents()
 
         matched = next(
@@ -1146,10 +1245,10 @@ def audit_installed_dependencies(self):
 
     if not issues:
         if hasattr(self, "toast"):
-            self.toast.success(" All dependencies satisfied!")
+            self.toast.success("All dependencies satisfied!")
         else:
             QMessageBox.information(
-                self, "Audit Complete", " All installed mods have their required dependencies installed and enabled!"
+                self, "Audit Complete", "All installed mods have their required dependencies installed and enabled!"
             )
         return
 
@@ -1187,9 +1286,9 @@ def show_audit_issues_dialog(self, issues):
 
         self.load_installed_mods()
         if hasattr(self, "toast"):
-            self.toast.success(" Dependency auto-fix process completed!")
+            self.toast.success("Dependency auto-fix process completed!")
         else:
-            QMessageBox.information(self, "Audit Auto-Fix", " Dependency auto-fix process completed!")
+            QMessageBox.information(self, "Audit Auto-Fix", "Dependency auto-fix process completed!")
 
 
 def delete_mod(self, mod):
@@ -1205,6 +1304,6 @@ def delete_mod(self, mod):
             self.selected_mod_keys.discard(mod["name"])
             self.load_installed_mods()
             if hasattr(self, "toast"):
-                self.toast.error(f" Deleted '{mod['name']}'")
+                self.toast.error(f"Deleted '{mod['name']}'")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to delete mod: {e}")
