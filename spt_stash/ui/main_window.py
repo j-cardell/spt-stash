@@ -171,8 +171,8 @@ class SPTModManagerWindow(QMainWindow):
 
         status_row = QHBoxLayout()
         status_row.setSpacing(6)
-        self.server_dot = QLabel("")
-        self.server_dot.setStyleSheet(f"color: {DANGER}; font-size: 13px;")
+        self.server_dot = QLabel("\u25cf")  # plain geometric dot, coloured by the stylesheet: no emoji font needed
+        self.server_dot.setStyleSheet(f"color: {DANGER}; font-size: 13px; background: transparent;")
         status_row.addWidget(self.server_dot)
         self.server_status_lbl = QLabel("Server: Stopped")
         self.server_status_lbl.setObjectName("serverStatus")
@@ -299,10 +299,10 @@ class SPTModManagerWindow(QMainWindow):
                 pass
 
             if hasattr(self, "server_dot"):
-                self.server_dot.setStyleSheet(f"color: {SUCCESS}; font-size: 13px;")
+                self.server_dot.setStyleSheet(f"color: {SUCCESS}; font-size: 13px; background: transparent;")
             if hasattr(self, "server_status_lbl"):
                 self.server_status_lbl.setText(f"Running ({server_ip_port})")
-                self.server_status_lbl.setStyleSheet(f"color: {SUCCESS}; font-weight: 600;")
+                self.server_status_lbl.setStyleSheet(f"color: {SUCCESS}; font-weight: 600; background: transparent;")
             if hasattr(self, "btn_server_control"):
                 self.btn_server_control.setText("Stop")
                 self.btn_server_control.setProperty("role", "danger")
@@ -310,10 +310,10 @@ class SPTModManagerWindow(QMainWindow):
                 self.btn_server_control.style().polish(self.btn_server_control)
         else:
             if hasattr(self, "server_dot"):
-                self.server_dot.setStyleSheet(f"color: {DANGER}; font-size: 13px;")
+                self.server_dot.setStyleSheet(f"color: {DANGER}; font-size: 13px; background: transparent;")
             if hasattr(self, "server_status_lbl"):
                 self.server_status_lbl.setText("Stopped")
-                self.server_status_lbl.setStyleSheet(f"color: {DANGER}; font-weight: 600;")
+                self.server_status_lbl.setStyleSheet(f"color: {DANGER}; font-weight: 600; background: transparent;")
             if hasattr(self, "btn_server_control"):
                 self.btn_server_control.setText("Start")
                 self.btn_server_control.setProperty("role", "success")

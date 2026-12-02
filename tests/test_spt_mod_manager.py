@@ -225,6 +225,7 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertEqual(win.tabs.count(), 5)
         self.assertEqual(len(win.nav_buttons), 5)
         self.assertTrue(hasattr(win, "toast"))
+        self.assertTrue(win.server_dot.text().strip())  # the status dot must actually have a glyph to colour
         # Test toast helper methods
         win.toast.info("Testing headless toast")
         win.close()
