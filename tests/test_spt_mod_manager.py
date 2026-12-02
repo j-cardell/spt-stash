@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Add repo root to path
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -318,6 +319,89 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual((game / "EscapeFromTarkov_Data" / "Managed" / "Old.dll").read_text(), "original")
             self.assertFalse((game / "README.txt").exists())
             self.assertFalse((game / "BepInEx").exists())
+
+    def test_external_env_restores_ld_library_path(self):
+        from unittest import mock
+
+        from spt_stash.system.procenv import external_env
+
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/tmp/_MEIx:/opt/mine", "LD_LIBRARY_PATH_ORIG": "/opt/mine"}):
+            env = external_env()
+            self.assertEqual(env["LD_LIBRARY_PATH"], "/opt/mine")
+            self.assertNotIn("LD_LIBRARY_PATH_ORIG", env)
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/tmp/_MEIx"}, clear=False):
+            os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+            with mock.patch.object(sys, "frozen", True, create=True):
+                self.assertNotIn("LD_LIBRARY_PATH", external_env())  # bundle-only value: drop it
+            self.assertEqual(external_env()["LD_LIBRARY_PATH"], "/tmp/_MEIx")  # source run: leave alone
+
+    def test_bepinplugin_version_and_compare(self):
+        from spt_stash.staging.versions import bepinplugin_version, detect_version, guess_version
+
+        def sstr(x):
+            return bytes([len(x)]) + x.encode()
+
+        blob = b"junk\x00\x01\x00" + sstr("com.acme.thing") + sstr("Thing") + sstr("3.1.0") + b"\x00\x00tail"
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "Thing.dll").write_bytes(b"MZ" + blob)
+            self.assertEqual(bepinplugin_version(Path(d) / "Thing.dll"), "3.1.0")
+            self.assertEqual(detect_version(d, "Thing"), "3.1.0")
+            (Path(d) / "Thing.dll").write_bytes(b"MZ no attribute here")
+            self.assertEqual(detect_version(d, "Pappy-Thing-1.2.1"), "1.2.1")  # falls back to the name
+            self.assertEqual(detect_version(d, "Thing"), "")  # genuinely unknown
+        self.assertEqual(guess_version("Pappy-TacticalSelector-1.2.1.zip"), "1.2.1")
+        self.assertFalse(version.is_version_newer("1.8.0", "1.8.0.0"))  # same version
+        self.assertTrue(version.is_version_newer("1.8.1", "1.8.0.0"))
+
+    def test_catalog_parse_merge_and_sync(self):
+        from spt_stash.catalog import workers as W
+
+        def block(i, slug, title, ver):
+            return (
+                f'<a href="https://sp-mod.com/mod/{i}/{slug}"><span class="group-hover:underline">{title}</span>'
+                f'<span class="text-nowrap font-light text-gray-400">{ver}</span>Created by tester</a>'
+            )
+
+        page = "".join(block(i, f"m{i}", f"Mod {i}", "1.0.0") for i in (30, 29, 28))
+        entries = W.parse_listing(page)
+        self.assertEqual([e["title"] for e in entries], ["Mod 30", "Mod 29", "Mod 28"])
+        self.assertEqual(entries[0]["download_url"], "https://sp-mod.com/mod/download/30/m30/1.0.0")
+
+        cache = W.parse_listing(block(29, "m29", "Mod 29", "1.0.0") + block(28, "m28", "Mod 28", "1.0.0"))
+        merged, n_new, n_changed = W.merge_catalog(cache, W.parse_listing(page.replace("Mod 28</span><span class=\"text-nowrap font-light text-gray-400\">1.0.0", "Mod 28</span><span class=\"text-nowrap font-light text-gray-400\">1.1.0")))
+        self.assertEqual((n_new, n_changed), (1, 1))
+        self.assertEqual([m["title"] for m in merged][0], "Mod 30")
+
+        t = W.RSSFetcherThread()
+        calls = []
+
+        def fake(url):
+            calls.append(url)
+            return page if "order=updated" not in url else block(28, "m28", "Mod 28", "1.0.0")
+
+        t._page = fake
+        with mock.patch.object(W.time, "sleep", lambda s: None):
+            merged, changed = t._sync(W.parse_listing(page))
+            self.assertFalse(changed)
+            self.assertEqual(len(calls), 2)  # newest page + one updated page when nothing changed
+            calls.clear()
+            t._page = lambda url: block(1, "a", "A", "1") + block(2, "b", "B", "1")  # ids ascending: site changed
+            self.assertIsNone(t._sync(W.parse_listing(page)))  # falls back to a full fetch
+
+    def test_urlopen_retry_backs_off_on_429(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        from spt_stash.catalog import http
+
+        err = urllib.error.HTTPError("u", 429, "Too Many", {"Retry-After": "2"}, io.BytesIO(b""))
+        waits = []
+        with mock.patch.object(http, "urlopen_with_certs", side_effect=[err, "ok"]), mock.patch.object(
+            http.time, "sleep", lambda s: waits.append(s)
+        ):
+            self.assertEqual(http.urlopen_retry("u", on_wait=lambda w: None), "ok")
+        self.assertEqual(waits, [2])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 """SPT Stash — shared HTTPS helper so AppImage/PyInstaller bundles trust public roots."""
 
 import ssl
+import time
+import urllib.error
 import urllib.request
 
 import certifi
@@ -21,3 +23,18 @@ def urlopen_with_certs(url, timeout=8):
         return urllib.request.urlopen(req, context=https_context(), timeout=timeout)
     except ssl.SSLError:
         return urllib.request.urlopen(req, timeout=timeout)
+
+
+def urlopen_retry(url, timeout=8, tries=4, on_wait=None):
+    """urlopen_with_certs that backs off on HTTP 429/503, honouring Retry-After (capped at 60s)."""
+    for attempt in range(tries):
+        try:
+            return urlopen_with_certs(url, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 503) or attempt == tries - 1:
+                raise
+            retry_after = e.headers.get("Retry-After", "")
+            wait = min(int(retry_after) if retry_after.isdigit() else 3 * 2**attempt, 60)
+            if on_wait:
+                on_wait(wait)
+            time.sleep(wait)

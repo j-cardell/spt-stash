@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from ..paths import find_spt_root
+from .procenv import external_env
 
 
 def detect_cpu_core_allocation():
@@ -96,7 +97,7 @@ def detect_installed_spt_version(spt_root=None):
     dll_path = root / "SPT_Runtime" / "SPTarkov.Server.Core.dll"
     if dll_path.exists():
         try:
-            res = subprocess.run(["strings", str(dll_path)], capture_output=True, text=True)
+            res = subprocess.run(["strings", str(dll_path)], capture_output=True, text=True, env=external_env())
             matches = re.findall(r"\b(4\.\d+\.\d+)\b", res.stdout)
             if matches:
                 return f"SPT {matches[0]}"

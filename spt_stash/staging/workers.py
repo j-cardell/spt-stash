@@ -5,8 +5,6 @@ import logging
 import re
 import shutil
 import subprocess
-import time
-import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -14,11 +12,13 @@ from PySide6.QtCore import QThread, Signal
 
 from .. import paths
 from ..catalog.dependencies import fetch_mod_dependencies_sync
-from ..catalog.http import urlopen_with_certs
+from ..catalog.http import urlopen_retry
 from ..catalog.matching import find_best_catalog_match_global
 from ..paths import DOWNLOADS_CACHE_DIR
+from ..system.procenv import external_env
 from .links import create_relative_symlink
 from .metadata import load_mod_meta, save_mod_meta
+from .versions import detect_version
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +84,8 @@ class ModInstallerThread(QThread):
             return
         meta = self.mod_info
         if not meta:
+            # What the archive actually is: the plugin's own version, else the file name; never the catalog's latest.
+            version = detect_version(target_staged, self.archive_path.stem)
             matched = find_best_catalog_match_global(target_staged.name) or find_best_catalog_match_global(
                 self.archive_path.name
             )
@@ -93,7 +95,7 @@ class ModInstallerThread(QThread):
                     "title": matched.get("title", target_staged.name),
                     "link": matched.get("link", ""),
                     "author": matched.get("creator", "Community"),
-                    "version": matched.get("version", "1.0.0"),
+                    "version": version,
                     "image_url": matched.get("image_url", ""),
                     "category": matched.get("category", "Other"),
                     "description": matched.get("description", ""),
@@ -106,7 +108,7 @@ class ModInstallerThread(QThread):
                     "title": clean_disp,
                     "link": "",
                     "author": "Local Archive",
-                    "version": "1.0.0",
+                    "version": version,
                     "image_url": "",
                     "category": "Custom Local Mod",
                     "description": f"Locally installed archive package ({self.archive_path.name})",
@@ -129,6 +131,7 @@ class ModInstallerThread(QThread):
                     ["7z", "x", "-y", f"-o{temp_extract}", str(self.archive_path)],
                     capture_output=True,
                     text=True,
+                    env=external_env(),
                 )
                 if res.returncode != 0:
                     self.finished.emit(False, f"7z Extraction error: {res.stderr}")
@@ -290,19 +293,11 @@ class ModDownloaderThread(QThread):
     def run(self):
         try:
             self.progress.emit(10, "Connecting to download server...")
-            res = None
-            for attempt in range(4):
-                try:
-                    res = urlopen_with_certs(self.download_url, timeout=15)
-                    break
-                except urllib.error.HTTPError as e:
-                    if e.code not in (429, 503) or attempt == 3:
-                        raise
-                    # sp-mod.com rate-limits bursts (preset/dependency queues): honour Retry-After, else back off.
-                    retry_after = e.headers.get("Retry-After", "")
-                    wait = int(retry_after) if retry_after.isdigit() else 3 * 2**attempt
-                    self.progress.emit(10, f"Rate limited by sp-mod.com, retrying in {wait}s...")
-                    time.sleep(min(wait, 60))
+            res = urlopen_retry(
+                self.download_url,
+                timeout=15,
+                on_wait=lambda w: self.progress.emit(10, f"Rate limited by sp-mod.com, retrying in {w}s..."),
+            )
 
             disposition = res.headers.get("Content-Disposition", "")
             filename = None

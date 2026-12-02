@@ -31,6 +31,7 @@ from ..config import load_config, save_config
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..staging.links import create_relative_symlink
 from ..system.hardware import find_umu_run, find_wine_prefix, get_available_proton_versions
+from ..system.procenv import external_env
 from .theme import (
     ACCENT,
     BG,
@@ -321,7 +322,7 @@ class SettingsDialog(QDialog):
 
         def _poll():
             waited["s"] += 0.5
-            started = subprocess.run(["pgrep", "-x", "Greed.exe"], capture_output=True).returncode == 0
+            started = subprocess.run(["pgrep", "-x", "Greed.exe"], capture_output=True, env=external_env()).returncode == 0
             if started:
                 _done("Greed.exe is running ✓")
                 QTimer.singleShot(3000, lambda: self.btn_greed.setText(label))
@@ -496,7 +497,9 @@ class StageInstallDialog(QDialog):
                         item = QTreeWidgetItem([target, clean_name])
                         self.tree.addTopLevelItem(item)
             elif self.archive_path.suffix.lower() == ".7z":
-                res = subprocess.run(["7z", "l", str(self.archive_path)], capture_output=True, text=True)
+                res = subprocess.run(
+                    ["7z", "l", str(self.archive_path)], capture_output=True, text=True, env=external_env()
+                )
                 for line in res.stdout.splitlines()[:80]:
                     if "---" in line or not line.strip():
                         continue

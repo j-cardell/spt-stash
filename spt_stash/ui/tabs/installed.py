@@ -38,7 +38,9 @@ from ...staging.links import (
     remove_path,
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
+from ...staging.versions import detect_version
 from ...staging.workers import FikaSyncThread
+from ...system.procenv import external_env
 from ...version import is_version_newer
 from ..theme import ACCENT, BG, BORDER, DANGER, DISABLED_TEXT, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
 from ..widgets import (
@@ -279,12 +281,6 @@ def _set_chip_filter(self, mode):
     self.filter_installed_mods(self.installed_search.text())
 
 
-def _guess_version(name):
-    """Best-effort version from a folder name like 'AmandsSense-3.1.0'; '' when none is present."""
-    m = re.search(r"(?<![\w.])v?(\d+(?:\.\d+)+)", name)
-    return m.group(1) if m else ""
-
-
 def load_installed_mods(self):
     self.table_mods.setRowCount(0)
     adopt_unmanaged_mods(paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR)
@@ -297,6 +293,7 @@ def load_installed_mods(self):
     def get_mod_group_key(item):
         meta = load_mod_meta(item) or {}
         matched = find_best_catalog_match_global(item.name)
+        changed = False
 
         if matched and matched.get("title"):
             official_title = matched.get("title").strip()
@@ -304,13 +301,18 @@ def load_installed_mods(self):
                 meta["title"] = official_title
                 meta["link"] = matched.get("link", meta.get("link", ""))
                 meta["author"] = matched.get("creator", meta.get("author", ""))
-                # Never stamp the catalog's *latest* version as installed — that hides real updates.
-                meta["version"] = meta.get("version") or _guess_version(item.name)
-                save_mod_meta(item, meta)
-            return official_title.lower(), official_title
+                changed = True
+        # Never stamp the catalog's *latest* version as installed (hides updates); read what is really there.
+        if not meta.get("version"):
+            version = detect_version(item, item.name)
+            if version:
+                meta["version"] = version
+                changed = True
+        if changed:
+            save_mod_meta(item, meta)
 
         if meta.get("title"):
-            return meta.get("title").strip().lower(), meta.get("title").strip()
+            return meta["title"].strip().lower(), meta["title"].strip()
 
         clean = re.sub(r"(\.dll|\.Server|ServerMod|Server|\.Client|Client)$", "", item.name, flags=re.I).strip()
         return clean.lower(), item.name
@@ -706,7 +708,7 @@ def open_mod_folder(self, mod):
     if staged_p and staged_p.exists():
         folder_to_open = staged_p if staged_p.is_dir() else staged_p.parent
         try:
-            subprocess.Popen(["xdg-open", str(folder_to_open)])
+            subprocess.Popen(["xdg-open", str(folder_to_open)], env=external_env())
         except Exception as e:
             QMessageBox.warning(self, "Open Folder Error", f"Could not open file manager: {e}")
 
@@ -956,13 +958,17 @@ def check_installed_mod_updates(self, *args):
         self.load_installed_mods()
 
     updates = []
+    unknown_version = []
     for mod in getattr(self, "all_installed_mods", []):
         staged_p = mod.get("staged_path")
         meta = load_mod_meta(staged_p) if staged_p else {}
         matched = find_best_catalog_match_global(mod["name"])
 
-        curr_ver = (meta.get("version") if meta else "") or "0"  # unknown version → offer the update
+        curr_ver = (meta.get("version") if meta else "") or detect_version(staged_p or "", mod["name"])
         latest_ver = matched.get("version") if matched else None
+        if matched and latest_ver and not curr_ver:
+            unknown_version.append(mod["name"])  # can't compare, so don't offer to reinstall it
+            continue
 
         if matched and latest_ver and is_version_newer(latest_ver, curr_ver):
             updates.append(
@@ -976,15 +982,18 @@ def check_installed_mod_updates(self, *args):
                 }
             )
 
+    skipped_note = (
+        f"\n\n{len(unknown_version)} mod(s) have no detectable version and were skipped."
+        if unknown_version
+        else ""
+    )
     if not updates:
-        if hasattr(self, "toast"):
-            self.toast.success(" All installed mods are up to date!")
-        else:
-            QMessageBox.information(
-                self,
-                "Up to Date!",
-                " <b>All installed mods are up to date!</b><br>No newer versions were found on sp-mod.com.",
-            )
+        QMessageBox.information(
+            self,
+            "Up to Date!",
+            "<b>All mods with a known version are up to date.</b><br>No newer versions were found on sp-mod.com."
+            + skipped_note.replace("\n", "<br>"),
+        )
         return
 
     upd_list = "\n".join(
@@ -997,7 +1006,7 @@ def check_installed_mod_updates(self, *args):
         self,
         "Mod Updates Available",
         f" <b>{len(updates)} mod update(s) available</b>:\n\n"
-        f"{upd_list}{extra}\n\n"
+        f"{upd_list}{extra}{skipped_note}\n\n"
         f"Would you like to download and install all available updates now?",
         QMessageBox.Yes | QMessageBox.No,
     )
