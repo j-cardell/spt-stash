@@ -14,7 +14,8 @@ from .http import urlopen_retry, urlopen_with_certs
 
 LISTING_URL = "https://sp-mod.com/mods?perPage=50&page={page}"
 PAGE_DELAY = 0.4  # seconds between pages of a full fetch, so a big catalog doesn't trip sp-mod.com's rate limit
-SYNC_MAX_PAGES = 5  # incremental sync looks at most this deep before falling back to a full fetch
+SYNC_SAFETY_PAGES = 300  # runaway guard only; the sync normally stops after a page or two
+FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
 
 
 def parse_listing(raw_html):
@@ -126,35 +127,43 @@ class RSSFetcherThread(QThread):
         return mods
 
     def _sync(self, cache):
-        """Bring a cached catalog up to date in ~2 requests. Returns (merged, changed), or None -> full fetch.
+        """Bring a cached catalog up to date. Returns (merged, changed), or None -> do a full fetch.
 
-        Relies on the Forge listing newest-first by id, and on ?order=updated surfacing version bumps.
-        Anything unexpected (unordered ids, cache older than SYNC_MAX_PAGES pages) returns None so the caller
-        falls back to a full fetch rather than silently missing mods.
+        New mods: walk the newest-first listing until a page contains a mod we already have, so a few days
+        stale costs ~2 requests and weeks stale costs a few more, never more than a full fetch. Version bumps:
+        walk ?order=updated until two clean pages in a row (a page of description-only edits can precede a bump).
+        Returns None only if the site's ordering looks wrong, so we never silently miss mods.
         """
         known = {m["link"] for m in cache}
         merged, changed_any = list(cache), False
-        for page in range(1, SYNC_MAX_PAGES + 1):  # new mods: walk newest-first until we meet one we know
+        for page in range(1, SYNC_SAFETY_PAGES + 1):
             entries = parse_listing(self._page(LISTING_URL.format(page=page)))
+            if not entries:
+                break  # ran off the end of the catalog
             ids = [int(re.search(r"/mod/(\d+)/", e["link"]).group(1)) for e in entries]
-            if not entries or ids != sorted(ids, reverse=True):
+            if ids != sorted(ids, reverse=True):
                 return None
-            fresh_ids = [e for e in entries if e["link"] not in known]
             merged, n_new, n_changed = merge_catalog(merged, entries)
             changed_any |= bool(n_new or n_changed)
-            if len(fresh_ids) < len(entries):
-                break
-            if page == SYNC_MAX_PAGES:
-                return None
+            if any(e["link"] in known for e in entries):
+                break  # reached mods we already have; everything older is cached
             time.sleep(PAGE_DELAY)
-        for page in range(1, SYNC_MAX_PAGES + 1):  # version bumps: most recently updated first
+        clean = 0
+        for page in range(1, SYNC_SAFETY_PAGES + 1):
             time.sleep(PAGE_DELAY)
             entries = parse_listing(self._page(LISTING_URL.format(page=page) + "&order=updated"))
+            if not entries:
+                break
             merged, n_new, n_changed = merge_catalog(merged, entries)
             changed_any |= bool(n_new or n_changed)
-            if not n_new and not n_changed:
-                return merged, changed_any
-        return None  # still finding changes on the last page: the cache is too stale to patch
+            clean = 0 if (n_new or n_changed) else clean + 1
+            if clean == 2:
+                break
+        return merged, changed_any
+
+    def _full_refresh_due(self):
+        stamp = paths.CATALOG_CACHE_FILE.with_suffix(".full")
+        return not stamp.exists() or time.time() - stamp.stat().st_mtime > FULL_REFRESH_DAYS * 86400
 
     def run(self):
         try:
@@ -175,12 +184,16 @@ class RSSFetcherThread(QThread):
                     if changed:
                         self._save(merged)
                         self.fetched.emit(merged)
-                    return
-                self.progress.emit("Catalog changed too much since last time, doing a full refresh...")
+                    if not self._full_refresh_due():
+                        return
+                    self.progress.emit("Refreshing the full catalog in the background...")
+                else:
+                    self.progress.emit("Catalog changed too much since last time, doing a full refresh...")
 
             mods = self._full_fetch()
             if mods:  # never cache a truncated catalog
                 self._save(mods)
+                paths.CATALOG_CACHE_FILE.with_suffix(".full").touch()
                 self.fetched.emit(mods)
         except Exception as e:
             self.error.emit(str(e))

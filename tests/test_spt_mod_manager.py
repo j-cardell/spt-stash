@@ -6,8 +6,10 @@ Tests catalog matching, semver parsing, metadata sidecars, preset exports, and s
 
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -383,7 +385,7 @@ class TestSPTModManagerCore(unittest.TestCase):
         with mock.patch.object(W.time, "sleep", lambda s: None):
             merged, changed = t._sync(W.parse_listing(page))
             self.assertFalse(changed)
-            self.assertEqual(len(calls), 2)  # newest page + one updated page when nothing changed
+            self.assertEqual(len(calls), 3)  # newest page + two clean updated pages when nothing changed
             calls.clear()
             t._page = lambda url: block(1, "a", "A", "1") + block(2, "b", "B", "1")  # ids ascending: site changed
             self.assertIsNone(t._sync(W.parse_listing(page)))  # falls back to a full fetch
@@ -402,6 +404,50 @@ class TestSPTModManagerCore(unittest.TestCase):
         ):
             self.assertEqual(http.urlopen_retry("u", on_wait=lambda w: None), "ok")
         self.assertEqual(waits, [2])
+
+    def test_sync_walks_until_it_meets_a_cached_mod(self):
+        from spt_stash.catalog import workers as W
+
+        def block(i):
+            return (
+                f'<a href="https://sp-mod.com/mod/{i}/m{i}"><span class="group-hover:underline">Mod {i}</span>'
+                f'<span class="text-nowrap font-light text-gray-400">1.0.0</span></a>'
+            )
+
+        def page(n):  # 10 mods per page, ids 100 downwards
+            return "".join(block(100 - (n - 1) * 10 - k) for k in range(10))
+
+        cache = W.parse_listing("".join(block(i) for i in range(60, 0, -1)))  # has ids 60..1; ids 61..100 are new
+        calls = []
+        t = W.RSSFetcherThread()
+
+        def fake(url):
+            calls.append(url)
+            m = re.search(r"page=(\d+)", url)
+            return page(int(m.group(1))) if "order=updated" not in url else page(1)
+
+        t._page = fake
+        with mock.patch.object(W.time, "sleep", lambda s: None):
+            merged, changed = t._sync(cache)
+        new_pages = [u for u in calls if "order=updated" not in u]
+        self.assertEqual(len(merged), 100)  # all 40 new mods, however many pages that took
+        self.assertTrue(changed)
+        self.assertEqual(len(new_pages), 5)  # pages 1-4 are all new, page 5 reaches cached mods and stops
+
+    def test_full_refresh_due(self):
+        from spt_stash import paths as P
+        from spt_stash.catalog import workers as W
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(P, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
+                t = W.RSSFetcherThread()
+                self.assertTrue(t._full_refresh_due())  # never fully refreshed
+                stamp = Path(d) / "catalog.full"
+                stamp.touch()
+                self.assertFalse(t._full_refresh_due())
+                old = time.time() - (W.FULL_REFRESH_DAYS + 1) * 86400
+                os.utime(stamp, (old, old))
+                self.assertTrue(t._full_refresh_due())
 
 
 if __name__ == "__main__":
