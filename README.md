@@ -16,6 +16,8 @@
 - **Picks up hand-installed mods**: mods you dropped into `BepInEx/plugins` or `user/mods` yourself are moved into the stash and linked back, so they show up and can be toggled like any other.
 - **Bulk actions**: select several mods and enable, disable, or delete them together.
 - **Update checker**: compares installed versions against the Forge catalog and can update everything in one go. Versions are read from the Forge install or from the plugin itself, so hand-installed plugins are compared correctly. A mod whose version can't be determined is skipped rather than offered for reinstall.
+- **Per-mod update switch**: tick or untick "Check the Forge for updates" when you install from a file, or right-click any installed mod. An unticked mod is marked **Pinned**: it is never looked up on the Forge or offered updates, so you can keep an exact version.
+- **Bundled mods**: when an archive ships another mod inside it (Epic's All in One includes Project Refresh), that part gets its own identity and a **Bundled** chip. Click the chip to see what it came with. Bundled parts update with their bundle.
 - **Dependency audit**: finds missing or disabled dependencies and offers to fix them.
 - **Forge browser**: search and filter the catalog (five sort modes, target SPT version), then install with automatic dependency handling. The catalog is cached and topped up with a couple of requests at startup, so new mods and version bumps show up without a full re-download. Downloads and installs show progress in a bar at the bottom of the window, and rate limits from the site are retried automatically.
 - **Presets**: save the set of enabled mods as a preset, apply it later (missing mods are downloaded for you), and export or import presets as HTML manifests.

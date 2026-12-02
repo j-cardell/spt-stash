@@ -450,6 +450,45 @@ class TestSPTModManagerCore(unittest.TestCase):
                 os.utime(stamp, (old, old))
                 self.assertTrue(t._full_refresh_due())
 
+    def test_manifest_round_trips_and_is_script_safe(self):
+        preset = {
+            "name": "Round Trip",
+            "spt_version": "SPT 4.1.6",
+            "mods": [{"name": "m", "title": "Evil </script><b>x</b>", "author": "a", "version": "1.0", "type": "Client", "link": ""}],
+        }
+        out = manifest.generate_html_stash_manifest(preset)
+        m = re.search(r'<script id="(?:stash-)?manifest-data" type="application/json">\s*(\{.*?\})\s*</script>', out, re.DOTALL)
+        self.assertIsNotNone(m)  # the importer's pattern finds what the exporter wrote
+        self.assertEqual(json.loads(m.group(1))["mods"][0]["title"], "Evil </script><b>x</b>")
+        self.assertEqual(out.count("</script>"), out.count("<script"))  # mod text did not close the data block
+
+    def test_meta_keeps_update_flag_and_bundle_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            mod = Path(d) / "Mod"
+            mod.mkdir()
+            metadata.save_mod_meta(mod, {"title": "T", "check_updates": False, "bundled_in": {"title": "Big Bundle"}})
+            got = metadata.load_mod_meta(mod)
+            self.assertIs(got["check_updates"], False)
+            self.assertEqual(got["bundled_in"]["title"], "Big Bundle")
+            metadata.save_mod_meta(mod, {"title": "T"})  # ordinary mods stay clean: no flag, no note
+            self.assertNotIn("check_updates", metadata.load_mod_meta(mod))
+            self.assertNotIn("bundled_in", metadata.load_mod_meta(mod))
+
+    def test_exact_match_does_not_guess(self):
+        from spt_stash.catalog.matching import find_exact_catalog_match
+
+        cat = [
+            {"title": "Project Refresh", "link": "https://sp-mod.com/mod/3456/project-refresh"},
+            {"title": "Coop Quest Tracker", "link": "https://sp-mod.com/mod/1140/coop-quest-tracker"},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps(cat))
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                self.assertEqual(find_exact_catalog_match("ProjectRefresh")["link"], cat[0]["link"])
+                self.assertIsNone(find_exact_catalog_match("DrakiaXYZ-QuestTracker"))  # close, not equal: no match
+                self.assertIsNone(find_exact_catalog_match("SAIN"))
+
 
 if __name__ == "__main__":
     unittest.main()

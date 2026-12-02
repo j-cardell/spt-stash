@@ -24,6 +24,10 @@ def save_mod_meta(staged_path, meta_dict):
             "fika_status": meta_dict.get("fika_status", "Unknown"),
             "source": meta_dict.get("source", "catalog" if meta_dict.get("link") else "local_archive_unlisted"),
         }
+        if meta_dict.get("check_updates") is False:  # only written when switched off; absent means "check"
+            data["check_updates"] = False
+        if meta_dict.get("bundled_in"):  # {title, version, link, author} of the archive this part shipped in
+            data["bundled_in"] = meta_dict["bundled_in"]
         with open(meta_file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except Exception:

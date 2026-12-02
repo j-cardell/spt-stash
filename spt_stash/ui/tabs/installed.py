@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog.dependencies import fetch_mod_dependencies_sync
-from ...catalog.matching import find_best_catalog_match_global, resolve_author_profile_url
+from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
 from ...catalog.workers import ModDetailFetcherThread
 from ...staging.links import (
     adopt_unmanaged_mods,
@@ -292,7 +292,9 @@ def load_installed_mods(self):
 
     def get_mod_group_key(item):
         meta = load_mod_meta(item) or {}
-        matched = find_best_catalog_match_global(item.name)
+        tracked = meta.get("check_updates", True)
+        # Mods switched off for update checks are never looked up on the Forge, so they can't be mis-matched.
+        matched = find_best_catalog_match_global(item.name) if tracked else None
         changed = False
 
         if matched and matched.get("title"):
@@ -307,6 +309,14 @@ def load_installed_mods(self):
             version = detect_version(item, item.name)
             if version:
                 meta["version"] = version
+                changed = True
+        # Self-repair: an installed copy can't be newer than the Forge's latest release. When it claims to be (an old
+        # install stamped a bundle's version on a part, e.g. Project Refresh "5.0.4"), trust the plugin's own version.
+        exact = find_exact_catalog_match(item.name) if tracked else None
+        if exact and meta.get("version") and is_version_newer(meta["version"], exact.get("version", "")):
+            read = detect_version(item, "")
+            if read and read != meta["version"]:
+                meta["version"] = read
                 changed = True
         if changed:
             save_mod_meta(item, meta)
@@ -366,6 +376,8 @@ def load_installed_mods(self):
             if known and not mm.get("version"):
                 mm["version"] = known
                 save_mod_meta(p, mm)
+        m["track_updates"] = all(mm.get("check_updates", True) for _, mm in metas)
+        m["bundled_in"] = next((mm["bundled_in"] for _, mm in metas if mm.get("bundled_in")), None)
         c_on = any(p[2] for p in m["client_items"]) if m["has_client"] else False
         s_on = any(p[2] for p in m["server_items"]) if m["has_server"] else False
 
@@ -465,7 +477,22 @@ def render_installed_mods(self, mods):
         else:
             lbl_name.setStyleSheet(f"font-weight: 600; font-size: 13px; color: {TEXT};")
         lbl_name.clicked.connect(lambda _m=mod: self.show_installed_mod_detail(_m))
-        name_layout.addWidget(lbl_name)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        name_row.addWidget(lbl_name)
+        if mod.get("bundled_in"):
+            chip = ClickableLabel("Bundled")
+            chip.setProperty("pill", "muted")
+            chip.setToolTip(f"Installed as part of {mod['bundled_in'].get('title', 'a bundle')}. Click for details.")
+            chip.clicked.connect(lambda _m=mod: show_bundle_info(self, _m))
+            name_row.addWidget(chip)
+        if not mod.get("track_updates", True):
+            chip = QLabel("Pinned")
+            chip.setProperty("pill", "warn")
+            chip.setToolTip("Not checked for updates. Right-click the mod to turn update checks back on.")
+            name_row.addWidget(chip)
+        name_row.addStretch()
+        name_layout.addLayout(name_row)
 
         if author_str and author_str != "Community":
             if mod["disabled"]:
@@ -927,6 +954,8 @@ def show_installed_table_context_menu(self, pos):
     is_disabled = mod.get("disabled", False)
     act_toggle = menu.addAction(" Enable Mod" if is_disabled else " Disable Mod")
     act_check_upd = menu.addAction(" Check for Updates")
+    tracked = mod.get("track_updates", True)
+    act_track = menu.addAction(" Stop Checking This Mod for Updates" if tracked else " Check This Mod for Updates Again")
     menu.addSeparator()
 
     act_copy_path = menu.addAction(" Copy Path to Clipboard")
@@ -949,6 +978,8 @@ def show_installed_table_context_menu(self, pos):
         self.toggle_mod(mod)
     elif action == act_check_upd:
         self.check_installed_mod_updates()
+    elif action == act_track:
+        set_update_tracking(self, mod, not tracked)
     elif action == act_copy_path:
         staged_p = mod.get("staged_path")
         if staged_p:
@@ -961,13 +992,61 @@ def show_installed_table_context_menu(self, pos):
         self.delete_mod(mod)
 
 
+def set_update_tracking(self, mod, track):
+    """Turn Forge lookups and update checks on or off for every part of an installed mod."""
+    for item in mod.get("client_items", []) + mod.get("server_items", []):
+        staged = item[0]
+        meta = load_mod_meta(staged) or {}
+        if track:
+            meta.pop("check_updates", None)
+        else:
+            meta["check_updates"] = False
+        save_mod_meta(staged, meta)
+    if hasattr(self, "toast"):
+        self.toast.info(f"{mod['name']}: update checks {'on' if track else 'off (pinned)'}")
+    self.load_installed_mods()
+
+
+def show_bundle_info(self, mod):
+    b = mod.get("bundled_in") or {}
+    meta = load_mod_meta(mod["staged_path"]) or {}
+    box = QMessageBox(self)
+    box.setIcon(QMessageBox.Information)
+    box.setWindowTitle("Part of a bundle")
+    ver = f" v{html.escape(str(b.get('version')))}" if b.get("version") else ""
+    box.setText(
+        f"<b>{html.escape(mod['name'])}</b> came inside <b>{html.escape(str(b.get('title', 'another mod')))}</b>{ver}.<br><br>"
+        "The bundle ships its own copy of this mod, so its version can differ from the standalone release on the "
+        "Forge. It is not checked for updates on its own; it updates when its bundle does."
+    )
+    open_bundle = open_standalone = None
+    if b.get("link"):
+        open_bundle = box.addButton("Open the bundle's page", QMessageBox.ActionRole)
+    if meta.get("link") and meta.get("link") != b.get("link"):
+        open_standalone = box.addButton("Open its own Forge page", QMessageBox.ActionRole)
+    box.addButton("Close", QMessageBox.RejectRole)
+    box.exec()
+    clicked = box.clickedButton()
+    if open_bundle is not None and clicked is open_bundle:
+        QDesktopServices.openUrl(QUrl(b["link"]))
+    elif open_standalone is not None and clicked is open_standalone:
+        QDesktopServices.openUrl(QUrl(meta["link"]))
+
+
 def check_installed_mod_updates(self, *args):
     if not hasattr(self, "all_installed_mods") or not self.all_installed_mods:
         self.load_installed_mods()
 
     updates = []
     unknown_version = []
+    pinned = bundled = 0
     for mod in getattr(self, "all_installed_mods", []):
+        if not mod.get("track_updates", True):
+            pinned += 1
+            continue
+        if mod.get("bundled_in"):
+            bundled += 1  # it updates when its bundle does
+            continue
         staged_p = mod.get("staged_path")
         meta = load_mod_meta(staged_p) if staged_p else {}
         matched = find_best_catalog_match_global(mod["name"])
@@ -990,11 +1069,14 @@ def check_installed_mod_updates(self, *args):
                 }
             )
 
-    skipped_note = (
-        f"\n\n{len(unknown_version)} mod(s) have no detectable version and were skipped."
-        if unknown_version
-        else ""
-    )
+    notes = []
+    if unknown_version:
+        notes.append(f"{len(unknown_version)} mod(s) have no detectable version and were skipped.")
+    if pinned:
+        notes.append(f"{pinned} pinned mod(s) are not checked.")
+    if bundled:
+        notes.append(f"{bundled} bundled mod(s) update with their bundle.")
+    skipped_note = ("\n\n" + " ".join(notes)) if notes else ""
     if not updates:
         QMessageBox.information(
             self,

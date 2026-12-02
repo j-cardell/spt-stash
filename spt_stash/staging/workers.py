@@ -13,7 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from .. import paths
 from ..catalog.dependencies import fetch_mod_dependencies_sync
 from ..catalog.http import urlopen_retry
-from ..catalog.matching import find_best_catalog_match_global
+from ..catalog.matching import find_best_catalog_match_global, find_exact_catalog_match
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..system.procenv import external_env
 from .links import create_relative_symlink
@@ -73,10 +73,11 @@ def install_game_root_files(extract_dir, game_root):
 class ModInstallerThread(QThread):
     finished = Signal(bool, str)
 
-    def __init__(self, archive_path, mod_info=None, excluded_files=None):
+    def __init__(self, archive_path, mod_info=None, excluded_files=None, track_updates=True):
         super().__init__()
         self.archive_path = Path(archive_path)
         self.mod_info = mod_info
+        self.track_updates = track_updates  # False: keep this exact version, never look it up on the Forge
         self.excluded_files = set(excluded_files) if excluded_files else set()
         self._staged_parts = []
 
@@ -93,10 +94,40 @@ class ModInstallerThread(QThread):
         if not target_staged.is_dir():
             return
         self._staged_parts.append(target_staged)
-        meta = self.mod_info
-        if not meta:
-            # What the archive actually is: the plugin's own version, else the file name; never the catalog's latest.
-            version = detect_version(target_staged, self.archive_path.stem)
+        # What the archive actually is: the plugin's own version, else the file name; never the catalog's latest.
+        version = detect_version(target_staged, self.archive_path.stem)
+        clean_disp = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", target_staged.name, flags=re.I))
+
+        if not self.track_updates:
+            meta = {
+                "name": target_staged.name,
+                "title": clean_disp,
+                "link": "",
+                "author": "Local Archive",
+                "version": version,
+                "category": "Custom Local Mod",
+                "description": f"Installed from {self.archive_path.name}; not checked against the Forge.",
+                "source": "local_archive_pinned",
+                "check_updates": False,
+            }
+        elif self.mod_info:
+            meta = self.mod_info
+            # An archive can ship another Forge mod inside it (Epic's All in One ships Project Refresh). That part
+            # gets its own identity and a note of what it came with, not the bundle's title and version.
+            own = find_exact_catalog_match(target_staged.name)
+            if own and own.get("link") and own["link"] != meta.get("link"):
+                meta = {
+                    **own,
+                    "author": own.get("creator", "Community"),
+                    "version": detect_version(target_staged, ""),
+                    "bundled_in": {
+                        "title": meta.get("title", ""),
+                        "version": meta.get("version", ""),
+                        "link": meta.get("link", ""),
+                        "author": meta.get("creator") or meta.get("author", ""),
+                    },
+                }
+        else:
             matched = find_best_catalog_match_global(target_staged.name) or find_best_catalog_match_global(
                 self.archive_path.name
             )
@@ -113,7 +144,6 @@ class ModInstallerThread(QThread):
                     "source": "local_archive_matched",
                 }
             else:
-                clean_disp = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", target_staged.name, flags=re.I))
                 meta = {
                     "name": target_staged.name,
                     "title": clean_disp,
