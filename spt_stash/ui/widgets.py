@@ -194,6 +194,9 @@ class SearchField(QWidget):
     def text(self):
         return self.line_edit.text()
 
+    def setText(self, text):  # the SVM prompt pre-fills the Browse search through this
+        self.line_edit.setText(text)
+
 
 
 

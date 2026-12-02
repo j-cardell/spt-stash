@@ -28,7 +28,7 @@ from ... import paths
 from ...catalog.dependencies import check_dep_status
 from ...catalog.matching import find_best_catalog_match_global
 from ...manifest import generate_html_stash_manifest
-from ...paths import CATALOG_CACHE_FILE, PRESETS_DIR
+from ...paths import PRESETS_DIR
 from ...staging.links import create_relative_symlink
 from ...staging.metadata import load_mod_meta
 from ..dialogs import SavePresetDialog
@@ -502,12 +502,8 @@ def export_selected_preset(self):
         return
 
     try:
-        html_out = generate_html_stash_manifest(
-            manifest_title=f"SPT Stash Preset — {name}",
-            installed_spt_version=preset.get("spt_version", "SPT 4.1.3"),
-            active_mods=preset.get("mods", []),
-            catalog_cache_file=CATALOG_CACHE_FILE,
-        )
+        # file_path is bookkeeping for the Delete button; it isn't JSON and must not leak into a shared manifest.
+        html_out = generate_html_stash_manifest({k: v for k, v in preset.items() if k != "file_path"})
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(html_out)
         if hasattr(self, "toast"):
@@ -529,7 +525,7 @@ def import_preset_file(self):
     try:
         if p.suffix.lower() == ".html":
             content = p.read_text(encoding="utf-8")
-            match = re.search(r'<script id="manifest-data" type="application/json">\s*(\{.*?\})\s*</script>', content, re.DOTALL)
+            match = re.search(r'<script id="(?:stash-)?manifest-data" type="application/json">\s*(\{.*?\})\s*</script>', content, re.DOTALL)
             if match:
                 data = json.loads(match.group(1))
             else:
@@ -615,10 +611,16 @@ def export_stash_manifest(self):
 
     try:
         html_out = generate_html_stash_manifest(
-            manifest_title="SPT Stash — Installed Mods Manifest",
-            installed_spt_version=getattr(self, "installed_spt_ver", "SPT 4.1.3"),
-            active_mods=active_mods,
-            catalog_cache_file=CATALOG_CACHE_FILE,
+            {
+                "name": "SPT Stash — Installed Mods Manifest",
+                "spt_version": getattr(self, "installed_spt_ver", "SPT 4.1.3"),
+                "total_packages": len(active_mods),
+                "total_files": sum(
+                    len(m.get("client_items", [])) + len(m.get("server_items", []))
+                    for m in getattr(self, "all_installed_mods", [])
+                ),
+                "mods": active_mods,
+            }
         )
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(html_out)

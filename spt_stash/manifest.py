@@ -50,7 +50,7 @@ def generate_html_stash_manifest(manifest):
         </div>
         """
 
-    json_data = json.dumps(manifest, indent=2)
+    json_data = json.dumps(manifest, indent=2).replace("</", "<\\/")  # a "</script>" in mod text must not end the data block
 
     return f"""<!DOCTYPE html>
 <html lang="en">
