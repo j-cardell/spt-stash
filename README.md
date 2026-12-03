@@ -154,6 +154,7 @@ To add SPT Stash to your application menu, run `python3 install_desktop_shortcut
 ```bash
 python3 run_tests.py   # lint plus headless unit tests
 ruff check             # linter only
+tests/ui/run.sh        # drives the real window in a Debian 13 container (needs podman), see tests/ui/README.md
 ```
 
 ---

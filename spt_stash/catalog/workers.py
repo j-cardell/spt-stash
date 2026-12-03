@@ -105,12 +105,16 @@ class RSSFetcherThread(QThread):
         self.force_refresh = False
 
     def _page(self, url):
-        return urlopen_retry(url, timeout=10).read().decode("utf-8")
+        # Short timeout and a stop hook: closing the window asks this thread to finish (requestInterruption) and
+        # waits for it. terminate() on a thread that is mid-Python can deadlock the whole process.
+        return urlopen_retry(url, timeout=5, stop=self.isInterruptionRequested).read().decode("utf-8")
 
     def _full_fetch(self):
         """Every page, with a pause between them. Returns the list, or None if it could not finish."""
         mods, seen = [], set()
         for page in range(1, 400):  # safety cap only; the loop ends on the first short/empty page
+            if self.isInterruptionRequested():
+                return None
             try:
                 entries = parse_listing(self._page(LISTING_URL.format(page=page)))
             except Exception as e:
@@ -137,6 +141,8 @@ class RSSFetcherThread(QThread):
         known = {m["link"] for m in cache}
         merged, changed_any = list(cache), False
         for page in range(1, SYNC_SAFETY_PAGES + 1):
+            if self.isInterruptionRequested():
+                return merged, changed_any
             entries = parse_listing(self._page(LISTING_URL.format(page=page)))
             if not entries:
                 break  # ran off the end of the catalog
@@ -150,6 +156,8 @@ class RSSFetcherThread(QThread):
             time.sleep(PAGE_DELAY)
         clean = 0
         for page in range(1, SYNC_SAFETY_PAGES + 1):
+            if self.isInterruptionRequested():
+                return merged, changed_any
             time.sleep(PAGE_DELAY)
             entries = parse_listing(self._page(LISTING_URL.format(page=page) + "&order=updated"))
             if not entries:
@@ -179,6 +187,8 @@ class RSSFetcherThread(QThread):
                     result = self._sync(cache)
                 except Exception:
                     result = None
+                if self.isInterruptionRequested():
+                    return
                 if result is not None:
                     merged, changed = result
                     if changed:

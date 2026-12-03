@@ -398,7 +398,7 @@ class ModItemDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
-        status, _ = check_dep_status(mod.get("title", ""))
+        status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
 
         if status == "ENABLED":
             border_color = QColor(SUCCESS)

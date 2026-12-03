@@ -405,7 +405,7 @@ class TestSPTModManagerCore(unittest.TestCase):
             http.time, "sleep", lambda s: waits.append(s)
         ):
             self.assertEqual(http.urlopen_retry("u", on_wait=lambda w: None), "ok")
-        self.assertEqual(waits, [2])
+        self.assertEqual(sum(waits), 2)  # honours Retry-After; slept in 0.25s slices so a stop request can cut in
 
     def test_sync_walks_until_it_meets_a_cached_mod(self):
         from spt_stash.catalog import workers as W
@@ -489,6 +489,99 @@ class TestSPTModManagerCore(unittest.TestCase):
                 self.assertEqual(find_exact_catalog_match("ProjectRefresh")["link"], cat[0]["link"])
                 self.assertIsNone(find_exact_catalog_match("DrakiaXYZ-QuestTracker"))  # close, not equal: no match
                 self.assertIsNone(find_exact_catalog_match("SAIN"))
+
+    def test_dependency_status_uses_the_forge_link_and_clean_titles(self):
+        from spt_stash.catalog import dependencies as D
+
+        card = (
+            '<a href="https://sp-mod.com/mod/2310/wtt-commonlib"><p class="truncate">WTT - CommonLib</span>\n'
+            '<span class="shrink-0"><!--[if BLOCK]><![endif]--></span></p></a>'
+        )
+        page = '<a href="https://sp-mod.com/mod/1/self">x</a>' + card
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            old = (paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR)
+            try:
+                paths.apply_spt_root(root)
+                for side in (paths.STAGED_CLIENT, paths.STAGED_SERVER):
+                    side.mkdir(parents=True)
+                # installed under folder names that look nothing like the Forge title
+                for side, live, name in ((paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR, "WTT-ClientCommonLib"),
+                                         (paths.STAGED_SERVER, paths.SERVER_MODS_DIR, "WTT-ServerCommonLib")):
+                    (side / name).mkdir()
+                    metadata.save_mod_meta(side / name, {"title": "WTT - CommonLib", "link": "https://sp-mod.com/mod/2310/wtt-commonlib"})
+                    live.mkdir(parents=True)
+                    links.create_relative_symlink(side / name, live / name)
+                D._index_cache = (0.0, {})
+                with mock.patch.object(D, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: page.encode())), \
+                        mock.patch.object(D, "find_spt_root", lambda: root):
+                    deps = D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/1/self"})
+                self.assertEqual([x["title"] for x in deps], ["WTT - CommonLib"])  # no leftover markup in the title
+                self.assertEqual(deps[0]["status"], "ENABLED")  # found by Forge id, not by guessing the folder name
+                self.assertEqual(D.check_dep_status("Something Else", "https://sp-mod.com/mod/9999/nope")[0], "MISSING")
+                (paths.CLIENT_MODS_DIR / "WTT-ClientCommonLib").unlink()
+                (paths.SERVER_MODS_DIR / "WTT-ServerCommonLib").unlink()
+                D._index_cache = (0.0, {})
+                self.assertEqual(D.check_dep_status("WTT - CommonLib", "https://sp-mod.com/mod/2310/x")[0], "STAGED_DISABLED")
+            finally:
+                paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR = old
+                D._index_cache = (0.0, {})
+
+    def test_failed_dependency_fetch_is_reported(self):
+        import io
+        import urllib.error
+
+        from spt_stash.catalog import dependencies as D
+
+        err = urllib.error.HTTPError("u", 429, "Too Many", {"Retry-After": "0"}, io.BytesIO(b""))
+        errors = []
+        with mock.patch.object(D, "urlopen_retry", side_effect=err):
+            self.assertEqual(D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/5/x"}, errors=errors), [])
+        self.assertEqual(errors, ["https://sp-mod.com/mod/5/x"])  # caller can tell "Forge said no" from "no dependencies"
+
+    def test_list_7z_paths_parses_the_machine_readable_listing(self):
+        from spt_stash.ui import dialogs
+
+        # real `7z l -slt -ba` output from 7-Zip 25.01 (folders carry 'Attributes = D ...', no 'Folder =' line)
+        out = (
+            "Path = BepInEx\nSize = 0\nPacked Size = 0\nAttributes = D drwxr-xr-x\nCRC = \n\n"
+            "Path = BepInEx/plugins\nSize = 0\nPacked Size = 0\nAttributes = D drwxr-xr-x\nCRC = \n\n"
+            "Path = BepInEx/plugins/DrakiaXYZ-BigBrain.dll\nSize = 43520\nPacked Size = 16558\nAttributes = A -rw-r--r--\n\n"
+            "Path = old/style\nFolder = +\n\n"  # older 7-Zip builds
+        )
+        done = mock.Mock(returncode=0, stdout=out, stderr="")
+        with mock.patch.object(dialogs.subprocess, "run", return_value=done) as run:
+            self.assertEqual(
+                dialogs.list_7z_paths("x.7z"),
+                ["BepInEx/", "BepInEx/plugins/", "BepInEx/plugins/DrakiaXYZ-BigBrain.dll", "old/style/"],
+            )
+        self.assertIn("-slt", run.call_args.args[0])  # never the human table with its banner
+        with mock.patch.object(dialogs.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="", stderr="boom")):
+            with self.assertRaises(RuntimeError):
+                dialogs.list_7z_paths("x.7z")
+
+    def test_catalog_thread_stops_when_asked(self):
+        from PySide6.QtWidgets import QApplication
+
+        from spt_stash.catalog import workers as W
+
+        self._qapp = QApplication.instance() or QApplication([])  # the window test shares this one: it must be a QApplication
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps([{"title": "A", "link": "https://sp-mod.com/mod/5/a", "version": "1", "spt_version": ""}]))
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                t = W.RSSFetcherThread()
+
+                def slow_page(url):  # a listing request that is still in flight when the window closes
+                    while not t.isInterruptionRequested():
+                        time.sleep(0.01)
+                    raise InterruptedError
+
+                t._page = slow_page
+                t.start()
+                time.sleep(0.3)
+                t.requestInterruption()
+                self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
 
 if __name__ == "__main__":

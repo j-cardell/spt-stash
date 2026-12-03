@@ -3,17 +3,53 @@
 
 import html
 import re
+import time
 
 from .. import paths
-from ..catalog.http import urlopen_with_certs
+from ..catalog.http import urlopen_retry
 from ..catalog.matching import (
     find_best_catalog_match_global,  # noqa: F401  (re-exported)
 )
 from ..paths import find_spt_root
+from ..staging.metadata import load_mod_meta
+
+_INDEX_TTL = 2.0  # the UI asks this per painted row; a few seconds stale is fine
+_index_cache = (0.0, {})
 
 
-def check_dep_status(dep_title):
-    """Return (status, path) where status ∈ {ENABLED, STAGED_DISABLED, MISSING}."""
+def _installed_by_forge_id():
+    """{forge mod id: [(staged path, live path)]} from the metadata of every mod in the stash."""
+    global _index_cache
+    if time.monotonic() - _index_cache[0] < _INDEX_TTL:
+        return _index_cache[1]
+    index = {}
+    for staged_root, live_dir in ((paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR), (paths.STAGED_SERVER, paths.SERVER_MODS_DIR)):
+        if not staged_root.is_dir():
+            continue
+        for p in staged_root.iterdir():
+            m = re.search(r"/mod/(\d+)/", (load_mod_meta(p) or {}).get("link", "")) if not p.name.startswith(".") else None
+            if m:
+                index.setdefault(m.group(1), []).append((p, live_dir / p.name))
+    _index_cache = (time.monotonic(), index)
+    return index
+
+
+def check_dep_status(dep_title, dep_link=None):
+    """Return (status, path) where status ∈ {ENABLED, STAGED_DISABLED, MISSING}.
+
+    A dependency's Forge link is exact: if an installed mod was recorded with the same Forge mod id it IS that
+    mod, whatever its folder is called ("WTT - CommonLib" is installed as WTT-ClientCommonLib + WTT-ServerCommonLib).
+    The folder-name guess below only runs when there is no link or nothing installed carries it.
+    """
+    if dep_link:
+        m = re.search(r"/mod/(\d+)/", dep_link)
+        hits = _installed_by_forge_id().get(m.group(1)) if m else None
+        if hits:
+            for _staged, live in hits:
+                if live.is_symlink() or live.exists():
+                    return "ENABLED", live
+            return "STAGED_DISABLED", hits[0][0]
+
     spt_root = find_spt_root()
     staged_dir = paths.STAGED_DIR
 
@@ -83,8 +119,13 @@ def _enrich_mod_info(mod_info, raw_html):
     mod_info.setdefault("has_ai", bool(re.search(r"Includes AI Generated Content", raw_html, re.I)))
 
 
-def fetch_mod_dependencies_sync(mod_info):
-    """Scrape a mod page and return [{"title","link","status","path","installed"}, ...]"""
+def fetch_mod_dependencies_sync(mod_info, errors=None, tries=1, timeout=10):
+    """Scrape a mod page and return [{"title","link","status","path","installed"}, ...].
+
+    A page that can't be fetched yields [], so pass a list as `errors` to learn which ones failed (otherwise "no
+    dependencies" and "the Forge said 429" look identical). tries>1 backs off on rate limits; the UI-thread callers
+    keep tries=1 so a busy Forge never freezes the window.
+    """
     deps = []
     seen = set()
     url = mod_info.get("link") if isinstance(mod_info, dict) else str(mod_info)
@@ -92,7 +133,7 @@ def fetch_mod_dependencies_sync(mod_info):
         return deps
 
     try:
-        raw_html = urlopen_with_certs(url, timeout=6).read().decode("utf-8")
+        raw_html = urlopen_retry(url, timeout=timeout, tries=tries).read().decode("utf-8")
 
         _enrich_mod_info(mod_info, raw_html)
 
@@ -108,9 +149,11 @@ def fetch_mod_dependencies_sync(mod_info):
                     r"class=[\"'][^\"']*truncate[^\"']*[\"'][^>]*>\s*(.*?)\s*</p>", inner, re.DOTALL
                 ) or re.search(r"alt=[\"']([^\"']+)[\"']", inner)
                 if title_m:
-                    clean_title = html.unescape(title_m.group(1).strip())
+                    # The match runs on to the next </p>, past the name into the card's other markup; the name is the
+                    # text before the first tag.
+                    clean_title = " ".join(html.unescape(title_m.group(1).split("<", 1)[0]).split())
                     seen.add(link)
-                    status, path = check_dep_status(clean_title)
+                    status, path = check_dep_status(clean_title, link)
                     deps.append(
                         {
                             "title": clean_title,
@@ -122,4 +165,6 @@ def fetch_mod_dependencies_sync(mod_info):
                     )
     except Exception as e:
         print(f"Sync dep fetch error for {url}: {e}")
+        if errors is not None:
+            errors.append(url)
     return deps

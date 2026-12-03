@@ -45,3 +45,6 @@ spt_mod_manager.py.bak
 AGENTS.md
 CLAUDE.md
 .claude/
+
+# UI test output (screenshots, exported files)
+tests/ui/out/

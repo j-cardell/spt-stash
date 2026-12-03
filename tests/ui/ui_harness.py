@@ -1,0 +1,804 @@
+"""End-to-end UI checks for SPT Stash. Run it with tests/ui/run.sh (Debian 13 container, Qt offscreen).
+
+It drives the real main window the way a person would (Install tab, right-click menu, bulk actions, presets, server
+Start/Stop, audits...) and checks the files, links and metadata that result. Dialogs are intercepted (recorded,
+screenshotted, answered); the installer, matcher, update check, catalog code and process handling all run for real.
+
+Everything it needs is generated here: archives with real [BepInPlugin] blobs, a small Forge catalog, and fake
+servers. So it needs no network and none of anyone's real mods. UI_LIVE=1 adds a few checks against the real Forge.
+"""
+
+import faulthandler
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/repo")
+faulthandler.dump_traceback_later(540, exit=True)  # a stuck step must never hang the run
+
+LIVE = os.environ.get("UI_LIVE") == "1"
+HOME, SPT, OUT, FX = Path.home(), Path("/spt"), Path("/out"), Path("/tmp/ui_fx")
+
+RESULTS, DIALOGS, CLICKS, OPENED, MENU_PICK = [], [], [], [], []
+ANSWER = {"question": None}
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond)))
+    print(("PASS" if cond else "FAIL"), "-", name, (f"  [{str(detail)[:240]}]" if (detail and not cond) else ""), flush=True)
+    if not cond:
+        for d in DIALOGS[-3:]:
+            print("      recent dialog:", d["title"], "|", d["text"][:160], flush=True)
+
+
+def section(title):
+    print(f"\n=== {title}", flush=True)
+
+
+# ------------------------------------------------------------------------------------------------ fixtures
+def ser(s):
+    b = s.encode()
+    return bytes([len(b)]) + b
+
+
+def plugin_dll(guid, name, version):
+    """Bytes with the [BepInPlugin(guid, name, version)] attribute blob in them, like a compiled plugin."""
+    return b"MZ\x90\x00" + b"\x00" * 16 + b"\x01\x00" + ser(guid) + ser(name) + ser(version) + b"\x00" * 40
+
+
+def entry(mod_id, slug, title, version, spt="SPT 4.1.6"):
+    link = f"https://sp-mod.com/mod/{mod_id}/{slug}"
+    return {
+        "title": title, "link": link, "download_url": f"https://sp-mod.com/mod/download/{mod_id}/{slug}/{version}",
+        "creator": "tester", "version": version, "spt_version": spt, "image_url": "", "downloads": 100 + mod_id % 50,
+        "endorsements": mod_id % 7, "category": "Other", "description": f"<p>{title}</p>", "date": "",
+    }
+
+
+SAIN = entry(791, "sain-solarints-ai-modifications-full-ai-combat-system-replacement", "SAIN - Solarint's AI Modifications - Full AI Combat System Replacement", "4.5.1")
+TACT = entry(3511, "tactical-selector", "Tactical Selector", "1.2.1")
+EPIC = entry(1263, "epics-all-in-one", "Epic's All in One", "5.0.4")
+PREF = entry(3456, "project-refresh", "Project Refresh", "1.0.0")
+DYN = entry(1431, "dynamic-maps", "Dynamic Maps", "1.3.0")
+COMMON = entry(2310, "wtt-commonlib", "WTT - CommonLib", "3.0.8")
+BIGB = entry(22, "bigbrain", "BigBrain", "1.5.0")
+WAYP = entry(827, "waypoints-expanded-navmesh", "Waypoints - Expanded Navmesh", "1.9.0")
+FIKA = entry(3000, "project-fika", "Project Fika", "1.0.0")
+FIKAS = entry(3001, "project-fika-server", "Project Fika - Server", "1.0.0")
+PLUGINS = [entry(9000 + i, f"test-plugin-{i:02d}", f"Test Plugin {i:02d}", "2.0.0" if i >= 10 else "1.0.0") for i in range(1, 13)]
+FILLER = [entry(5000 + i, f"filler-{i}", f"Filler Mod {i:02d}", "1.0.0", "SPT 4.1.3" if i % 2 else "SPT 4.1.6") for i in range(60)]
+CATALOG = [SAIN, TACT, EPIC, PREF, DYN, COMMON, BIGB, WAYP, FIKA, FIKAS, *PLUGINS, *FILLER]
+
+
+def build_fixtures():
+    shutil.rmtree(FX, ignore_errors=True)
+    FX.mkdir(parents=True)
+
+    def z(name, files):
+        with zipfile.ZipFile(FX / name, "w") as f:
+            for path, data in files.items():
+                f.writestr(path, data)
+        return FX / name
+
+    z("SAIN.zip", {
+        "BepInEx/plugins/SAIN/SAIN.dll": plugin_dll("me.sol.sain", "SAIN", "4.5.1"),
+        "SPT_Runtime/user/mods/Solarint-SAIN-ServerMod/SAINServerMod.dll": b"MZ server",
+        "SPT_Runtime/user/mods/Solarint-SAIN-ServerMod/wwwroot/css/sain.css": b"body{}",
+        "SPT_Runtime/user/mods/Solarint-SAIN-ServerMod/Data/n.json": b"{}",
+    })
+    z("Pappy-TacticalSelector-1.2.1.zip", {
+        "BepInEx/plugins/Pappy-TacticalSelector/Pappy.TacticalSelector.dll": plugin_dll("com.pappy.ts", "Tactical Selector", "1.2.1")})
+    z("EpicBundle.zip", {
+        "BepinEx/plugins/ProjectRefresh/ProjectRefresh.dll": plugin_dll("com.epicrangetime.projectrefresh", "Project Refresh", "1.0.0"),
+        "SPT_Runtime/user/mods/EpicRangeTime-Epic's All In One/EpicsAIO.dll": b"MZ epic server"})
+    z("DynamicMaps.zip", {
+        "BepInEx/plugins/mpstark-dynamicmaps/DynamicMaps.dll": plugin_dll("com.mpstark.dynamicmaps", "Dynamic Maps", "1.3.0"),
+        "SPT_Runtime/user/mods/mpstark-dynamicmaps/mpstark-dynamicmaps.dll": b"MZ dm server",
+        "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll": b"MZ vg",
+        "EscapeFromTarkov_Data/Managed/Unity.InternalAPIEngineBridge.003.dll": b"MZ from the mod"})
+    z("WTT-CommonLib.zip", {
+        "BepInEx/plugins/WTT-ClientCommonLib/WTT-ClientCommonLib.dll": plugin_dll("com.wtt.clientcommonlib", "WTT Client CommonLib", "3.0.8"),
+        "SPT_Runtime/user/mods/WTT-ServerCommonLib/WTT-ServerCommonLib.dll": b"MZ wtt server"})
+    z("WinPaths.zip", {"BepInEx\\plugins\\": b"", "BepInEx\\plugins\\WinMod\\WinMod.dll": b"MZ winmod"})
+    src = FX / "seven_src/BepInEx/plugins/SevenMod"
+    src.mkdir(parents=True)
+    (src / "SevenMod.dll").write_bytes(b"MZ sevenmod")
+    subprocess.run(["/usr/lib/7zip/7z", "a", str(FX / "SevenMod.7z"), "BepInEx"], cwd=FX / "seven_src", capture_output=True, check=True)
+    (FX / "fakebin").mkdir()
+    fake7z = FX / "fakebin/7z"  # records the environment 7z is started with, then runs the real one
+    fake7z.write_text('#!/bin/sh\nprintf "%s" "$LD_LIBRARY_PATH" > /tmp/7z_ld_path\nexec /usr/lib/7zip/7z "$@"\n')
+    fake7z.chmod(0o755)
+
+
+def reset_sandbox():
+    shutil.rmtree(SPT, ignore_errors=True)
+    (SPT / "BepInEx/plugins").mkdir(parents=True)
+    (SPT / "SPT_Runtime/user/mods").mkdir(parents=True)
+
+
+reset_sandbox()
+build_fixtures()
+for d in (HOME / ".config/spt-mod-manager", HOME / ".cache/spt-mod-manager"):
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+json.dump(CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+(HOME / ".cache/spt-mod-manager/catalog.full").touch()  # no 14-day background refresh during the run
+CFG = {"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script": str(SPT / "SPT_Runtime/SPT.Server.Linux"),
+       "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_cpu_pinning": False}
+json.dump(CFG, open(HOME / ".config/spt-mod-manager/config.json", "w"))
+
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMenu, QMessageBox  # noqa: E402
+
+app = QApplication([])
+
+
+def pump(sec=0.3):
+    end = time.time() + sec
+    while time.time() < end:
+        app.processEvents()
+        time.sleep(0.01)
+
+
+def wait_for(cond, timeout=60, step=0.1):
+    end = time.time() + timeout
+    while time.time() < end:
+        app.processEvents()
+        if cond():
+            return True
+        time.sleep(step)
+    return False
+
+
+def plain(html_text):
+    import html as _html
+
+    return _html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html_text or "")).strip())
+
+
+def shot(widget, name):
+    try:
+        widget.grab().save(str(OUT / f"{name}.png"))
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------------------------------------ interception
+def fake_exec(self):
+    DIALOGS.append({"title": self.windowTitle(), "text": plain(self.text()), "raw": self.text(), "buttons": [b.text() for b in self.buttons()]})
+    shot(self, f"dialog_{len(DIALOGS):02d}")
+    want = CLICKS.pop(0) if CLICKS else None
+    self._chosen = next((b for b in self.buttons() if want and want.lower() in b.text().lower()), None)
+    if self._chosen is None and self.buttons():
+        self._chosen = self.buttons()[-1]
+    return 0
+
+
+def static_box(kind):
+    def fn(parent, title, text, *a, **k):
+        DIALOGS.append({"title": title, "text": plain(text), "raw": text, "buttons": [kind]})
+        if kind == "question":
+            return ANSWER["question"] or QMessageBox.Yes
+        return QMessageBox.Ok
+
+    return staticmethod(fn)
+
+
+QMessageBox.exec = fake_exec
+QMessageBox.clickedButton = lambda self: getattr(self, "_chosen", None)
+for _k in ("question", "information", "warning", "critical"):
+    setattr(QMessageBox, _k, static_box(_k))
+
+
+class FakeMenu(QMenu):
+    def exec(self, *a):
+        want = MENU_PICK.pop(0)
+        for act in self.actions():
+            if want.lower() in act.text().lower():
+                return act
+        raise AssertionError(f"menu has no {want!r}: {[x.text() for x in self.actions()]}")
+
+
+from PySide6.QtCore import QUrl  # noqa: E402,F401
+from PySide6.QtGui import QDesktopServices  # noqa: E402
+
+QDesktopServices.openUrl = staticmethod(lambda url: OPENED.append(url.toString()) or True)
+
+# ------------------------------------------------------------------------------------------------ the real app
+from spt_stash import paths  # noqa: E402
+from spt_stash.config import load_config  # noqa: E402
+
+cfg = load_config()
+paths.apply_spt_root(cfg["spt_path"], cfg["staged_dir"])
+paths.ensure_dirs()
+from spt_stash.staging.metadata import load_mod_meta  # noqa: E402
+from spt_stash.staging.workers import ModInstallerThread  # noqa: E402
+from spt_stash.ui import main_window as mw  # noqa: E402
+from spt_stash.ui.tabs import installed as installed_tab  # noqa: E402
+
+installed_tab.QMenu = FakeMenu
+w = mw.SPTModManagerWindow()
+w.resize(1274, 760)
+w.show()
+pump(1.5)
+
+
+def go(i):
+    w.nav_buttons[i].click()
+    pump(0.3)
+
+
+def _n(x):
+    return re.sub(r"[^a-z0-9]", "", x.lower())
+
+
+def rows():
+    t = w.table_mods
+    return [t.item(r, 2).text() for r in range(t.rowCount()) if t.item(r, 2)]
+
+
+def row_of(substr):
+    return next((r for r, n in enumerate(rows()) if _n(substr) in _n(n)), None)
+
+
+def row_labels(r):
+    cell = w.table_mods.cellWidget(r, 2)
+    return [lb.text() for lb in cell.findChildren(QLabel)] if cell else []
+
+
+def mod_named(substr):
+    return next((m for m in w.all_installed_mods if _n(substr) in _n(m["name"])), None)
+
+
+def meta_of(side, folder):
+    return load_mod_meta((paths.STAGED_CLIENT if side == "client" else paths.STAGED_SERVER) / folder) or {}
+
+
+def install_via_ui(archive, track=True):
+    go(3)
+    w.set_install_archive(Path(archive))
+    pump(0.2)
+    w.chk_track_updates.setChecked(track)
+    w.btn_install_archive.click()
+    ok = wait_for(lambda: getattr(w, "installer_thread", None) is not None and w.installer_thread.isFinished(), 90)
+    pump(0.8)
+    return ok
+
+
+def install_with_info(archive, info):
+    res = []
+    t = ModInstallerThread(Path(archive), mod_info=dict(info))
+    t.finished.connect(lambda ok, msg: res.append((ok, msg)))
+    t.run()
+    return res and res[0][0]
+
+
+# ================================================================================================
+section("1. Startup and tab navigation")
+check("window shows 5 tabs", w.tabs.count() == 5 and len(w.nav_buttons) == 5)
+check("download strip and update button hidden at start", not w.dl_frame.isVisible() and not w.btn_update.isVisible())
+check("status dot has a glyph", bool(w.server_dot.text().strip()))
+for i in range(5):
+    go(i)
+    check(f"tab {i} switches", w.tabs.currentIndex() == i)
+go(0)
+
+# ================================================================================================
+section("2. SAIN-like client+server archive through the Install tab")
+go(3)
+w.set_install_archive(FX / "SAIN.zip")
+pump(0.3)
+check("install card shows the file", w.install_file_card.isVisible() and "SAIN" in w.lbl_install_file.text())
+check("'check for updates' box ticked by default", w.chk_track_updates.isChecked())
+shot(w, "install_tab_card")
+check("install finished", install_via_ui(FX / "SAIN.zip"))
+check("client part reachable", (SPT / "BepInEx/plugins/SAIN/SAIN.dll").is_file())
+check("server part reachable", (SPT / "SPT_Runtime/user/mods/Solarint-SAIN-ServerMod/SAINServerMod.dll").is_file())
+check("server subfolders arrived", (SPT / "SPT_Runtime/user/mods/Solarint-SAIN-ServerMod/wwwroot/css/sain.css").is_file())
+check("both live entries are relative symlinks into .staged",
+      all(os.readlink(p).startswith("../") for p in (SPT / "BepInEx/plugins/SAIN", SPT / "SPT_Runtime/user/mods/Solarint-SAIN-ServerMod")))
+c, s = meta_of("client", "SAIN"), meta_of("server", "Solarint-SAIN-ServerMod")
+check("client half: Forge title and version 4.5.1", c.get("version") == "4.5.1" and "SAIN" in c.get("title", ""), c)
+check("server half: same version and Forge link", s.get("version") == "4.5.1" and s.get("link") == c.get("link"), s)
+check("grouped into ONE row", sum(1 for n in rows() if "sain" in n.lower()) == 1, rows())
+check("row shows v4.5.1", w.table_mods.item(row_of("SAIN"), 3).text() == "v4.5.1")
+check("no Bundled/Pinned chip on a normal mod", not {"Bundled", "Pinned"} & set(row_labels(row_of("SAIN"))))
+
+# ================================================================================================
+section("3. Pinned install: 'check for updates' unticked")
+check("install finished", install_via_ui(FX / "Pappy-TacticalSelector-1.2.1.zip", track=False))
+m = meta_of("client", "Pappy-TacticalSelector")
+check("recorded as pinned", m.get("check_updates") is False, m)
+check("no Forge lookup: no link, local title", m.get("link", "") == "" and "Tactical" in m.get("title", ""), m)
+check("version read from the plugin = 1.2.1", m.get("version") == "1.2.1", m)
+r = row_of("Pappy")
+check("row has a 'Pinned' chip", r is not None and "Pinned" in row_labels(r), row_labels(r) if r is not None else rows())
+shot(w, "installed_with_pinned")
+
+# ================================================================================================
+section("4. Right-click toggle")
+go(0)
+pump(0.3)
+r = row_of("Pappy")
+MENU_PICK.append("Check This Mod for Updates Again")
+w.show_installed_table_context_menu(w.table_mods.visualItemRect(w.table_mods.item(r, 2)).center())
+pump(0.8)
+m = meta_of("client", "Pappy-TacticalSelector")
+check("flag cleared", m.get("check_updates", True) is True, m)
+check("now matched on the Forge", m.get("title") == "Tactical Selector" and "3511" in m.get("link", ""), m)
+r = row_of("Tactical Selector")
+check("'Pinned' chip gone", r is not None and "Pinned" not in row_labels(r), rows())
+MENU_PICK.append("Stop Checking This Mod")
+w.show_installed_table_context_menu(w.table_mods.visualItemRect(w.table_mods.item(row_of("Tactical Selector"), 2)).center())
+pump(0.8)
+check("pinned again via the menu", meta_of("client", "Pappy-TacticalSelector").get("check_updates") is False)
+check("a pinned mod is not re-matched on reload", meta_of("client", "Pappy-TacticalSelector").get("title") == "Tactical Selector")
+
+# ================================================================================================
+section("5. Bundled part: an archive that ships another Forge mod")
+check("bundle installed", install_with_info(FX / "EpicBundle.zip", EPIC))
+pr, ep = meta_of("client", "ProjectRefresh"), meta_of("server", "EpicRangeTime-Epic's All In One")
+check("part keeps its OWN title/link", pr.get("title") == "Project Refresh" and "3456" in pr.get("link", ""), pr)
+check("part's version comes from the plugin (1.0.0), not the bundle's 5.0.4", pr.get("version") == "1.0.0", pr.get("version"))
+check("part remembers the bundle", (pr.get("bundled_in") or {}).get("title") == EPIC["title"], pr.get("bundled_in"))
+check("the bundle's own part keeps the bundle's identity", ep.get("title") == EPIC["title"] and "bundled_in" not in ep, ep)
+go(0)
+w.load_installed_mods()
+pump(0.6)
+r = row_of("Project Refresh")
+check("'Bundled' chip on the part", r is not None and "Bundled" in row_labels(r), row_labels(r) if r is not None else rows())
+shot(w, "installed_with_bundled")
+CLICKS.append("Open the bundle")
+installed_tab.show_bundle_info(w, mod_named("Project Refresh"))
+d = DIALOGS[-1]
+check("bundle dialog names the bundle", EPIC["title"] in d["text"] and "bundle" in d["text"].lower(), d["text"])
+check("dialog offers both pages", any("bundle's page" in b for b in d["buttons"]) and any("own Forge page" in b for b in d["buttons"]), d["buttons"])
+check("'Open the bundle's page' opens it", OPENED and "1263" in OPENED[-1], OPENED)
+CLICKS.append("own Forge page")
+installed_tab.show_bundle_info(w, mod_named("Project Refresh"))
+check("'Open its own Forge page' opens Project Refresh", "3456" in OPENED[-1], OPENED)
+
+# ================================================================================================
+section("6. Self-repair of a wrong recorded version")
+from spt_stash.staging.metadata import save_mod_meta  # noqa: E402
+
+bad = dict(meta_of("client", "ProjectRefresh"))
+bad.pop("bundled_in", None)
+bad["version"] = "5.0.4"  # what an old install stamped from the bundle
+save_mod_meta(paths.STAGED_CLIENT / "ProjectRefresh", bad)
+check("(setup) wrong version on disk", meta_of("client", "ProjectRefresh").get("version") == "5.0.4")
+w.load_installed_mods()
+pump(0.5)
+check("a reload repairs it to 1.0.0", meta_of("client", "ProjectRefresh").get("version") == "1.0.0", meta_of("client", "ProjectRefresh").get("version"))
+
+# ================================================================================================
+section("7. Game-folder files, Windows paths, and .7z with the app's library path leaking in")
+game = SPT / "EscapeFromTarkov_Data/Managed"
+game.mkdir(parents=True, exist_ok=True)
+(game / "Unity.InternalAPIEngineBridge.003.dll").write_bytes(b"ORIGINAL")
+check("Dynamic Maps archive installs", install_via_ui(FX / "DynamicMaps.zip"))
+check("Unity.VectorGraphics.dll added to the game folder", (game / "Unity.VectorGraphics.dll").is_file())
+check("an existing game file was NOT overwritten", (game / "Unity.InternalAPIEngineBridge.003.dll").read_bytes() == b"ORIGINAL")
+check("client and server parts staged", (paths.STAGED_CLIENT / "mpstark-dynamicmaps/DynamicMaps.dll").is_file() and (paths.STAGED_SERVER / "mpstark-dynamicmaps").is_dir())
+check("parts share one version", meta_of("client", "mpstark-dynamicmaps").get("version") == meta_of("server", "mpstark-dynamicmaps").get("version") == "1.3.0")
+check("Windows-path zip installs", install_via_ui(FX / "WinPaths.zip"))
+check("backslash entries became real folders", (SPT / "BepInEx/plugins/WinMod/WinMod.dll").is_file(), os.listdir(SPT / "BepInEx/plugins"))
+
+os.environ["PATH"] = f"{FX / 'fakebin'}:{os.environ['PATH']}"
+os.environ["LD_LIBRARY_PATH"] = "/tmp/_MEIleak"  # what the AppImage's bootloader exports to its children
+sys.frozen = True
+ok7 = install_via_ui(FX / "SevenMod.7z")
+leaked = Path("/tmp/7z_ld_path").read_text() if Path("/tmp/7z_ld_path").exists() else "?"
+check(".7z installs", ok7 and (SPT / "BepInEx/plugins/SevenMod/SevenMod.dll").is_file(), [d["text"] for d in DIALOGS[-2:]])
+check("7z was NOT started with the app's bundle on LD_LIBRARY_PATH (issue #16)", leaked == "", repr(leaked))
+from spt_stash.ui.dialogs import StageInstallDialog  # noqa: E402
+
+for archive in (FX / "SevenMod.7z", FX / "SAIN.zip"):
+    dlg = StageInstallDialog(archive, {"title": "Preview Test", "version": "1.0"})
+    rows_ = [(dlg.tree.topLevelItem(i).text(0), dlg.tree.topLevelItem(i).text(1)) for i in range(dlg.tree.topLevelItemCount())]
+    kind = archive.suffix
+    check(f"{kind} preview shows the real file paths, not 7-Zip's banner", rows_ and not any("7-Zip" in t or "Scanning" in t or "Listing archive" in t for _, t in rows_), rows_[:4])
+    if kind == ".7z":
+        check(".7z preview classifies the plugin as a client file like .zip does", ("Client (BepInEx/plugins)", "BepInEx/plugins/SevenMod/SevenMod.dll") in rows_, rows_)
+        check(".7z preview marks folders with a trailing slash like .zip", ("Client (BepInEx/plugins)", "BepInEx/") in rows_, rows_)
+        shot(dlg, "stage_dialog_7z")
+    else:
+        check(".zip preview splits client and server parts", {"Client (BepInEx/plugins)", "Server (user/mods)"} <= {t for t, _ in rows_}, rows_[:4])
+os.environ["LD_LIBRARY_PATH_ORIG"] = "/opt/mine"
+install_via_ui(FX / "SevenMod.7z")
+check("the user's own LD_LIBRARY_PATH is restored for 7z", Path("/tmp/7z_ld_path").read_text() == "/opt/mine", Path("/tmp/7z_ld_path").read_text())
+del os.environ["LD_LIBRARY_PATH"], os.environ["LD_LIBRARY_PATH_ORIG"]
+del sys.frozen
+
+# ================================================================================================
+section("8. Installed tab: toggle, chips, search, bulk actions, delete")
+go(0)
+w.load_installed_mods()
+pump(0.6)
+n_rows = w.table_mods.rowCount()
+check("several mods listed", n_rows >= 6, rows())
+live = SPT / "BepInEx/plugins/WinMod"
+inode = (paths.STAGED_CLIENT / "WinMod/WinMod.dll").stat().st_ino
+mod = mod_named("WinMod")
+check("(setup) found the mod to toggle", mod is not None, rows())
+w.toggle_mod(mod)
+pump(0.5)
+check("disable removes only the link", not live.exists() and (paths.STAGED_CLIENT / "WinMod/WinMod.dll").is_file())
+w.load_installed_mods()
+w.toggle_mod(mod_named("WinMod"))
+pump(0.5)
+check("re-enable restores a relative link to the same file", live.is_symlink() and not os.path.isabs(os.readlink(live)) and (live / "WinMod.dll").stat().st_ino == inode)
+w.installed_search.setText("sain")
+pump(0.5)
+vis = [r for r in range(w.table_mods.rowCount()) if not w.table_mods.isRowHidden(r)]
+check("search narrows to SAIN", len(vis) == 1, [w.table_mods.item(r, 2).text() for r in vis])
+w.installed_search.setText("")
+pump(0.4)
+w.chip_server.click()
+pump(0.4)
+vs = [r for r in range(w.table_mods.rowCount()) if not w.table_mods.isRowHidden(r)]
+check("Server chip filters rows", 0 < len(vs) < n_rows, (len(vs), n_rows))
+w.chip_all.click()
+pump(0.4)
+for name in ("WinMod", "SevenMod"):
+    w._on_mod_row_checked(mod_named(name), True)
+pump(0.2)
+check("bulk bar counts the selection", "2" in w.lbl_bulk_count.text(), w.lbl_bulk_count.text())
+w.btn_bulk_disable.click()
+pump(0.6)
+check("bulk disable removed both links", not (SPT / "BepInEx/plugins/WinMod").exists() and not (SPT / "BepInEx/plugins/SevenMod").exists())
+w.load_installed_mods()
+for name in ("WinMod", "SevenMod"):
+    w._on_mod_row_checked(mod_named(name), True)
+w.btn_bulk_enable.click()
+pump(0.6)
+check("bulk enable restored both", (SPT / "BepInEx/plugins/WinMod").is_symlink() and (SPT / "BepInEx/plugins/SevenMod").is_symlink())
+w.load_installed_mods()
+w._on_mod_row_checked(mod_named("SevenMod"), True)
+w.btn_bulk_delete.click()
+pump(0.8)
+check("bulk delete removes the mod from stash and game", not (paths.STAGED_CLIENT / "SevenMod").exists() and not (SPT / "BepInEx/plugins/SevenMod").exists())
+
+# ================================================================================================
+section("9. Update check on hand-installed plugins (issue #15), a pinned mod, a bundled part")
+shutil.rmtree(SPT / ".staged", ignore_errors=True)
+for p in list((SPT / "BepInEx/plugins").iterdir()) + list((SPT / "SPT_Runtime/user/mods").iterdir()):
+    p.unlink() if p.is_symlink() else shutil.rmtree(p) if p.is_dir() else p.unlink()
+paths.ensure_dirs()
+for i in range(1, 13):  # plugins put in by hand: real folders, no metadata anywhere
+    d = SPT / f"BepInEx/plugins/TestPlugin{i:02d}"
+    d.mkdir()
+    (d / f"TestPlugin{i:02d}.dll").write_bytes(plugin_dll(f"com.test.plugin{i:02d}", f"Test Plugin {i:02d}", "1.0.0"))
+(SPT / "BepInEx/plugins/DrakiaXYZ-BigBrain.dll").write_bytes(plugin_dll("xyz.drakia.bigbrain", "BigBrain", "1.5.0"))
+(SPT / "BepInEx/plugins/DrakiaXYZ-Waypoints").mkdir()
+(SPT / "BepInEx/plugins/DrakiaXYZ-Waypoints/Waypoints.dll").write_bytes(plugin_dll("xyz.drakia.waypoints", "Waypoints", "1.9.0"))
+check("WTT CommonLib installed through the app (two halves)", install_with_info(FX / "WTT-CommonLib.zip", COMMON))
+go(0)
+w.load_installed_mods()
+pump(0.8)
+mods = w.all_installed_mods
+check("all hand-installed plugins were adopted", len(mods) >= 15, len(mods))
+check("adopted folders are now symlinks", all(p.is_symlink() for p in (SPT / "BepInEx/plugins").iterdir()))
+unknown = [m["name"] for m in mods if not (load_mod_meta(m["staged_path"]) or {}).get("version")]
+check("every adopted plugin has a version read from its DLL", not unknown, unknown)
+shot(w, "installed_handinstalled")
+ANSWER["question"] = QMessageBox.No
+DIALOGS.clear()
+w.check_installed_mod_updates()
+pump(0.5)
+txt = DIALOGS[-1]["text"] if DIALOGS else ""
+check("update prompt appeared", bool(DIALOGS), DIALOGS)
+check("no 'v0' in the prompt", not re.search(r"\bv0\b", txt), txt[:300])
+check("exactly the 3 plugins with a newer Forge release are listed", re.search(r"3 mod update", txt) and all(f"Test Plugin {i}" in txt for i in (10, 11, 12)), txt[:300])
+check("up-to-date plugins are not listed", "Test Plugin 01" not in txt and "BigBrain" not in txt, txt[:300])
+installed_tab.set_update_tracking(w, mod_named("Test Plugin 10"), False)
+pump(0.6)
+DIALOGS.clear()
+w.check_installed_mod_updates()
+pump(0.4)
+txt2 = DIALOGS[-1]["text"] if DIALOGS else ""
+check("a pinned mod drops out of the prompt", "Test Plugin 10" not in txt2 and re.search(r"2 mod update", txt2), txt2[:300])
+check("the prompt says how many are pinned", "1 pinned" in txt2, txt2[-160:])
+ANSWER["question"] = None
+
+# ================================================================================================
+section("10. Browse tab (catalog loaded from the cache)")
+go(2)
+w.chk_installed_version.setChecked(False)
+ok = wait_for(lambda: w.list_remote.count() > 80, 30)
+all_n = w.list_remote.count()
+check("catalog list populated", ok, all_n)
+w.chk_installed_version.setChecked(True)
+pump(0.5)
+check("'filter for installed SPT version' narrows the list", 0 < w.list_remote.count() < all_n, (w.list_remote.count(), all_n))
+w.chk_installed_version.setChecked(False)
+pump(0.5)
+w.browse_search.setText("tactical selector")
+pump(0.6)
+check("search finds exactly Tactical Selector", w.list_remote.count() == 1, w.list_remote.count())
+w.list_remote.setCurrentRow(0)
+pump(1.5)
+check("detail pane shows the mod", "Tactical" in plain(w.web_detail.toPlainText()), plain(w.web_detail.toPlainText())[:100])
+shot(w, "browse_detail")
+w.browse_search.setText("")
+pump(0.4)
+for i in range(w.combo_sort.count()):
+    w.combo_sort.setCurrentIndex(i)
+    pump(0.25)
+check("all 5 sort modes keep the list intact", w.combo_sort.count() == 5 and w.list_remote.count() == all_n, (w.combo_sort.count(), w.list_remote.count(), all_n))
+
+# ================================================================================================
+section("11. Presets: save, apply, export, import round trip, delete")
+go(0)
+w.load_installed_mods()
+pump(0.5)
+import spt_stash.ui.tabs.presets as presets_tab  # noqa: E402
+
+
+class _Dlg:
+    def __init__(self, *a, **k):
+        pass
+
+    def exec(self):
+        return QDialog.Accepted
+
+    def get_data(self):
+        return "UI Test Preset", "made by the harness"
+
+
+presets_tab.SavePresetDialog = _Dlg
+go(1)
+w.create_preset_from_stash()
+pump(0.6)
+check("preset file written", any("UI Test Preset" in p.name for p in paths.PRESETS_DIR.glob("*.json")))
+w.load_presets_list()
+pump(0.4)
+w.list_presets.setCurrentRow(0)
+w.on_preset_selected()
+pump(0.5)
+detail = plain(w.web_preset_detail.toPlainText())
+check("preset detail lists its mods", "Test Plugin" in detail, detail[:120])
+check("status badges have no raw {braces}", "{" not in detail)
+shot(w, "presets")
+for p in (SPT / "BepInEx/plugins").iterdir():
+    if p.is_symlink():
+        p.unlink()
+w.btn_apply_preset.click()
+pump(1.0)
+n_links = sum(1 for p in (SPT / "BepInEx/plugins").iterdir() if p.is_symlink())
+check("applying the preset re-enabled its mods", n_links >= 14, n_links)
+bar = w.web_preset_detail.verticalScrollBar()
+bar.setValue(max(1, bar.maximum() // 2))
+before = bar.value()
+w.on_preset_selected()
+pump(0.4)
+check("preset list keeps its scroll position on re-render", abs(bar.value() - before) < 3, (before, bar.value()))
+exp = OUT / "exported_preset.html"
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(exp), ""))
+w.btn_export_preset.click()
+pump(0.6)
+check("preset exports as HTML", exp.exists() and exp.stat().st_size > 500, [d["text"][:120] for d in DIALOGS[-2:]])
+html_text = exp.read_text(encoding="utf-8") if exp.exists() else ""
+check("export has the manifest data block and leaks no local paths", "stash-manifest-data" in html_text and str(HOME) not in html_text and "file_path" not in html_text)
+w.btn_delete_preset.click()
+pump(0.6)
+check("preset deleted", not any("UI Test Preset" in p.name for p in paths.PRESETS_DIR.glob("*.json")))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(exp), ""))
+w.import_preset_file()
+pump(0.6)
+check("importing the exported HTML brings the preset back", any("UI Test Preset" in p.name for p in paths.PRESETS_DIR.glob("*.json")), [d["text"][:100] for d in DIALOGS[-2:]])
+stash_out = OUT / "stash_manifest.html"
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(stash_out), ""))
+w.export_stash_manifest()
+pump(0.6)
+check("whole-stash manifest exports", stash_out.exists() and stash_out.stat().st_size > 500, [d["text"][:120] for d in DIALOGS[-2:]])
+
+# ================================================================================================
+section("12. Performance tab")
+go(4)
+w.chk_perf_dxvk.setChecked(True)
+w.chk_perf_gamemode.setChecked(True)
+w.chk_perf_cpu.setChecked(True)
+w.txt_server_cores.setText("0-3")
+w.txt_client_cores.setText("4-7")
+w.save_and_apply_performance_settings()
+pump(0.4)
+saved = json.load(open(HOME / ".config/spt-mod-manager/config.json"))
+check("settings saved to config", saved.get("enable_dxvk_async") and saved.get("enable_gamemode") and saved.get("server_cpu_cores") == "0-3", saved)
+check("no launch scripts or binaries were rewritten", not (SPT / "launcher.sh").exists() and not (SPT / "server.sh").exists())
+from spt_stash.system.process import perf_launch_spec  # noqa: E402
+
+_, env = perf_launch_spec(load_config(), "client")
+check("launch spec carries the env vars", env.get("DXVK_ASYNC") == "1" and env.get("RADV_PERFTEST") == "gpl", env)
+w.auto_detect_cpu_allocation_ui()
+pump(0.3)
+check("auto-detect fills the core fields", bool(w.txt_server_cores.text()) and bool(w.txt_client_cores.text()))
+shot(w, "performance")
+
+# ================================================================================================
+section("13. Settings dialog")
+from spt_stash.ui.dialogs import SettingsDialog  # noqa: E402
+
+sd = SettingsDialog(w)
+sd.txt_prefix.setText("/tmp/my-prefix")
+sd.save_settings()
+pump(0.3)
+check("prefix saved", json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("wine_prefix") == "/tmp/my-prefix")
+from spt_stash.system.hardware import find_wine_prefix  # noqa: E402
+
+check("configured prefix wins over auto-detect", str(find_wine_prefix(SPT, "/tmp/my-prefix")) == "/tmp/my-prefix")
+sd.txt_spt.setText("")
+n = len(DIALOGS)
+sd.save_settings()
+check("blank required paths are refused", len(DIALOGS) > n and "required" in DIALOGS[-1]["text"].lower(), DIALOGS[-1:])
+shot(sd, "settings")
+w.browse_search.setText("Server Value Modifier")
+check("Browse search can be pre-filled (the SVM prompt does this)", w.browse_search.text() == "Server Value Modifier")
+w.browse_search.setText("")
+sd2 = SettingsDialog(w)
+sleeper = subprocess.Popen(["sleep", "1.5"])
+sd2._watch_greed_launch(sleeper, timeout_s=10)
+check("Greed button shows Launching... and is disabled", "Launching" in sd2.btn_greed.text() and not sd2.btn_greed.isEnabled(), sd2.btn_greed.text())
+wait_for(lambda: sd2.btn_greed.isEnabled(), 10)
+check("Greed button restores when the process ends", sd2.btn_greed.isEnabled() and "Launching" not in sd2.btn_greed.text(), sd2.btn_greed.text())
+
+# ================================================================================================
+section("14. Server start/stop with fake servers")
+mods_dir = SPT / "SPT_Runtime/user/mods/BoxesLike"
+(mods_dir / "database").mkdir(parents=True, exist_ok=True)
+(mods_dir / "database/itemsToAdd.json").write_text("{}")
+(mods_dir / "database/crateContents.json").write_text("{}")
+srv = SPT / "SPT_Runtime/SPT.Server.Linux"
+srv.write_text(f"""#!/bin/sh
+# fake SPT server: like BoxesAtRef it only works once the backslash-named files exist
+if [ ! -e "{mods_dir}/database\\itemsToAdd.json" ]; then
+  echo "Could not find file '{mods_dir}/database\\itemsToAdd.json'." >&2
+  exit 1
+fi
+echo "Server has started, happy playing"
+sleep 300
+""")
+srv.chmod(0o755)
+DIALOGS.clear()
+CLICKS.append("Add links")
+check("server is not running", not mw.is_server_running())
+w.btn_server_control.click()
+ok = wait_for(lambda: any("stopped right after" in d["title"] for d in DIALOGS), 30)
+check("crash dialog shown when the server dies at startup", ok, DIALOGS)
+if ok:
+    d = next(d for d in DIALOGS if "stopped right after" in d["title"])
+    check("dialog shows the server's error", "Could not find file" in d["text"], d["text"][:200])
+    check("dialog offers 'Add links and restart'", any("Add links" in b for b in d["buttons"]), d["buttons"])
+check("clicking it created the backslash-named links", wait_for(lambda: (mods_dir / "database\\itemsToAdd.json").is_symlink(), 15), os.listdir(mods_dir))
+check("every file in the folder got a link", (mods_dir / "database\\crateContents.json").is_symlink())
+check("links are relative and resolve", os.readlink(mods_dir / "database\\itemsToAdd.json") == "database/itemsToAdd.json" and (mods_dir / "database\\itemsToAdd.json").exists())
+check("server restarted and is running", wait_for(mw.is_server_running, 20))
+w.check_server_status()  # the window also does this on a 3 second timer
+check("status dot goes green when running", "Running" in w.server_status_lbl.text() and "#" in w.server_dot.styleSheet(), w.server_status_lbl.text())
+shot(w, "server_running")
+launcher = subprocess.Popen(["bash", "-c", "exec -a SPT.Launcher.Linux sleep 120"])
+pump(0.5)
+DIALOGS.clear()
+CLICKS.append("Cancel")
+w.btn_server_control.click()
+pump(0.8)
+warn = [d for d in DIALOGS if "Launcher" in d["title"]]
+check("stopping with the launcher open warns first", bool(warn), DIALOGS)
+check("warning offers Stop Anyway / Cancel", bool(warn) and any("Stop Anyway" in b for b in warn[0]["buttons"]) and any("Cancel" in b for b in warn[0]["buttons"]), warn)
+check("Cancel leaves the server running", mw.is_server_running())
+CLICKS.append("Stop Anyway")
+w.btn_server_control.click()
+check("Stop Anyway stops the server", wait_for(lambda: not mw.is_server_running(), 20))
+launcher.kill()
+
+# ================================================================================================
+section("15. Update-available button and download strip")
+from spt_stash.catalog.updates import newer_release  # noqa: E402
+
+check("newer release detected", bool(newer_release({"tag_name": "v9.9.9", "html_url": "u"})))
+w._on_app_update_found("v9.9.9", "https://github.com/j-cardell/spt-stash/releases/tag/v9.9.9")
+pump(0.3)
+check("button appears with the version", w.btn_update.isVisible() and "v9.9.9" in w.btn_update.text(), w.btn_update.text())
+OPENED.clear()
+w.btn_update.click()
+check("clicking it opens the release page", OPENED and "v9.9.9" in OPENED[-1], OPENED)
+w.show_download_progress("(2/5) Some Mod: Downloading... 40%", 40)
+pump(0.2)
+check("download strip shows a determinate bar", w.dl_frame.isVisible() and w.dl_bar.maximum() == 100 and w.dl_bar.value() == 40)
+w.show_download_progress("Installing Some Mod...")
+check("busy bar while installing", w.dl_bar.maximum() == 0)
+w.hide_download_progress()
+check("strip hides", not w.dl_frame.isVisible())
+
+# ================================================================================================
+section("16. Audit Dependencies (issue #18): clean names, found by Forge id, honest when the Forge says no")
+from spt_stash.catalog import dependencies as D  # noqa: E402
+
+
+def dep_card(e):  # the real page puts more markup after the name inside the same <p>: that broke every name match
+    return (f'<a href="{e["link"]}"><div class="c"><p class="truncate">{e["title"]}</span>\n'
+            '<span class="shrink-0"><!--[if BLOCK]><![endif]--></span></p></div></a>')
+
+
+def page(deps):
+    return "<html><body><a href='https://sp-mod.com/mod/1/self'>x</a>" + "".join(dep_card(e) for e in deps) + "</body></html>"
+
+
+class _Resp:
+    def __init__(self, text):
+        self._t = text
+
+    def read(self):
+        return self._t.encode()
+
+
+REFUSE = set()
+PAGES = {PLUGINS[0]["link"]: page([BIGB, WAYP, COMMON, FIKA, FIKAS])}  # Test Plugin 01 needs five mods; the others need none
+
+
+def fake_retry(url, timeout=10, tries=1, on_wait=None):
+    if url in REFUSE:
+        import io
+        import urllib.error
+
+        raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b""))
+    return _Resp(PAGES.get(url, "<html></html>"))
+
+
+D.urlopen_retry = fake_retry
+D._index_cache = (0.0, {})
+w.remote_mods = list(CATALOG)
+go(0)
+w.load_installed_mods()
+pump(0.6)
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.No
+w.audit_installed_dependencies()
+pump(0.8)
+audit = [d for d in DIALOGS if "dependency issues" in d["text"].lower()]
+check("audit reported issues", bool(audit), DIALOGS)
+if audit:
+    raw, txt = audit[0]["raw"], audit[0]["text"]
+    check("dependency names carry no leftover page markup", "shrink-0" not in raw and "<!--" not in raw, raw[:200])
+    miss = re.findall(r"Missing: (Project Fika(?: - Server)?)", txt)
+    check("only the two Fika mods are reported missing", sorted(miss) == ["Project Fika", "Project Fika - Server"], txt[:300])
+    check("BigBrain, Waypoints and CommonLib (installed under different names) are found", all(x not in txt for x in ("BigBrain", "Waypoints - Expanded", "WTT - CommonLib")), txt[:300])
+REFUSE.add(PLUGINS[0]["link"])  # the Forge rate-limits the one page that matters
+DIALOGS.clear()
+w.audit_installed_dependencies()
+pump(0.8)
+inc = [d for d in DIALOGS if "Incomplete" in d["title"] or "could not be checked" in d["text"]]
+check("a refused page is reported, never 'all dependencies satisfied'", bool(inc), [(d["title"], d["text"][:80]) for d in DIALOGS])
+check("no false 'all satisfied' message for the refused page", not any("All installed mods have their required" in d["text"] for d in DIALOGS))
+ANSWER["question"] = None
+
+# ================================================================================================
+if LIVE:
+    section("17. LIVE: real Browse download from the Forge and catalog sync")
+    import urllib.request  # noqa: E402,F401
+
+    from spt_stash.catalog.http import urlopen_retry  # noqa: E402
+
+    D.urlopen_retry = urlopen_retry
+    live_cat = json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))
+    check("the cache still loads", len(live_cat) > 50)
+    go(2)
+    pump(8)
+    check("sync against the real Forge kept the catalog valid", len(json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))) >= len(CATALOG))
+
+# ================================================================================================
+section("Summary")
+failed = [n for n, ok in RESULTS if not ok]
+print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed", flush=True)
+for n in failed:
+    print("  FAILED:", n, flush=True)
+json.dump({"passed": len(RESULTS) - len(failed), "total": len(RESULTS), "failed": failed}, open(OUT / "summary.json", "w"))
+sys.stdout.flush()
+os._exit(1 if failed else 0)

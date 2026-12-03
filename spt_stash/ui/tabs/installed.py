@@ -4,6 +4,7 @@
 import html
 import re
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 
@@ -1218,6 +1219,7 @@ def audit_installed_dependencies(self):
     progress.show()
 
     issues = []
+    failed = []  # pages the Forge refused (rate limit) or that errored: those mods were NOT checked
 
     for i, mod in enumerate(self.all_installed_mods):
         if progress.wasCanceled():
@@ -1226,7 +1228,10 @@ def audit_installed_dependencies(self):
         progress.setLabelText(f"Auditing ({i + 1}/{len(self.all_installed_mods)}): {mod['name']}...")
         QApplication.processEvents()
 
-        matched = next(
+        if not mod.get("track_updates", True):
+            continue  # pinned: never looked up on the Forge
+        recorded = (load_mod_meta(mod["staged_path"]) or {}).get("link")
+        matched = next((m for m in self.remote_mods if recorded and m["link"] == recorded), None) or next(
             (
                 m
                 for m in self.remote_mods
@@ -1235,7 +1240,8 @@ def audit_installed_dependencies(self):
             None,
         )
         if matched:
-            deps = fetch_mod_dependencies_sync(matched)
+            deps = fetch_mod_dependencies_sync(matched, errors=failed, tries=4)
+            time.sleep(0.3)  # one page per mod; don't hammer the Forge into rate limiting us
             missing = [d for d in deps if d.get("status") == "MISSING"]
             disabled = [d for d in deps if d.get("status") == "STAGED_DISABLED"]
             if missing or disabled:
@@ -1243,6 +1249,14 @@ def audit_installed_dependencies(self):
 
     progress.setValue(len(self.all_installed_mods))
 
+    if failed and not issues:
+        QMessageBox.warning(
+            self,
+            "Audit Incomplete",
+            f"The Forge didn't answer for {len(failed)} mod page(s), probably because it is busy, so those mods were "
+            "not checked. Wait a minute and run the audit again.",
+        )
+        return
     if not issues:
         if hasattr(self, "toast"):
             self.toast.success("All dependencies satisfied!")
@@ -1252,11 +1266,13 @@ def audit_installed_dependencies(self):
             )
         return
 
-    self.show_audit_issues_dialog(issues)
+    self.show_audit_issues_dialog(issues, unchecked=len(failed))
 
 
-def show_audit_issues_dialog(self, issues):
+def show_audit_issues_dialog(self, issues, unchecked=0):
     msg = f"<b>Found dependency issues for {len(issues)} installed mod(s):</b><br/><br/>"
+    if unchecked:
+        msg += f"<i>{unchecked} mod page(s) could not be checked (Forge busy), so this list may be incomplete.</i><br/><br/>"
     all_missing_to_download = []
     all_disabled_to_enable = []
 

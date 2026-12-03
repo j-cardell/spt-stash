@@ -397,7 +397,7 @@ def start_mod_download(self):
     mod = self.current_selected_remote_mod
 
     # Instant toggle for already installed/staged mods
-    mod_status, target_path = check_dep_status(mod.get("title", ""))
+    mod_status, target_path = check_dep_status(mod.get("title", ""), mod.get("link"))
 
     if mod_status == "ENABLED":
         # Only ever unlink; a real (non-symlink) folder is the user's data and is never deleted from here.
