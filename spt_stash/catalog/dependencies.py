@@ -119,7 +119,7 @@ def _enrich_mod_info(mod_info, raw_html):
     mod_info.setdefault("has_ai", bool(re.search(r"Includes AI Generated Content", raw_html, re.I)))
 
 
-def fetch_mod_dependencies_sync(mod_info, errors=None, tries=1):
+def fetch_mod_dependencies_sync(mod_info, errors=None, tries=1, timeout=10):
     """Scrape a mod page and return [{"title","link","status","path","installed"}, ...].
 
     A page that can't be fetched yields [], so pass a list as `errors` to learn which ones failed (otherwise "no
@@ -133,7 +133,7 @@ def fetch_mod_dependencies_sync(mod_info, errors=None, tries=1):
         return deps
 
     try:
-        raw_html = urlopen_retry(url, timeout=10, tries=tries).read().decode("utf-8")
+        raw_html = urlopen_retry(url, timeout=timeout, tries=tries).read().decode("utf-8")
 
         _enrich_mod_info(mod_info, raw_html)
 

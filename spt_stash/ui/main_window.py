@@ -478,6 +478,10 @@ class SPTModManagerWindow(QMainWindow):
         if rss_thread and rss_thread.isRunning():
             rss_thread.terminate()
             rss_thread.wait(3000)
+        fika_thread = getattr(self, "fika_sync_thread", None)
+        if fika_thread and fika_thread.isRunning():
+            fika_thread.requestInterruption()  # it checks between mods and its requests time out in 3s
+            fika_thread.wait(5000)
         event.accept()
 
     # installed_tab bindings

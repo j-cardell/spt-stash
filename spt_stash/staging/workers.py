@@ -304,6 +304,8 @@ class FikaSyncThread(QThread):
 
     def run(self):
         for mod in self.mods_to_check:
+            if self.isInterruptionRequested():  # the window is closing
+                return
             name = mod.get("name")
             if not name:
                 continue
@@ -311,7 +313,9 @@ class FikaSyncThread(QThread):
             matched = find_best_catalog_match_global(name)
             if matched and matched.get("link"):
                 try:
-                    fetch_mod_dependencies_sync(matched)
+                    # Best effort and quick (short timeout, no backoff) so closing the window never waits long on it.
+                    fetch_mod_dependencies_sync(matched, timeout=3)
+                    self.msleep(500)  # one page per mod: pace it so this and the dependency audit don't trip the rate limit
                     f_stat = matched.get("fika_status")
                     if f_stat and f_stat != "Unknown":
                         meta = load_mod_meta(staged_p) or {}
