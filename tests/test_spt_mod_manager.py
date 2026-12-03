@@ -583,6 +583,38 @@ class TestSPTModManagerCore(unittest.TestCase):
                 t.requestInterruption()
                 self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
+    def test_find_mod_updates(self):
+        from spt_stash.staging.modupdates import find_mod_updates
+
+        def e(i, slug, title, ver):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{slug}", "version": ver, "download_url": f"https://x/{i}"}
+
+        cat = [e(1, "a", "Alpha Mod", "2.0.0"), e(2, "b", "Beta Mod", "1.0.0"), e(3, "c", "Gamma Mod", "3.0.0"), e(4, "d", "Delta Mod", "2.0.0")]
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps(cat))
+
+            def mod(name, version, **extra):
+                p = Path(d) / name
+                p.mkdir()
+                metadata.save_mod_meta(p, {"title": name, "version": version, **extra})
+                return {"name": name, "staged_path": p, **{k: v for k, v in extra.items() if k in ("bundled_in", "track_updates")}}
+
+            mods = [
+                mod("Alpha Mod", "1.0.0"),  # older than the Forge's 2.0.0: an update
+                mod("Beta Mod", "1.0.0"),  # same version: nothing
+                mod("Gamma Mod", "2.0.0", skip_version="3.0.0"),  # the user skipped 3.0.0
+                mod("Delta Mod", "1.0.0", track_updates=False),  # pinned
+            ]
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                r = find_mod_updates(mods)
+                self.assertEqual(list(r["updates"]), ["Alpha Mod"])
+                self.assertEqual(r["updates"]["Alpha Mod"]["latest"], "2.0.0")
+                self.assertEqual((r["pinned"], r["bundled"], r["unknown"]), (1, 0, []))
+                # a newer release than the one skipped brings the badge back
+                cache.write_text(json.dumps([e(3, "c", "Gamma Mod", "3.1.0")]))
+                self.assertEqual(list(find_mod_updates(mods[2:3])["updates"]), ["Gamma Mod"])
+
 
 if __name__ == "__main__":
     unittest.main()

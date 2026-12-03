@@ -495,6 +495,9 @@ class SPTModManagerWindow(QMainWindow):
 
     show_installed_table_context_menu = installed_tab.show_installed_table_context_menu
     check_installed_mod_updates = installed_tab.check_installed_mod_updates
+    refresh_update_badges = installed_tab.refresh_update_badges
+    update_all_mods = installed_tab.update_all_mods
+    update_selected_mods = installed_tab.update_selected_mods
     update_bulk_actions_bar = installed_tab.update_bulk_actions_bar
     get_selected_installed_mods = installed_tab.get_selected_installed_mods
     select_all_installed_mods = installed_tab.select_all_installed_mods
