@@ -490,6 +490,55 @@ class TestSPTModManagerCore(unittest.TestCase):
                 self.assertIsNone(find_exact_catalog_match("DrakiaXYZ-QuestTracker"))  # close, not equal: no match
                 self.assertIsNone(find_exact_catalog_match("SAIN"))
 
+    def test_dependency_status_uses_the_forge_link_and_clean_titles(self):
+        from spt_stash.catalog import dependencies as D
+
+        card = (
+            '<a href="https://sp-mod.com/mod/2310/wtt-commonlib"><p class="truncate">WTT - CommonLib</span>\n'
+            '<span class="shrink-0"><!--[if BLOCK]><![endif]--></span></p></a>'
+        )
+        page = '<a href="https://sp-mod.com/mod/1/self">x</a>' + card
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            old = (paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR)
+            try:
+                paths.apply_spt_root(root)
+                for side in (paths.STAGED_CLIENT, paths.STAGED_SERVER):
+                    side.mkdir(parents=True)
+                # installed under folder names that look nothing like the Forge title
+                for side, live, name in ((paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR, "WTT-ClientCommonLib"),
+                                         (paths.STAGED_SERVER, paths.SERVER_MODS_DIR, "WTT-ServerCommonLib")):
+                    (side / name).mkdir()
+                    metadata.save_mod_meta(side / name, {"title": "WTT - CommonLib", "link": "https://sp-mod.com/mod/2310/wtt-commonlib"})
+                    live.mkdir(parents=True)
+                    links.create_relative_symlink(side / name, live / name)
+                D._index_cache = (0.0, {})
+                with mock.patch.object(D, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: page.encode())), \
+                        mock.patch.object(D, "find_spt_root", lambda: root):
+                    deps = D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/1/self"})
+                self.assertEqual([x["title"] for x in deps], ["WTT - CommonLib"])  # no leftover markup in the title
+                self.assertEqual(deps[0]["status"], "ENABLED")  # found by Forge id, not by guessing the folder name
+                self.assertEqual(D.check_dep_status("Something Else", "https://sp-mod.com/mod/9999/nope")[0], "MISSING")
+                (paths.CLIENT_MODS_DIR / "WTT-ClientCommonLib").unlink()
+                (paths.SERVER_MODS_DIR / "WTT-ServerCommonLib").unlink()
+                D._index_cache = (0.0, {})
+                self.assertEqual(D.check_dep_status("WTT - CommonLib", "https://sp-mod.com/mod/2310/x")[0], "STAGED_DISABLED")
+            finally:
+                paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR = old
+                D._index_cache = (0.0, {})
+
+    def test_failed_dependency_fetch_is_reported(self):
+        import io
+        import urllib.error
+
+        from spt_stash.catalog import dependencies as D
+
+        err = urllib.error.HTTPError("u", 429, "Too Many", {"Retry-After": "0"}, io.BytesIO(b""))
+        errors = []
+        with mock.patch.object(D, "urlopen_retry", side_effect=err):
+            self.assertEqual(D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/5/x"}, errors=errors), [])
+        self.assertEqual(errors, ["https://sp-mod.com/mod/5/x"])  # caller can tell "Forge said no" from "no dependencies"
+
 
 if __name__ == "__main__":
     unittest.main()
