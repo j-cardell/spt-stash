@@ -485,29 +485,44 @@ class StageInstallDialog(QDialog):
     def inspect_archive(self):
         self.tree.clear()
         try:
-            if self.archive_path.suffix.lower() == ".zip":
+            suffix = self.archive_path.suffix.lower()
+            if suffix == ".zip":
                 with zipfile.ZipFile(self.archive_path, "r") as z:
-                    for name in sorted(z.namelist()[:150]):
-                        clean_name = name.replace("\\", "/")
-                        target = "SPT Root"
-                        if "bepinex" in clean_name.lower():
-                            target = "Client (BepInEx/plugins)"
-                        elif "user/mods" in clean_name.lower() or "spt_runtime" in clean_name.lower():
-                            target = "Server (user/mods)"
-                        item = QTreeWidgetItem([target, clean_name])
-                        self.tree.addTopLevelItem(item)
-            elif self.archive_path.suffix.lower() == ".7z":
-                res = subprocess.run(
-                    ["7z", "l", str(self.archive_path)], capture_output=True, text=True, env=external_env()
-                )
-                for line in res.stdout.splitlines()[:80]:
-                    if "---" in line or not line.strip():
-                        continue
-                    item = QTreeWidgetItem(["SPT Package", line.strip()])
-                    self.tree.addTopLevelItem(item)
+                    names = z.namelist()
+            elif suffix == ".7z":
+                names = list_7z_paths(self.archive_path)
+            else:
+                names = []
+            for name in sorted(names[:150]):
+                clean_name = name.replace("\\", "/")
+                target = "SPT Root"
+                if "bepinex" in clean_name.lower():
+                    target = "Client (BepInEx/plugins)"
+                elif "user/mods" in clean_name.lower() or "spt_runtime" in clean_name.lower():
+                    target = "Server (user/mods)"
+                self.tree.addTopLevelItem(QTreeWidgetItem([target, clean_name]))
         except Exception as e:
             item = QTreeWidgetItem(["Error", str(e)])
             self.tree.addTopLevelItem(item)
+
+
+def list_7z_paths(archive):
+    """Entry paths of a .7z (folders end in '/'), from 7-Zip's machine-readable listing.
+
+    The plain `7z l` output is a banner plus a table meant for humans; parse `-slt` ('Path = ...' blocks) instead.
+    """
+    res = subprocess.run(["7z", "l", "-slt", "-ba", str(archive)], capture_output=True, text=True, env=external_env())
+    if res.returncode != 0:
+        raise RuntimeError(f"7z could not list the archive: {res.stderr.strip() or res.stdout.strip()}")
+    entries = []  # [path, is_folder]
+    for line in res.stdout.splitlines():
+        if line.startswith("Path = "):
+            entries.append([line[len("Path = "):], False])
+        elif line.startswith("Attributes = ") and entries:  # 7-Zip 25 marks folders with a leading D
+            entries[-1][1] = line[len("Attributes = "):].startswith("D")
+        elif line.startswith("Folder = ") and entries:  # older versions print this instead
+            entries[-1][1] = line.rstrip().endswith("+")
+    return [p + "/" if folder and not p.endswith("/") else p for p, folder in entries]
 
 
 class SavePresetDialog(QDialog):

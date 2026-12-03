@@ -25,8 +25,12 @@ def urlopen_with_certs(url, timeout=8):
         return urllib.request.urlopen(req, timeout=timeout)
 
 
-def urlopen_retry(url, timeout=8, tries=4, on_wait=None):
-    """urlopen_with_certs that backs off on HTTP 429/503, honouring Retry-After (capped at 60s)."""
+def urlopen_retry(url, timeout=8, tries=4, on_wait=None, stop=None):
+    """urlopen_with_certs that backs off on HTTP 429/503, honouring Retry-After (capped at 60s).
+
+    `stop` is an optional callable; when it turns true while waiting out a backoff, InterruptedError is raised so a
+    background thread can be asked to finish instead of being killed.
+    """
     for attempt in range(tries):
         try:
             return urlopen_with_certs(url, timeout=timeout)
@@ -37,4 +41,7 @@ def urlopen_retry(url, timeout=8, tries=4, on_wait=None):
             wait = min(int(retry_after) if retry_after.isdigit() else 3 * 2**attempt, 60)
             if on_wait:
                 on_wait(wait)
-            time.sleep(wait)
+            for _ in range(int(wait * 4)):
+                if stop and stop():
+                    raise InterruptedError("stopped while waiting to retry")
+                time.sleep(0.25)

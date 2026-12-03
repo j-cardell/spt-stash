@@ -405,7 +405,7 @@ class TestSPTModManagerCore(unittest.TestCase):
             http.time, "sleep", lambda s: waits.append(s)
         ):
             self.assertEqual(http.urlopen_retry("u", on_wait=lambda w: None), "ok")
-        self.assertEqual(waits, [2])
+        self.assertEqual(sum(waits), 2)  # honours Retry-After; slept in 0.25s slices so a stop request can cut in
 
     def test_sync_walks_until_it_meets_a_cached_mod(self):
         from spt_stash.catalog import workers as W
@@ -538,6 +538,50 @@ class TestSPTModManagerCore(unittest.TestCase):
         with mock.patch.object(D, "urlopen_retry", side_effect=err):
             self.assertEqual(D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/5/x"}, errors=errors), [])
         self.assertEqual(errors, ["https://sp-mod.com/mod/5/x"])  # caller can tell "Forge said no" from "no dependencies"
+
+    def test_list_7z_paths_parses_the_machine_readable_listing(self):
+        from spt_stash.ui import dialogs
+
+        # real `7z l -slt -ba` output from 7-Zip 25.01 (folders carry 'Attributes = D ...', no 'Folder =' line)
+        out = (
+            "Path = BepInEx\nSize = 0\nPacked Size = 0\nAttributes = D drwxr-xr-x\nCRC = \n\n"
+            "Path = BepInEx/plugins\nSize = 0\nPacked Size = 0\nAttributes = D drwxr-xr-x\nCRC = \n\n"
+            "Path = BepInEx/plugins/DrakiaXYZ-BigBrain.dll\nSize = 43520\nPacked Size = 16558\nAttributes = A -rw-r--r--\n\n"
+            "Path = old/style\nFolder = +\n\n"  # older 7-Zip builds
+        )
+        done = mock.Mock(returncode=0, stdout=out, stderr="")
+        with mock.patch.object(dialogs.subprocess, "run", return_value=done) as run:
+            self.assertEqual(
+                dialogs.list_7z_paths("x.7z"),
+                ["BepInEx/", "BepInEx/plugins/", "BepInEx/plugins/DrakiaXYZ-BigBrain.dll", "old/style/"],
+            )
+        self.assertIn("-slt", run.call_args.args[0])  # never the human table with its banner
+        with mock.patch.object(dialogs.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="", stderr="boom")):
+            with self.assertRaises(RuntimeError):
+                dialogs.list_7z_paths("x.7z")
+
+    def test_catalog_thread_stops_when_asked(self):
+        from PySide6.QtWidgets import QApplication
+
+        from spt_stash.catalog import workers as W
+
+        self._qapp = QApplication.instance() or QApplication([])  # the window test shares this one: it must be a QApplication
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps([{"title": "A", "link": "https://sp-mod.com/mod/5/a", "version": "1", "spt_version": ""}]))
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                t = W.RSSFetcherThread()
+
+                def slow_page(url):  # a listing request that is still in flight when the window closes
+                    while not t.isInterruptionRequested():
+                        time.sleep(0.01)
+                    raise InterruptedError
+
+                t._page = slow_page
+                t.start()
+                time.sleep(0.3)
+                t.requestInterruption()
+                self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
 
 if __name__ == "__main__":

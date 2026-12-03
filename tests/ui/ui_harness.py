@@ -398,6 +398,19 @@ ok7 = install_via_ui(FX / "SevenMod.7z")
 leaked = Path("/tmp/7z_ld_path").read_text() if Path("/tmp/7z_ld_path").exists() else "?"
 check(".7z installs", ok7 and (SPT / "BepInEx/plugins/SevenMod/SevenMod.dll").is_file(), [d["text"] for d in DIALOGS[-2:]])
 check("7z was NOT started with the app's bundle on LD_LIBRARY_PATH (issue #16)", leaked == "", repr(leaked))
+from spt_stash.ui.dialogs import StageInstallDialog  # noqa: E402
+
+for archive in (FX / "SevenMod.7z", FX / "SAIN.zip"):
+    dlg = StageInstallDialog(archive, {"title": "Preview Test", "version": "1.0"})
+    rows_ = [(dlg.tree.topLevelItem(i).text(0), dlg.tree.topLevelItem(i).text(1)) for i in range(dlg.tree.topLevelItemCount())]
+    kind = archive.suffix
+    check(f"{kind} preview shows the real file paths, not 7-Zip's banner", rows_ and not any("7-Zip" in t or "Scanning" in t or "Listing archive" in t for _, t in rows_), rows_[:4])
+    if kind == ".7z":
+        check(".7z preview classifies the plugin as a client file like .zip does", ("Client (BepInEx/plugins)", "BepInEx/plugins/SevenMod/SevenMod.dll") in rows_, rows_)
+        check(".7z preview marks folders with a trailing slash like .zip", ("Client (BepInEx/plugins)", "BepInEx/") in rows_, rows_)
+        shot(dlg, "stage_dialog_7z")
+    else:
+        check(".zip preview splits client and server parts", {"Client (BepInEx/plugins)", "Server (user/mods)"} <= {t for t, _ in rows_}, rows_[:4])
 os.environ["LD_LIBRARY_PATH_ORIG"] = "/opt/mine"
 install_via_ui(FX / "SevenMod.7z")
 check("the user's own LD_LIBRARY_PATH is restored for 7z", Path("/tmp/7z_ld_path").read_text() == "/opt/mine", Path("/tmp/7z_ld_path").read_text())

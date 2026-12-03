@@ -476,8 +476,8 @@ class SPTModManagerWindow(QMainWindow):
         self.status_timer.stop()
         rss_thread = getattr(self, "rss_thread", None)
         if rss_thread and rss_thread.isRunning():
-            rss_thread.terminate()
-            rss_thread.wait(3000)
+            rss_thread.requestInterruption()  # it checks between pages; never terminate() a thread running Python
+            rss_thread.wait(8000)
         fika_thread = getattr(self, "fika_sync_thread", None)
         if fika_thread and fika_thread.isRunning():
             fika_thread.requestInterruption()  # it checks between mods and its requests time out in 3s
