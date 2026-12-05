@@ -616,6 +616,47 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual((old / "shipped.txt").read_text(), "new default")  # shipped by both: the release wins
             self.assertFalse((old.parent / ".Mod.bak").exists())  # the safety copy is cleaned up
 
+    def test_update_with_a_manifest_tells_release_files_from_user_files(self):
+        from spt_stash.staging import shipped
+        from spt_stash.staging.links import _purge_single
+        from spt_stash.staging.workers import swap_in_staged
+
+        def write(folder, files):
+            for rel, data in files.items():
+                (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                (folder / rel).write_text(data)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            staged = root / "staged" / "Mod"
+            v1 = root / "x1" / "Mod"
+            write(v1, {"Mod.dll": "code1", "Dropped.dll": "c", "DroppedNotes.txt": "n", "settings.ini": "default1", "kept.txt": "same"})
+            swap_in_staged(v1, staged)  # first install: no old copy, just records what was shipped
+            self.assertEqual(sorted(shipped.read_manifest(staged)), ["Dropped.dll", "DroppedNotes.txt", "Mod.dll", "kept.txt", "settings.ini"])
+
+            write(staged, {"settings.ini": "my edit", "config.json": "mine", "presets/p.json": "preset", "userplugin.dll": "u"})
+            v2 = root / "x2" / "Mod"
+            write(v2, {"Mod.dll": "code2", "settings.ini": "default2", "kept.txt": "same", "New.txt": "new"})
+            swap_in_staged(v2, staged)
+
+            def read(rel):
+                return (staged / rel).read_text() if (staged / rel).exists() else None
+
+            self.assertEqual(read("Mod.dll"), "code2")  # shipped by both: the new release wins
+            self.assertIsNone(read("Dropped.dll"))  # shipped by v1, dropped by v2: removed
+            self.assertIsNone(read("DroppedNotes.txt"))  # ... even though it is not code (the old rule would have kept it)
+            self.assertEqual(read("settings.ini"), "my edit")  # a shipped file the user edited is kept
+            self.assertEqual(read("config.json"), "mine")  # made after install: kept
+            self.assertEqual(read("presets/p.json"), "preset")
+            self.assertEqual(read("userplugin.dll"), "u")  # the user's own code is not treated as old release code
+            self.assertEqual(read("New.txt"), "new")
+            self.assertEqual(sorted(shipped.read_manifest(staged)), ["Mod.dll", "New.txt", "kept.txt", "settings.ini"])  # v2's record only
+            self.assertEqual(list(staged.rglob(".manifest.json")), [staged / ".manifest.json"])  # exactly one
+
+            _purge_single(staged, root / "live" / "Mod")  # deleting the mod takes the record with it
+            self.assertEqual(list(root.rglob(".manifest.json")), [])
+            self.assertFalse(staged.exists())
+
     def test_a_different_forge_mod_is_not_matched_by_name(self):
         """SAIN is installed; '[SAIN] Twitch Players' (a different Forge mod) must not read as installed because of it."""
         from spt_stash.catalog import dependencies as D

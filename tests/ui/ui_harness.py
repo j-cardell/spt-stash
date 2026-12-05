@@ -920,6 +920,9 @@ def archive_for(url):
             ver = url.rstrip("/").rsplit("/", 1)[-1]
             zf.writestr("BepInEx/plugins/TestPlugin10/TestPlugin10.dll", plugin_dll("com.test.plugin10", "Test Plugin 10", ver))
             zf.writestr("BepInEx/plugins/TestPlugin10/Old.dll" if ver == "1.0.0" else "BepInEx/plugins/TestPlugin10/New.txt", b"x")
+            zf.writestr("BepInEx/plugins/TestPlugin10/settings.ini", f"default-{ver}")
+            if ver == "1.0.0":
+                zf.writestr("BepInEx/plugins/TestPlugin10/OldNotes.txt", b"notes only v1 ships")
         elif "/9011/" in url:  # a single bare .dll whose own version never moves (the release is the same file each time)
             zf.writestr("BepInEx/plugins/TestPlugin11.dll", plugin_dll("com.test.plugin11", "Test Plugin 11", "1.0.0"))
         elif "/9012/" in url:  # a single bare .exe with no version inside it at all
@@ -982,6 +985,12 @@ check("it is enabled (linked into BepInEx/plugins)", any(p.is_symlink() for p in
 P10 = SPT / ".staged/client/TestPlugin10"
 (P10 / "presets").mkdir()  # what a user (or the mod itself) adds after installing
 (P10 / "config.json").write_text("my settings")
+(P10 / "settings.ini").write_text("my edited settings")  # a file the release ships, edited by the user
+from spt_stash.staging import shipped as SH  # noqa: E402
+
+first_record = SH.read_manifest(P10) or {}
+check("the install recorded what the release shipped", {"TestPlugin10.dll", "Old.dll", "OldNotes.txt", "settings.ini"} <= set(first_record), sorted(first_record))
+check("the record holds only release files, not the user's", "config.json" not in first_record and not any(k.startswith("presets") for k in first_record), sorted(first_record))
 (P10 / "presets" / "mine.json").write_text("my preset")
 before_dirs = staged_dirs()
 w.refresh_update_badges()
@@ -1006,10 +1015,34 @@ def read_or_none(path):
 
 check("the update kept the user's config and presets", read_or_none(P10 / "config.json") == "my settings" and read_or_none(P10 / "presets/mine.json") == "my preset", [str(p.relative_to(P10)) for p in P10.rglob("*")])
 check("the new release's file arrived and the old release's code is gone", (P10 / "New.txt").is_file() and not (P10 / "Old.dll").exists(), [str(p.relative_to(P10)) for p in P10.rglob("*")])
+check("a non-code file the new release dropped is removed (it was the release's own)", not (P10 / "OldNotes.txt").exists(), [str(p.relative_to(P10)) for p in P10.rglob("*")])
+check("a shipped file the user edited keeps the user's edit", read_or_none(P10 / "settings.ini") == "my edited settings", read_or_none(P10 / "settings.ini"))
+second_record = SH.read_manifest(P10) or {}
+check("the new record is the new release's only", "New.txt" in second_record and "OldNotes.txt" not in second_record and "config.json" not in second_record, sorted(second_record))
+check("there is exactly one record in the folder", [p.name for p in P10.rglob(".manifest.json")] == [".manifest.json"])
 check("it stayed enabled after the update", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
 w.refresh_update_badges()
 check("the update badge is gone afterwards", "Test Plugin 10" not in w.update_info, w.update_info)
 check("and the Updates chip says so", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# enable/disable only adds or removes the one link to the folder: the record is not duplicated, lost or left behind
+live10 = SPT / "BepInEx/plugins/TestPlugin10"
+record_before = read_or_none(P10 / ".manifest.json")
+tp10 = mod_named("Test Plugin 10")
+w.toggle_mod(tp10)
+pump(0.5)
+check("disabling removes the link and keeps the record in the stash", not live10.exists() and read_or_none(P10 / ".manifest.json") == record_before, live10.exists())
+w.load_installed_mods()
+w.toggle_mod(mod_named("Test Plugin 10"))
+pump(0.5)
+check("enabling links it again; the record is unchanged and still the only one", live10.is_symlink() and read_or_none(P10 / ".manifest.json") == record_before and len(list(P10.rglob(".manifest.json"))) == 1, str(record_before)[:60])
+check("the game folder sees the record only inside the mod's folder", [p.name for p in (SPT / "BepInEx/plugins").glob(".manifest*")] == [], list((SPT / "BepInEx/plugins").glob(".*")))
+ANSWER["question"] = QMessageBox.Yes
+w.load_installed_mods()
+w.delete_mod(mod_named("Test Plugin 10"))
+pump(0.5)
+ANSWER["question"] = None
+check("deleting the mod leaves no record anywhere in the stash", not list((SPT / ".staged").rglob(".manifest.json")) and not P10.exists(), [str(p) for p in (SPT / ".staged").rglob(".manifest.json")])
 
 # single-file mods (a bare .dll / .exe): the update must be recorded, or the badge never clears (found on a real install)
 P11, P12 = PLUGINS[10], PLUGINS[11]

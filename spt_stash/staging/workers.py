@@ -18,6 +18,7 @@ from ..paths import DOWNLOADS_CACHE_DIR
 from ..system.procenv import external_env
 from .links import create_relative_symlink
 from .metadata import load_mod_meta, save_mod_meta
+from .shipped import build_manifest, file_hash, is_bookkeeping, read_manifest, write_manifest
 from .versions import detect_version
 
 logger = logging.getLogger(__name__)
@@ -73,27 +74,45 @@ def install_game_root_files(extract_dir, game_root):
 _CODE_SUFFIXES = (".dll", ".exe", ".so", ".pdb", ".deps.json", ".runtimeconfig.json")
 
 
-def carry_over_user_files(old_dir, new_dir):
-    """Keep what an update must not delete: files the old folder had that the new release does not ship (a mod's config,
-    presets and generated data). Code is not carried over, so a plugin removed in the new release is not left behind next
-    to it. Where both have a file the new release wins, like unzipping a new version over the old one.
+def _is_code(path):
+    return path.name.lower().endswith(_CODE_SUFFIXES)
 
-    shortcut: without a record of what each release shipped, 'not code' stands in for 'belongs to the user'; a file the
-    new release deliberately dropped can linger. Record the shipped file list in the metadata if that ever matters.
+
+def carry_over_user_files(old_dir, new_dir, old_manifest=None, new_files=None):
+    """Decide what an update does with each file of the old folder, so it never deletes what belongs to the user.
+
+    With a record of what the old release shipped (old_manifest):
+      - a file the release did not ship (the user's, or made by the mod) is kept, whatever its type;
+      - a shipped file the new release also ships: the new one wins, except a non-code file the user edited, which is kept;
+      - a shipped file the new release dropped is deleted, unless it is a non-code file the user edited.
+    Without a record (a mod installed before records existed): keep every non-code file the new release lacks, so nothing
+    of the user's is lost; the cost is that a file a release dropped on purpose can linger until the next update.
+    Old code is never carried over, so a plugin removed in the new release is not left running next to it.
+    Returns the paths kept or restored.
     """
+    new_files = new_files or {}
     kept = []
     for src in sorted(p for p in old_dir.rglob("*") if p.is_file() or p.is_symlink()):
+        if is_bookkeeping(src.name):
+            continue
         rel = src.relative_to(old_dir)
-        if rel.name.startswith(".") and rel.name.endswith(".meta.json") or rel.name == ".meta.json":
-            continue
-        if src.name.lower().endswith(_CODE_SUFFIXES):
-            continue
+        key = rel.as_posix()
         dst = new_dir / rel
-        if dst.exists() or dst.is_symlink():
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst, follow_symlinks=False)
-        kept.append(rel)
+        in_new = dst.exists() or dst.is_symlink()
+        code = _is_code(src)
+        if old_manifest is None:
+            keep = not in_new and not code
+        elif key not in old_manifest:
+            keep = not in_new  # made after install: ours to keep (if the release now ships the same name, the release wins)
+        else:
+            edited = not src.is_symlink() and file_hash(src) != old_manifest[key]
+            keep = edited and not code
+        if keep:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if in_new:
+                dst.unlink()
+            shutil.copy2(src, dst, follow_symlinks=False)
+            kept.append(rel)
     return kept
 
 
@@ -112,9 +131,12 @@ def swap_in_staged(item, target_staged):
         target_staged.rename(bak_path)
 
     try:
+        shipped = build_manifest(item) if item.is_dir() else None  # what this release ships, before anything is added to it
         shutil.move(str(item), str(target_staged))
         if bak_path.is_dir() and target_staged.is_dir():
-            carry_over_user_files(bak_path, target_staged)
+            carry_over_user_files(bak_path, target_staged, read_manifest(bak_path), shipped)
+        if shipped is not None:
+            write_manifest(target_staged, shipped)
         if bak_path.exists():
             if bak_path.is_dir():
                 shutil.rmtree(bak_path)
