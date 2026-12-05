@@ -64,6 +64,12 @@ def setup_installer_tab(self):
     dz_sub.setAlignment(Qt.AlignCenter)
     dz_layout.addWidget(dz_sub)
 
+    self.btn_choose_archive = QPushButton("Choose file...")
+    self.btn_choose_archive.setProperty("size", "sm")
+    self.btn_choose_archive.setToolTip("Pick a .zip or .7z from a file dialog instead of dragging it in")
+    self.btn_choose_archive.clicked.connect(self.open_file_installer)
+    dz_layout.addWidget(self.btn_choose_archive, 0, Qt.AlignCenter)
+
     layout.addWidget(self.dropzone)
 
     # Staged file card (hidden until file chosen)
@@ -210,7 +216,7 @@ def start_local_install(self):
 
 def open_file_installer(self):
     file_path, _ = QFileDialog.getOpenFileName(
-        self, "Select Mod Archive", str(Path.home() / "Downloads"), "Archives (*.zip *.7z)"
+        self, "Select Mod Archive", str(Path.home() / "Downloads"), "Archives (*.zip *.7z);;All files (*)"
     )
     if file_path:
         self.set_install_archive(Path(file_path))
