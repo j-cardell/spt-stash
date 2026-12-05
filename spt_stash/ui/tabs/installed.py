@@ -33,7 +33,7 @@ from ... import paths
 from ...catalog.dependencies import fetch_mod_dependencies_sync
 from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
 from ...catalog.workers import ModDetailFetcherThread
-from ...staging.depissues import ignore_dep, ignored_deps, issues_by_mod
+from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
 from ...staging.links import (
     adopt_unmanaged_mods,
     create_relative_symlink,
@@ -532,10 +532,14 @@ def render_installed_mods(self, mods):
             name_row.addWidget(chip)
         dep_entry = getattr(self, "dep_issues", {}).get(mod["name"])
         if dep_entry:
-            n = len(dep_entry["missing"]) + len(dep_entry["disabled"])
-            pill = ClickableLabel(f"Needs {n}")
-            pill.setProperty("pill", "warn")
-            pill.setToolTip("Dependencies this mod needs. Click to install, enable or ignore them.")
+            n = active_count(dep_entry)
+            pill = ClickableLabel(f"Needs {n}" if n else f"{len(dep_entry['ignored'])} ignored")
+            pill.setProperty("pill", "warn" if n else "muted")
+            pill.setToolTip(
+                "Dependencies this mod needs. Click to install, enable or ignore them."
+                if n
+                else "Dependencies you chose to ignore. Click to stop ignoring them."
+            )
             pill.clicked.connect(lambda _n=mod["name"]: self.show_dependency_popup(_n))
             name_row.addWidget(pill)
         name_row.addStretch()
@@ -1349,7 +1353,8 @@ def audit_installed_dependencies(self):
         return
     self.dep_issues = issues_by_mod(issues, ignored_deps())
     self.load_installed_mods()  # draws a "Needs N" pill beside each mod with a problem
-    if not self.dep_issues:
+    needing = [n for n, e in self.dep_issues.items() if active_count(e)]
+    if not needing:
         if hasattr(self, "toast"):
             self.toast.success("All dependencies satisfied!")
         else:
@@ -1358,42 +1363,57 @@ def audit_installed_dependencies(self):
             )
         return
     note = f" ({len(failed)} mod page(s) could not be checked)" if failed else ""
-    self.toast.info(f"{len(self.dep_issues)} mod(s) need dependencies. Click the orange pill beside each one.{note}")
+    self.toast.info(f"{len(needing)} mod(s) need dependencies. Click the orange pill beside each one.{note}")
 
 
 def show_dependency_popup(self, mod_name):
-    """One row per dependency, each with its own Install (or Enable), Forge and Ignore: nothing is all-or-nothing."""
+    """One row per dependency, each with its own Install (or Enable), Forge and Ignore: nothing is all-or-nothing.
+    Ignored ones stay listed, dimmed, with 'Stop ignoring' so the choice can be undone."""
     entry = getattr(self, "dep_issues", {}).get(mod_name)
     if not entry:
         return
     pop = QDialog(self, Qt.Popup)
     pop.setObjectName("dep_popup")
     box = QVBoxLayout(pop)
-    n = len(entry["missing"]) + len(entry["disabled"])
-    box.addWidget(QLabel(f"<b>{html.escape(mod_name)}</b> needs {n} more mod{'s' if n != 1 else ''}"))
+    n = active_count(entry)
+    box.addWidget(QLabel(f"<b>{html.escape(mod_name)}</b> needs {n} more mod{'s' if n != 1 else ''}" if n else f"<b>{html.escape(mod_name)}</b>: ignored dependencies"))
 
-    def finish(dep, action):
+    def finish(dep, kind, action):
         pop.close()
         if action == "ignore":
             ignore_dep(dep)
-        for kind in ("missing", "disabled"):
-            if dep in entry[kind]:
-                entry[kind].remove(dep)
-        if not (entry["missing"] or entry["disabled"]):
+            entry[kind].remove(dep)
+            entry["ignored"].append({"kind": kind, "dep": dep})
+        elif action == "unignore":
+            unignore_dep(dep)
+            entry["ignored"] = [i for i in entry["ignored"] if i["dep"] is not dep]
+            entry[kind].append(dep)
+        else:
+            entry[kind].remove(dep)
+        if not (active_count(entry) or entry["ignored"]):
             self.dep_issues.pop(mod_name, None)
         self.load_installed_mods()
 
+    def add_row(dep, kind, actions, dim=False):
+        row = QHBoxLayout()
+        label = html.escape(dep["title"]) + ("  (installed, turned off)" if kind == "disabled" else "")
+        lbl = QLabel(label)
+        if dim:
+            lbl.setStyleSheet(f"color: {TEXT_MUTED};")
+        row.addWidget(lbl, 1)
+        for text, action in actions:
+            btn = QPushButton(text)
+            btn.setProperty("dep_action", action)
+            btn.setProperty("dep_title", dep["title"])
+            btn.clicked.connect(lambda _=False, d=dep, k=kind, a=action: _dep_action(self, d, k, a, finish))
+            row.addWidget(btn)
+        box.addLayout(row)
+
     for kind in ("missing", "disabled"):
         for dep in entry[kind]:
-            row = QHBoxLayout()
-            row.addWidget(QLabel(f"{html.escape(dep['title'])}" + ("  (installed, turned off)" if kind == "disabled" else "")), 1)
-            for text, action in (("Install" if kind == "missing" else "Enable", "fix"), ("Forge", "forge"), ("Ignore", "ignore")):
-                btn = QPushButton(text)
-                btn.setProperty("dep_action", action)
-                btn.setProperty("dep_title", dep["title"])
-                btn.clicked.connect(lambda _=False, d=dep, k=kind, a=action: _dep_action(self, d, k, a, finish))
-                row.addWidget(btn)
-            box.addLayout(row)
+            add_row(dep, kind, (("Install" if kind == "missing" else "Enable", "fix"), ("Forge", "forge"), ("Ignore", "ignore")))
+    for item in entry["ignored"]:
+        add_row(item["dep"], item["kind"], (("Stop ignoring", "unignore"),), dim=True)
     self.dep_popup = pop
     pop.move(QCursor.pos())
     pop.show()
@@ -1409,7 +1429,7 @@ def _dep_action(self, dep, kind, action, finish):
         create_relative_symlink(dep["path"], (paths.SERVER_MODS_DIR if is_srv else paths.CLIENT_MODS_DIR) / dep["path"].name)
     elif action == "fix":
         self.start_dependency_queue_download([dep], None)
-    finish(dep, action)
+    finish(dep, kind, action)
 
 
 def delete_mod(self, mod):

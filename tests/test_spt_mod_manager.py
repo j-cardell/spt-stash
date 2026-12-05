@@ -607,8 +607,19 @@ class TestSPTModManagerCore(unittest.TestCase):
                 out = depissues.issues_by_mod(issues, depissues.ignored_deps())
             finally:
                 config.CONFIG_FILE = old
-        self.assertEqual(list(out), ["A"])  # B only needed the ignored mod, so it drops out entirely
         self.assertEqual(out["A"]["missing"], [big])
+        self.assertEqual([i["dep"] for i in out["A"]["ignored"]], [fika])
+        self.assertEqual(out["B"]["missing"], [])  # B only needed the ignored mod: no active problem, but it stays listed
+        self.assertEqual(depissues.active_count(out["B"]), 0)
+        with tempfile.TemporaryDirectory() as d:
+            config.CONFIG_FILE = Path(d) / "config.json"
+            try:
+                depissues.ignore_dep(fika)
+                depissues.unignore_dep(fika)
+                depissues.unignore_dep(fika)  # not ignored any more: harmless
+                self.assertEqual(depissues.ignored_deps(), set())
+            finally:
+                config.CONFIG_FILE = old
 
     def test_find_mod_updates(self):
         from spt_stash.staging.modupdates import find_mod_updates

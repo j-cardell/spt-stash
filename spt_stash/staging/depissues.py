@@ -20,12 +20,28 @@ def ignore_dep(dep):
     save_config(cfg)
 
 
+def unignore_dep(dep):
+    cfg = load_config()
+    cfg["ignored_deps"] = [k for k in cfg.get("ignored_deps", []) if k != dep_key(dep)]
+    save_config(cfg)
+
+
+def active_count(entry):
+    return len(entry["missing"]) + len(entry["disabled"])
+
+
 def issues_by_mod(issues, ignored):
-    """{mod name: {"missing": [...], "disabled": [...]}} without ignored dependencies; mods left with none are dropped."""
+    """{mod name: {"missing", "disabled", "ignored"}}. Ignored dependencies move to "ignored" as {"kind", "dep"} so they
+    can be turned back on; a mod keeps an entry while it has anything in any list."""
     out = {}
     for item in issues:
-        missing = [d for d in item["missing"] if dep_key(d) not in ignored]
-        disabled = [d for d in item["disabled"] if dep_key(d) not in ignored]
-        if missing or disabled:
-            out[item["mod_name"]] = {"missing": missing, "disabled": disabled}
+        entry = {"missing": [], "disabled": [], "ignored": []}
+        for kind in ("missing", "disabled"):
+            for d in item[kind]:
+                if dep_key(d) in ignored:
+                    entry["ignored"].append({"kind": kind, "dep": d})
+                else:
+                    entry[kind].append(d)
+        if entry["missing"] or entry["disabled"] or entry["ignored"]:
+            out[item["mod_name"]] = entry
     return out

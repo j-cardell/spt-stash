@@ -854,6 +854,29 @@ for b in w.dep_popup.findChildren(QPushButton):
 pump(0.5)
 check("Install queues just that one dependency", QUEUES == [["Project Fika - Server"]], QUEUES)
 check("and the mod no longer shows a pill", not any(t.startswith("Needs") for t in name_cell_pills(PLUGINS[0]["title"])), name_cell_pills(PLUGINS[0]["title"]))
+CFGP = HOME / ".config/spt-mod-manager/config.json"
+T0 = PLUGINS[0]["title"]
+check("only ignored dependencies left: a muted '1 ignored' pill and no 'Needs'", "1 ignored" in name_cell_pills(T0) and not any(t.startswith("Needs") for t in name_cell_pills(T0)), name_cell_pills(T0))
+w.show_dependency_popup(T0)
+w.dep_popup.grab().save(str(OUT / "dependency_popup_ignored.png"))
+undo = [b for b in w.dep_popup.findChildren(QPushButton) if b.property("dep_action") == "unignore"]
+check("the popup lists the ignored mod with a 'Stop ignoring' button", [b.property("dep_title") for b in undo] == ["Project Fika"], [b.property("dep_title") for b in undo])
+undo[0].click()
+pump(0.5)
+check("Stop ignoring brings it back as a normal dependency", [d["title"] for d in w.dep_issues[T0]["missing"]] == ["Project Fika"], w.dep_issues[T0])
+check("the pill is 'Needs 1' again", "Needs 1" in name_cell_pills(T0), name_cell_pills(T0))
+check("config.json no longer lists it", json.load(open(CFGP)).get("ignored_deps") == [], json.load(open(CFGP)).get("ignored_deps"))
+w.audit_installed_dependencies()
+pump(0.8)
+check("a later audit now reports Fika again", "Project Fika" in [d["title"] for d in w.dep_issues[T0]["missing"]], w.dep_issues[T0])
+w.show_dependency_popup(T0)
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_title") == "Project Fika" and b.property("dep_action") == "ignore":
+        b.click()
+        break
+pump(0.5)
+# Fika Server is still missing (the Install click above only queued a download, nothing was fetched), so the pill stays 'Needs 1'
+check("it can be ignored again (toggle works both ways)", json.load(open(CFGP)).get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
 REFUSE.add(PLUGINS[0]["link"])  # the Forge rate-limits the one page that matters
 DIALOGS.clear()
 w.audit_installed_dependencies()
@@ -861,6 +884,127 @@ pump(0.8)
 inc = [d for d in DIALOGS if "Incomplete" in d["title"] or "could not be checked" in d["text"]]
 check("a refused page is reported, never 'all dependencies satisfied'", bool(inc), [(d["title"], d["text"][:80]) for d in DIALOGS])
 check("no false 'all satisfied' message for the refused page", not any("All installed mods have their required" in d["text"] for d in DIALOGS))
+ANSWER["question"] = None
+
+# ================================================================================================
+section("18. The real download queue end to end (only the Forge is faked): Update All and the popup's Install")
+import io  # noqa: E402
+
+from spt_stash.staging import workers as SW  # noqa: E402
+
+T10 = PLUGINS[9]  # "Test Plugin 10": catalog says 2.0.0
+SERVER_DEP = FIKAS
+
+
+def archive_for(url):
+    """What the Forge would send for these download links: a real zip with a real plugin inside."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        if "/9010/" in url:
+            ver = url.rstrip("/").rsplit("/", 1)[-1]
+            zf.writestr("BepInEx/plugins/TestPlugin10/TestPlugin10.dll", plugin_dll("com.test.plugin10", "Test Plugin 10", ver))
+        elif "/3001/" in url:
+            zf.writestr("SPT_Runtime/user/mods/Project-Fika-Server/FikaServer.dll", b"MZ fika server")
+        else:
+            raise RuntimeError(f"unexpected download {url}")
+    return buf.getvalue()
+
+
+class FakeDownload:
+    def __init__(self, url):
+        self.url = url
+        self._b = io.BytesIO(archive_for(url))
+        self.headers = {"Content-Disposition": f'attachment; filename="{url.rstrip("/").rsplit("/", 2)[-2]}-{url.rstrip("/").rsplit("/", 1)[-1]}.zip"'}
+
+    def read(self, n=-1):
+        return self._b.read(n)
+
+
+FETCHED = []
+
+
+def fake_download(url, timeout=10, tries=1, on_wait=None, stop=None):
+    FETCHED.append(url)
+    return FakeDownload(url)
+
+
+SW.urlopen_retry = fake_download
+w.__dict__.pop("start_dependency_queue_download", None)  # earlier sections replaced it with a recorder: use the real one
+reset_sandbox()
+DIALOGS.clear()
+w.dep_issues = {}
+w.load_installed_mods()
+pump(0.5)
+
+# a v1.0.0 comes in through the real queue, while the catalog still advertised 1.0.0 (as it did when it was first installed)
+old = dict(T10, download_url=T10["download_url"].replace("/2.0.0", "/1.0.0"), version="1.0.0")
+w.remote_mods = [old if m is T10 else m for m in CATALOG]
+w.start_dependency_queue_download([old], None)
+pump(5)
+w.remote_mods = list(CATALOG)  # the Forge has moved on to 2.0.0 since
+
+
+def rows(title):
+    return [m for m in w.all_installed_mods if m["name"] == title]
+
+
+def staged_dirs():
+    return sorted(p.name for p in (SPT / ".staged/client").glob("*") if "Test" in p.name or "Plugin10" in p.name)
+
+
+check("the real queue downloaded and installed v1.0.0", len(rows("Test Plugin 10")) == 1, [m["name"] for m in w.all_installed_mods][:6])
+check("the installed copy really is 1.0.0 before the update", any(b"\x051.0.0" in d.read_bytes() for d in (SPT / ".staged/client").rglob("TestPlugin10.dll")))
+check("it is enabled (linked into BepInEx/plugins)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Plugin10*")) or any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Test*")), list((SPT / "BepInEx/plugins").glob("*")))
+before_dirs = staged_dirs()
+w.refresh_update_badges()
+check("the catalog's 2.0.0 shows as an update for it", "Test Plugin 10" in getattr(w, "update_info", {}), getattr(w, "update_info", None))
+
+FETCHED.clear()
+w.update_all_mods()
+pump(6)
+check("Update All fetched the 2.0.0 download", any(u.endswith("/2.0.0") for u in FETCHED), FETCHED)
+check("no error dialog during the update", not any("Error" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:80]) for d in DIALOGS])
+w.load_installed_mods()
+pump(0.5)
+cur = rows("Test Plugin 10")
+check("still exactly one 'Test Plugin 10' (updated in place, not installed twice)", len(cur) == 1 and staged_dirs() == before_dirs, (staged_dirs(), before_dirs))
+dll_versions = []
+for dll in (SPT / ".staged/client").rglob("TestPlugin10.dll"):
+    dll_versions.append(dll.read_bytes())
+check("the file on disk is the new version", len(dll_versions) == 1 and b"\x052.0.0" in dll_versions[0] and b"\x051.0.0" not in dll_versions[0], [d[20:70] for d in dll_versions])
+check("it stayed enabled after the update", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
+w.refresh_update_badges()
+check("the update badge is gone afterwards", "Test Plugin 10" not in w.update_info, w.update_info)
+check("and the Updates chip says so", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# the popup's Install button, for real
+reset_sandbox()
+w.dep_issues = {"Test Plugin 01": {"missing": [{"title": SERVER_DEP["title"], "link": SERVER_DEP["link"]}], "disabled": [], "ignored": []}}
+w.load_installed_mods()
+FETCHED.clear()
+w.show_dependency_popup("Test Plugin 01")
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_action") == "fix":
+        b.click()
+        break
+pump(5)
+check("the popup's Install downloaded that dependency", any("/3001/" in u for u in FETCHED), FETCHED)
+w.load_installed_mods()
+check("it is installed on disk (server mod staged and linked)", any((SPT / "SPT_Runtime/user/mods").glob("*Fika*")), list((SPT / "SPT_Runtime/user/mods").glob("*")))
+check("and listed in the Installed table", any("Fika" in m["name"] for m in w.all_installed_mods), [m["name"] for m in w.all_installed_mods])
+check("the pill is gone because the entry was resolved", "Test Plugin 01" not in w.dep_issues, w.dep_issues)
+
+# delete: files and link really go, and declining changes nothing
+fk = next(m for m in w.all_installed_mods if "Fika" in m["name"])
+ANSWER["question"] = QMessageBox.No
+w.delete_mod(fk)
+check("declining the delete keeps the mod", any("Fika" in m["name"] for m in (w.load_installed_mods() or w.all_installed_mods)), "")
+ANSWER["question"] = QMessageBox.Yes
+w.delete_mod(next(m for m in w.all_installed_mods if "Fika" in m["name"]))
+pump(0.5)
+check("deleting removes the staged files", not list((SPT / ".staged").rglob("FikaServer.dll")), list((SPT / ".staged").rglob("*")))
+check("deleting removes the link from the game folder", not any((SPT / "SPT_Runtime/user/mods").glob("*Fika*")), list((SPT / "SPT_Runtime/user/mods").glob("*")))
+check("and it leaves the Installed table", not any("Fika" in m["name"] for m in w.all_installed_mods), [m["name"] for m in w.all_installed_mods])
 ANSWER["question"] = None
 
 # ================================================================================================
