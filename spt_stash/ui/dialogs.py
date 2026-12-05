@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -135,6 +136,18 @@ class SettingsDialog(QDialog):
             self.txt_launcher,
             self.browse_launcher_script,
         )
+
+        self.chk_start_server = QCheckBox("Start the SPT server when I click Launch SPT")
+        self.chk_start_server.setStyleSheet("QCheckBox { spacing: 8px; }")
+        self.chk_start_server.setChecked(bool(self.cfg.get("start_server_with_launch", True)))
+        help_start = QLabel(
+            f"<small style='color: {TEXT_MUTED};'>Launch SPT starts the server first (if it is not already running) and "
+            "opens the launcher once the server is ready. Turn this off if your server runs on another machine or you "
+            "start it yourself: Launch SPT then only opens the launcher.</small>"
+        )
+        help_start.setWordWrap(True)
+        layout.addWidget(self.chk_start_server)
+        layout.addWidget(help_start)
 
         lbl_proton = QLabel("<b>Proton / Compatibility Runner:</b>")
         help_proton = QLabel(
@@ -382,6 +395,7 @@ class SettingsDialog(QDialog):
         self.cfg["staged_dir"] = staged
         self.cfg["server_script"] = server
         self.cfg["launcher_script"] = launcher
+        self.cfg["start_server_with_launch"] = self.chk_start_server.isChecked()
         self.cfg["wine_prefix"] = self.txt_prefix.text().strip()
         self.cfg["proton_runner"] = self.combo_proton.currentData()
         save_config(self.cfg)

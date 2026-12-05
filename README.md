@@ -89,6 +89,7 @@ Click **Settings** in the sidebar to configure paths:
 | **Launch SPT / Launcher Script Path** | The program or script that starts the SPT launcher. | `~/Games/SPT/SPT_Runtime/SPT.Launcher.Linux` |
 | **Wine / Proton Prefix** (optional) | An existing prefix to run `Greed.exe` in (for example one that already has the .NET Desktop Runtime), or a folder where a new one is created. Blank means auto-detect. | `~/Games/SPT-Prefix` |
 | **Proton / Compatibility Runner** | Which Proton or GE-Proton build, or system Wine, runs Windows tools. | `Auto-Detect (GE-Proton11-6)` |
+| **Start the SPT server when I click Launch SPT** | On by default. Launch SPT starts the server first (unless one is already running), waits until it accepts connections, then opens the launcher. Turn it off if your server runs on another machine or you start it yourself, and Launch SPT only opens the launcher. | checkbox |
 | **Launch Greed.exe (SVM)** | Starts `Greed.exe` from your SPT folder. The button shows "Launching..." while umu starts. If SVM is not installed it offers to open the Forge tab with the search filled in. | button |
 | **Create Desktop Shortcut** | Adds SPT Stash to your application menu. | button |
 

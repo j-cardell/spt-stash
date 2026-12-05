@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """SPT Stash — SPT server process start/stop/status with self-match protection."""
 
+import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -74,6 +76,25 @@ def running_client_apps():
 
 def is_server_running():
     return len(_server_pids()) > 0
+
+
+def read_http_config(spt_root):
+    """(ip, port) from SPT's http.json, 127.0.0.1:6969 if it is missing or unreadable."""
+    try:
+        data = json.loads((Path(spt_root) / "SPT_Runtime" / "SPT_Data" / "configs" / "http.json").read_text(encoding="utf-8"))
+        return data.get("ip", "127.0.0.1"), int(data.get("port", 6969))
+    except (OSError, ValueError):
+        return "127.0.0.1", 6969
+
+
+def server_accepts_connections(ip, port, timeout=0.3):
+    """True once something is listening. A bind address like 0.0.0.0 means 'every interface', so ask this machine."""
+    host = "127.0.0.1" if ip in ("", "0.0.0.0", "::") else ip
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def stop_server(grace=8):

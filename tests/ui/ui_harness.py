@@ -756,6 +756,103 @@ check("Stop Anyway stops the server", wait_for(lambda: not mw.is_server_running(
 launcher.kill()
 
 # ================================================================================================
+section("14b. Launch SPT starts the server first (setting on by default), and only opens the launcher when it is off")
+import socket  # noqa: E402
+import threading  # noqa: E402
+
+from spt_stash.config import save_config  # noqa: E402
+
+LOG = Path("/tmp/ui_launch_log")
+srv.write_text(f'#!/bin/sh\necho "server $(date +%s.%N)" >> {LOG}\nsleep 300\n')
+(SPT / "SPT_Runtime/SPT.Launcher.Linux").write_text(f'#!/bin/sh\necho "launcher $(date +%s.%N)" >> {LOG}\n')
+(SPT / "SPT_Runtime/SPT.Launcher.Linux").chmod(0o755)
+srv.chmod(0o755)
+
+
+def events():
+    return [ln.split()[0] for ln in LOG.read_text().splitlines()] if LOG.exists() else []
+
+
+class Listener:
+    """Stands in for a server that takes a couple of seconds after its process starts before it accepts connections."""
+    sock = None
+
+    def start_after(self, delay):
+        def run():
+            time.sleep(delay)
+            sk = socket.socket()
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sk.bind(("127.0.0.1", 6969))
+            sk.listen(5)
+            Listener.sock = sk
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def stop(self):
+        if Listener.sock:
+            Listener.sock.close()
+            Listener.sock = None
+
+
+lst = Listener()
+if mw.is_server_running():
+    mw.stop_server()
+    wait_for(lambda: not mw.is_server_running(), 20)
+LOG.unlink(missing_ok=True)
+cfg0 = load_config()
+cfg0.pop("start_server_with_launch", None)
+save_config(cfg0)
+check("the setting defaults to on (no key saved)", load_config().get("start_server_with_launch", True) is True)
+sd3 = SettingsDialog(w)
+sd3.show()
+pump(0.3)
+shot(sd3, "settings_start_server")
+check("Settings shows the option ticked by default", sd3.chk_start_server.isChecked() and "Launch SPT" in sd3.chk_start_server.text(), sd3.chk_start_server.text())
+
+lst.start_after(2.5)  # the server will accept connections 2.5 s after it is started
+w.btn_launch.click()
+check("Launch SPT starts the server", wait_for(lambda: mw.is_server_running() and "server" in events(), 10), events())
+check("the launcher waits for the server to be ready", "launcher" not in events() and not w.btn_launch.isEnabled() and "server" in w.btn_launch.text().lower(), (events(), w.btn_launch.text()))
+w.launch_spt()  # a second request while waiting must not open it twice
+check("the launcher opens once the server accepts connections", wait_for(lambda: "launcher" in events(), 20), events())
+pump(1.5)
+check("server first, launcher second, launcher exactly once", events() == ["server", "launcher"], events())
+check("the button is back to normal", w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", w.btn_launch.text())
+
+w.btn_launch.click()  # the server is already running now: just open the launcher, never start a second server
+check("with the server already running it only opens the launcher", wait_for(lambda: events().count("launcher") == 2, 10) and events().count("server") == 1, events())
+
+mw.stop_server()
+check("server stopped", wait_for(lambda: not mw.is_server_running(), 20))
+lst.stop()
+LOG.unlink(missing_ok=True)
+cfg0 = load_config()
+cfg0["start_server_with_launch"] = False
+save_config(cfg0)
+sd4 = SettingsDialog(w)
+check("Settings shows the option unticked when it is off", not sd4.chk_start_server.isChecked())
+w.btn_launch.click()
+check("with the option off, Launch SPT only opens the launcher", wait_for(lambda: events() == ["launcher"], 10) and not mw.is_server_running(), (events(), mw.is_server_running()))
+pump(1.0)
+check("and it did not start a server in the background", events() == ["launcher"] and not mw.is_server_running(), events())
+
+sd4.chk_start_server.setChecked(True)
+sd4.save_settings()
+check("ticking it in Settings and saving turns it back on", load_config().get("start_server_with_launch") is True, load_config().get("start_server_with_launch"))
+
+# a server that dies at startup must not be followed by the launcher
+srv.write_text(f'#!/bin/sh\necho "server $(date +%s.%N)" >> {LOG}\necho boom >&2\nexit 1\n')
+srv.chmod(0o755)
+LOG.unlink(missing_ok=True)
+DIALOGS.clear()
+CLICKS.append("Close")
+w.btn_launch.click()
+check("a server that crashes at startup shows why", wait_for(lambda: any("stopped right after" in d["title"] for d in DIALOGS), 30), [d["title"] for d in DIALOGS])
+pump(2.5)
+check("and the launcher is not opened after a failed server start", events() == ["server"], events())
+check("the button is usable again after the failure", w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", w.btn_launch.text())
+
+# ================================================================================================
 section("15. Update-available button and download strip")
 from spt_stash.catalog.updates import newer_release  # noqa: E402
 
