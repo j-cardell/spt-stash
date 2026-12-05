@@ -592,6 +592,108 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertEqual(human_size(3_500_000), "3.3 MB")
         self.assertEqual(human_size(2 * 1024**3), "2.00 GB")
 
+    def test_update_keeps_user_files_but_replaces_code(self):
+        from spt_stash.staging.workers import swap_in_staged
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            old = root / "staged" / "Mod"
+            (old / "presets").mkdir(parents=True)
+            (old / "Mod.dll").write_bytes(b"old code")
+            (old / "Removed.dll").write_bytes(b"code the new release dropped")
+            (old / "config.json").write_text("user settings")
+            (old / "shipped.txt").write_text("old default")
+            (old / "presets" / "mine.json").write_text("my preset")
+            new = root / "extracted" / "Mod"
+            new.mkdir(parents=True)
+            (new / "Mod.dll").write_bytes(b"new code")
+            (new / "shipped.txt").write_text("new default")
+            swap_in_staged(new, old)
+            self.assertEqual((old / "Mod.dll").read_bytes(), b"new code")
+            self.assertFalse((old / "Removed.dll").exists())  # old code is not left running beside the new
+            self.assertEqual((old / "config.json").read_text(), "user settings")  # not shipped by the release: kept
+            self.assertEqual((old / "presets" / "mine.json").read_text(), "my preset")
+            self.assertEqual((old / "shipped.txt").read_text(), "new default")  # shipped by both: the release wins
+            self.assertFalse((old.parent / ".Mod.bak").exists())  # the safety copy is cleaned up
+
+    def test_update_with_a_manifest_tells_release_files_from_user_files(self):
+        from spt_stash.staging import shipped
+        from spt_stash.staging.links import _purge_single
+        from spt_stash.staging.workers import swap_in_staged
+
+        def write(folder, files):
+            for rel, data in files.items():
+                (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                (folder / rel).write_text(data)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            staged = root / "staged" / "Mod"
+            v1 = root / "x1" / "Mod"
+            write(v1, {"Mod.dll": "code1", "Dropped.dll": "c", "DroppedNotes.txt": "n", "settings.ini": "default1", "kept.txt": "same"})
+            swap_in_staged(v1, staged)  # first install: no old copy, just records what was shipped
+            self.assertEqual(sorted(shipped.read_manifest(staged)), ["Dropped.dll", "DroppedNotes.txt", "Mod.dll", "kept.txt", "settings.ini"])
+
+            write(staged, {"settings.ini": "my edit", "config.json": "mine", "presets/p.json": "preset", "userplugin.dll": "u"})
+            v2 = root / "x2" / "Mod"
+            write(v2, {"Mod.dll": "code2", "settings.ini": "default2", "kept.txt": "same", "New.txt": "new"})
+            swap_in_staged(v2, staged)
+
+            def read(rel):
+                return (staged / rel).read_text() if (staged / rel).exists() else None
+
+            self.assertEqual(read("Mod.dll"), "code2")  # shipped by both: the new release wins
+            self.assertIsNone(read("Dropped.dll"))  # shipped by v1, dropped by v2: removed
+            self.assertIsNone(read("DroppedNotes.txt"))  # ... even though it is not code (the old rule would have kept it)
+            self.assertEqual(read("settings.ini"), "my edit")  # a shipped file the user edited is kept
+            self.assertEqual(read("config.json"), "mine")  # made after install: kept
+            self.assertEqual(read("presets/p.json"), "preset")
+            self.assertEqual(read("userplugin.dll"), "u")  # the user's own code is not treated as old release code
+            self.assertEqual(read("New.txt"), "new")
+            self.assertEqual(sorted(shipped.read_manifest(staged)), ["Mod.dll", "New.txt", "kept.txt", "settings.ini"])  # v2's record only
+            self.assertEqual(list(staged.rglob(".manifest.json")), [staged / ".manifest.json"])  # exactly one
+
+            _purge_single(staged, root / "live" / "Mod")  # deleting the mod takes the record with it
+            self.assertEqual(list(root.rglob(".manifest.json")), [])
+            self.assertFalse(staged.exists())
+
+    def test_stop_server_only_force_kills_what_it_signalled(self):
+        """The follow-up SIGKILL after a stop must not hit a server that was started afterwards.
+
+        Hermetic: the process finder is replaced so it only ever sees the throwaway processes spawned here, never a real
+        SPT server running on the machine.
+        """
+        import subprocess
+        import time
+
+        from spt_stash.system import process
+
+        spawned = []
+
+        def spawn(cmd):
+            pr = subprocess.Popen(cmd)
+            spawned.append(pr)
+            return pr
+
+        def visible_pids():
+            return [pr.pid for pr in spawned if pr.poll() is None]
+
+        try:
+            with mock.patch.object(process, "_server_pids", visible_pids):
+                # an old server that takes a moment to go down (it ignores SIGTERM for 0.8 s, like a slow shutdown)
+                old = spawn(["bash", "-c", "trap '' TERM; sleep 0.8"])
+                time.sleep(0.2)
+                self.assertEqual(process.stop_server(grace=2), 1)
+                new = spawn(["sleep", "60"])  # a new server starts while the old stop's follow-up is still waiting
+                old.wait(timeout=5)
+                time.sleep(3)  # well past the old stop's 2 s grace
+                self.assertIsNone(new.poll(), "the old stop's follow-up killed a server that started afterwards")
+        finally:
+            for pr in spawned:
+                if pr.poll() is None:
+                    pr.kill()
+                pr.wait()
+
     def test_a_different_forge_mod_is_not_matched_by_name(self):
         """SAIN is installed; '[SAIN] Twitch Players' (a different Forge mod) must not read as installed because of it."""
         from spt_stash.catalog import dependencies as D

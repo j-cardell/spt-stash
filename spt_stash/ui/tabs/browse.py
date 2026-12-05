@@ -531,6 +531,7 @@ def start_dependency_queue_download(self, missing_deps, target_mod):
             )
 
     self.dep_total = len(self.dep_queue)
+    self.dep_failures = []
     self.target_mod_after_deps = target_mod
     self.process_next_dependency_in_queue()
 
@@ -546,7 +547,18 @@ def process_next_dependency_in_queue(self):
             self.btn_download_mod.setText("Install")
             self.hide_download_progress()
             self.load_installed_mods()
-            self.toast.success("All downloads installed")
+            failures = getattr(self, "dep_failures", [])
+            if failures:
+                done = self.dep_total - len(failures)
+                lines = "\n".join(f"- {t}: {why}" for t, why in failures)
+                QMessageBox.warning(
+                    self,
+                    "Some downloads did not install",
+                    f"{done} of {self.dep_total} installed. These did not, and the rest were not affected:\n\n{lines}",
+                )
+                self.dep_failures = []
+            else:
+                self.toast.success("All downloads installed")
         return
 
     dep_mod = self.dep_queue.pop(0)
@@ -564,9 +576,21 @@ def process_next_dependency_in_queue(self):
     self.dep_downloader.start()
 
 
+def _queue_item_failed(self, dep_mod, message):
+    """One item in the queue failed. A mod's own dependencies stop the install (it would be missing something); a queue
+    of updates or preset mods carries on with the rest and reports the failures together at the end."""
+    if getattr(self, "target_mod_after_deps", None):
+        return False
+    self.dep_failures.append((dep_mod["title"], message))
+    QTimer.singleShot(1500, self.process_next_dependency_in_queue)  # same spacing as a success, to be kind to the Forge
+    return True
+
+
 def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
     self.hide_download_progress()
     if not success:
+        if _queue_item_failed(self, dep_mod, f"download failed ({message})"):
+            return
         QMessageBox.critical(
             self, "Dependency Download Error", f"Failed to download dependency '{dep_mod['title']}': {message}"
         )
@@ -578,11 +602,11 @@ def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
     self.btn_download_mod.setText(f"Installing: {dep_mod['title']}...")
     self.show_download_progress(f"({self.dep_total - len(self.dep_queue)}/{self.dep_total}) Installing {dep_mod['title']}...")
     self.dep_installer = ModInstallerThread(archive_path, mod_info=dep_mod)
-    self.dep_installer.finished.connect(lambda ok, msg: self.on_dependency_installed(ok, msg, archive_path))
+    self.dep_installer.finished.connect(lambda ok, msg: self.on_dependency_installed(ok, msg, archive_path, dep_mod))
     self.dep_installer.start()
 
 
-def on_dependency_installed(self, success, message, archive_path):
+def on_dependency_installed(self, success, message, archive_path, dep_mod=None):
     if archive_path and archive_path.exists():
         try:
             archive_path.unlink()
@@ -591,6 +615,8 @@ def on_dependency_installed(self, success, message, archive_path):
 
     if not success:
         self.hide_download_progress()
+        if dep_mod is not None and _queue_item_failed(self, dep_mod, f"install failed ({message})"):
+            return
         QMessageBox.critical(self, "Dependency Installation Error", f"Failed to install dependency: {message}")
         self.btn_download_mod.setEnabled(True)
         self.btn_download_mod.setText("Install")

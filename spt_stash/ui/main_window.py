@@ -2,7 +2,6 @@
 """SPT Stash — main application window with V4 modern sidebar navigation."""
 
 import html
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -35,7 +34,9 @@ from ..system.process import (
     launch_spt_launcher,
     log_tail,
     perf_launch_spec,
+    read_http_config,
     running_client_apps,
+    server_accepts_connections,
     stop_server,
 )
 from ..version import __version__
@@ -284,19 +285,8 @@ class SPTModManagerWindow(QMainWindow):
     def check_server_status(self):
         running = is_server_running()
         if running:
-            server_ip_port = "127.0.0.1:6969"
-            try:
-                cfg = load_config()
-                spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
-                http_cfg_path = spt_root / "SPT_Runtime" / "SPT_Data" / "configs" / "http.json"
-                if http_cfg_path.exists():
-                    with open(http_cfg_path, encoding="utf-8") as f:
-                        data = json.load(f)
-                        ip = data.get("ip", "127.0.0.1")
-                        port = data.get("port", 6969)
-                        server_ip_port = f"{ip}:{port}"
-            except Exception:
-                pass
+            ip, port = read_http_config(Path(load_config().get("spt_path", str(find_spt_root()))).resolve())
+            server_ip_port = f"{ip}:{port}"
 
             if hasattr(self, "server_dot"):
                 self.server_dot.setStyleSheet(f"color: {SUCCESS}; font-size: 13px; background: transparent;")
@@ -330,6 +320,12 @@ class SPTModManagerWindow(QMainWindow):
         else:
             self.toast.error("Server did not stop in 10s")
 
+    def _stop_server(self, message="Stopping SPT Server..."):
+        self._server_stop_requested = True  # so the crash dialog does not treat this as a failure
+        stop_server()
+        self.toast.error(message)
+        self._await_server_stop(attempts=40)
+
     def toggle_server_control(self):
         if is_server_running():
             open_apps = running_client_apps()
@@ -348,48 +344,50 @@ class SPTModManagerWindow(QMainWindow):
                 box.exec()
                 if box.clickedButton() is cancel:
                     return
-            self._server_stop_requested = True
-            stop_server()
-            self.toast.error("Stopping SPT Server...")
-            self._await_server_stop(attempts=40)
+            self._stop_server()
         else:
-            cfg = load_config()
-            spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
-            server_script = Path(cfg.get("server_script", str(spt_root / "server.sh")))
-            server_binary = spt_root / "SPT_Runtime" / "SPT.Server.Linux"
+            self.start_server()
 
-            env = os.environ.copy()
-            env.pop("LD_LIBRARY_PATH", None)
-            pfx, extra_env = perf_launch_spec(cfg, "server")
-            env.update(extra_env)
+    def start_server(self):
+        """Start the SPT server. Returns the process, or None if the script was missing (a dialog says so)."""
+        cfg = load_config()
+        spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
+        server_script = Path(cfg.get("server_script", str(spt_root / "server.sh")))
+        server_binary = spt_root / "SPT_Runtime" / "SPT.Server.Linux"
 
-            self._server_stop_requested = False
-            log = open(paths.SERVER_LOG, "wb")
-            popen_kw = {"env": env, "start_new_session": True, "stdin": subprocess.DEVNULL, "stdout": log, "stderr": log}
-            proc = None
-            launched = False
-            if server_script.exists():
-                try:
-                    proc = subprocess.Popen([*pfx, str(server_script)], cwd=str(server_script.parent), **popen_kw)
-                    launched = True
-                except Exception as e:
-                    print(f"Failed launching server.sh: {e}")
+        env = os.environ.copy()
+        env.pop("LD_LIBRARY_PATH", None)
+        pfx, extra_env = perf_launch_spec(cfg, "server")
+        env.update(extra_env)
 
-            if not launched and server_binary.exists():
-                try:
-                    proc = subprocess.Popen([*pfx, str(server_binary)], cwd=str(server_binary.parent), **popen_kw)
-                    launched = True
-                except Exception as e:
-                    print(f"Failed launching SPT.Server.Linux directly: {e}")
+        self._server_stop_requested = False
+        log = open(paths.SERVER_LOG, "wb")
+        popen_kw = {"env": env, "start_new_session": True, "stdin": subprocess.DEVNULL, "stdout": log, "stderr": log}
+        proc = None
+        launched = False
+        if server_script.exists():
+            try:
+                proc = subprocess.Popen([*pfx, str(server_script)], cwd=str(server_script.parent), **popen_kw)
+                launched = True
+            except Exception as e:
+                print(f"Failed launching server.sh: {e}")
 
-            log.close()  # the child keeps its own handle
-            if launched:
-                self.toast.success("Starting SPT Server...")
-                self._watch_server_start(proc)
-            else:
-                self.show_missing_script_dialog("server.sh", server_script)
+        if not launched and server_binary.exists():
+            try:
+                proc = subprocess.Popen([*pfx, str(server_binary)], cwd=str(server_binary.parent), **popen_kw)
+                launched = True
+            except Exception as e:
+                print(f"Failed launching SPT.Server.Linux directly: {e}")
 
-            QTimer.singleShot(1500, self.check_server_status)
+        log.close()  # the child keeps its own handle
+        if launched:
+            self.toast.success("Starting SPT Server...")
+            self._watch_server_start(proc)
+        else:
+            self.show_missing_script_dialog("server.sh", server_script)
+
+        QTimer.singleShot(1500, self.check_server_status)
+        return proc if launched else None
 
     def _watch_server_start(self, proc, attempts=20):
         """If the server we just started dies within ~20s (and we didn't stop it), show why."""
@@ -430,6 +428,67 @@ class SPTModManagerWindow(QMainWindow):
 
     def launch_spt(self):
         cfg = load_config()
+        if getattr(self, "_launch_pending", False):
+            self.toast.info("Already waiting for the server, the launcher opens as soon as it is ready")
+            return
+        if cfg.get("start_server_with_launch", True) and not is_server_running():
+            proc = self.start_server()
+            if proc is None:
+                return  # the missing-script dialog is already up
+            self._launch_pending = True
+            self.btn_launch.setEnabled(False)
+            self.btn_launch.setText("Starting server...")
+            self._launch_when_server_ready(proc)
+            return
+        self._open_launcher(cfg)
+
+    def _launch_when_server_ready(self, proc, attempts=120):
+        """Open the launcher once the server accepts connections (it can take a minute with many mods)."""
+        ip, port = read_http_config(Path(load_config().get("spt_path", str(find_spt_root()))).resolve())
+        if proc.poll() is not None:
+            self._finish_pending_launch()  # it died: the crash dialog from _watch_server_start says why
+        elif server_accepts_connections(ip, port):
+            self._finish_pending_launch()
+            self._open_launcher(load_config())
+            self._watch_launcher_session(proc)
+        elif attempts <= 0:
+            self._finish_pending_launch()
+            self.toast.info("The server is slow to start, opening the launcher anyway")
+            self._open_launcher(load_config())
+            self._watch_launcher_session(proc)
+        else:
+            QTimer.singleShot(1000, lambda: self._launch_when_server_ready(proc, attempts - 1))
+
+    _session_poll_ms = 2000
+
+    def _watch_launcher_session(self, proc, seen=False, quiet=0, waited=0):
+        """Launch SPT started this server, so stop it again (gracefully) once the launcher and the game are both closed.
+
+        Stopping while either is still connected can make the server hang in shutdown, which is why the sidebar button
+        warns first. Only a server Launch SPT started is stopped: one that was already running, or that was started from
+        the sidebar, is left alone. If the launcher never shows up the server is left running too.
+        """
+        if proc.poll() is not None or not is_server_running():
+            return  # already gone: it crashed, or the user stopped it
+        if running_client_apps():
+            seen, quiet = True, 0
+        elif seen:
+            quiet += 1
+            if quiet >= 3:  # closed for a few polls in a row, not the gap between the launcher closing and the game opening
+                self._stop_server("Launcher closed, stopping the SPT Server...")
+                return
+        else:
+            waited += 1
+            if waited >= 90:  # the launcher never appeared: leave the server alone
+                return
+        QTimer.singleShot(self._session_poll_ms, lambda: self._watch_launcher_session(proc, seen, quiet, waited))
+
+    def _finish_pending_launch(self):
+        self._launch_pending = False
+        self.btn_launch.setEnabled(True)
+        self.btn_launch.setText("Launch SPT")
+
+    def _open_launcher(self, cfg):
         spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
         launcher_script = Path(cfg.get("launcher_script", str(spt_root / "launcher.sh")))
         if launcher_script.exists():

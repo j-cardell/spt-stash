@@ -756,6 +756,182 @@ check("Stop Anyway stops the server", wait_for(lambda: not mw.is_server_running(
 launcher.kill()
 
 # ================================================================================================
+section("14b. Launch SPT starts the server (setting on by default) and stops it safely when the launcher closes")
+import socket  # noqa: E402
+import threading  # noqa: E402
+
+from spt_stash.config import save_config  # noqa: E402
+
+LOG = Path("/tmp/ui_launch_log")
+w._session_poll_ms = 150  # the real app polls every 2 s
+
+
+def write_server(body):
+    srv.write_text("#!/bin/sh\n" + body)
+    srv.chmod(0o755)
+
+
+def write_launcher(life, game=0):
+    """A launcher that stays open (a process named SPT.Launcher.*) for `life` seconds, and optionally a game that outlives it."""
+    body = f'#!/bin/bash\necho "launcher $(date +%s.%N)" >> {LOG}\n'
+    if game:
+        body += f"(exec -a EscapeFromTarkov.exe sleep {game}) &\n"
+    body += f"exec -a SPT.Launcher.Linux sleep {life}\n"
+    (SPT / "SPT_Runtime/SPT.Launcher.Linux").write_text(body)
+    (SPT / "SPT_Runtime/SPT.Launcher.Linux").chmod(0o755)
+
+
+def events():
+    return [ln.split()[0] for ln in LOG.read_text().splitlines()] if LOG.exists() else []
+
+
+class Listener:
+    """Stands in for a server that takes a moment after its process starts before it accepts connections."""
+    sock = None
+
+    def start_after(self, delay):
+        def run():
+            time.sleep(delay)
+            sk = socket.socket()
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sk.bind(("127.0.0.1", 6969))
+            sk.listen(5)
+            Listener.sock = sk
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def stop(self):
+        if Listener.sock:
+            Listener.sock.close()
+            Listener.sock = None
+
+
+lst = Listener()
+
+
+def reset_world():
+    if mw.is_server_running():
+        mw.stop_server()
+        wait_for(lambda: not mw.is_server_running(), 20)
+    lst.stop()
+    wait_for(lambda: not mw.running_client_apps(), 20)  # let leftover fake launchers and games exit
+    LOG.unlink(missing_ok=True)
+
+
+# --- A: on by default; server first, launcher second; stopped only after BOTH the launcher and the game are closed
+reset_world()
+write_server(f'echo "server $(date +%s.%N)" >> {LOG}\nsleep 300\n')
+write_launcher(life=2, game=6)  # the launcher closes after 2 s, the game it started stays open for 6 s
+cfg0 = load_config()
+cfg0.pop("start_server_with_launch", None)
+save_config(cfg0)
+check("the setting defaults to on (no key saved)", load_config().get("start_server_with_launch", True) is True)
+sd3 = SettingsDialog(w)
+sd3.show()
+pump(0.3)
+shot(sd3, "settings_start_server")
+check("Settings shows the option ticked by default", sd3.chk_start_server.isChecked() and "Launch SPT" in sd3.chk_start_server.text(), sd3.chk_start_server.text())
+check("and says the server is stopped when the launcher closes", "stop it when the launcher closes" in sd3.chk_start_server.text(), sd3.chk_start_server.text())
+sd3.close()
+
+DIALOGS.clear()
+lst.start_after(2.0)  # the server accepts connections 2 s after it is started
+w.btn_launch.click()
+check("Launch SPT starts the server", wait_for(lambda: mw.is_server_running() and "server" in events(), 10), events())
+check("the launcher waits for the server to be ready", "launcher" not in events() and not w.btn_launch.isEnabled() and "server" in w.btn_launch.text().lower(), (events(), w.btn_launch.text()))
+w.launch_spt()  # a second request while waiting must not open it twice
+check("the launcher opens once the server accepts connections", wait_for(lambda: "launcher" in events(), 20), events())
+check("the button is back to normal", wait_for(lambda: w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", 5), w.btn_launch.text())
+pump(0.5)
+check("the server keeps running while the launcher is open", mw.is_server_running() and "SPT Launcher" in mw.running_client_apps(), mw.running_client_apps())
+check("the launcher closes", wait_for(lambda: "SPT Launcher" not in mw.running_client_apps(), 10), mw.running_client_apps())
+pump(1.2)  # well past the debounce, but the game is still open
+check("the launcher is closed but the game is still open: the server is NOT stopped", mw.is_server_running() and "Escape From Tarkov" in mw.running_client_apps(), mw.running_client_apps())
+check("once the game closes too, the server is stopped", wait_for(lambda: not mw.is_server_running(), 20), mw.running_client_apps())
+pump(0.5)
+check("server first, launcher second, launcher exactly once", events() == ["server", "launcher"], events())
+check("the automatic stop is not reported as a crash", not any("stopped right after" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:160]) for d in DIALOGS])
+
+# --- B: a server that was already running (started from the sidebar) is never stopped by Launch SPT
+reset_world()
+write_launcher(life=1.5)
+lst.start_after(0.5)
+w.btn_server_control.click()
+check("server started from the sidebar and listening", wait_for(lambda: mw.is_server_running() and Listener.sock is not None, 20))
+w.btn_launch.click()
+check("with the server already running it only opens the launcher (no second server)", wait_for(lambda: events().count("launcher") == 1, 10) and events() == ["server", "launcher"], events())
+check("the launcher closes", wait_for(lambda: "SPT Launcher" not in mw.running_client_apps(), 10))
+pump(1.5)
+check("a server Launch SPT did not start is not stopped when the launcher closes", mw.is_server_running())
+
+# --- C: off, Launch SPT only opens the launcher
+reset_world()
+cfg0 = load_config()
+cfg0["start_server_with_launch"] = False
+save_config(cfg0)
+sd4 = SettingsDialog(w)
+check("Settings shows the option unticked when it is off", not sd4.chk_start_server.isChecked())
+write_launcher(life=1)
+w.btn_launch.click()
+check("with the option off, Launch SPT only opens the launcher", wait_for(lambda: events() == ["launcher"], 10) and not mw.is_server_running(), (events(), mw.is_server_running()))
+pump(1.0)
+check("and it did not start a server in the background", events() == ["launcher"] and not mw.is_server_running(), events())
+sd4.chk_start_server.setChecked(True)
+sd4.save_settings()
+check("ticking it in Settings and saving turns it back on", load_config().get("start_server_with_launch") is True, load_config().get("start_server_with_launch"))
+
+# --- D: a server that dies at startup is not followed by the launcher
+reset_world()
+write_server(f'echo "server $(date +%s.%N)" >> {LOG}\necho boom >&2\nexit 1\n')
+DIALOGS.clear()
+CLICKS.append("Close")
+w.btn_launch.click()
+check("a server that crashes at startup shows why", wait_for(lambda: any("stopped right after" in d["title"] for d in DIALOGS), 30), [d["title"] for d in DIALOGS])
+pump(2.5)
+check("and the launcher is not opened after a failed server start", events() == ["server"], events())
+check("the button is usable again after the failure", w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", w.btn_launch.text())
+
+# --- E: the stop rules, driven by an exact sequence of what is open
+reset_world()
+write_server("sleep 300\n")
+real_apps = mw.running_client_apps
+
+
+def run_watch(sequence, **kw):
+    reset_world()
+    p = subprocess.Popen([str(srv)])
+    wait_for(mw.is_server_running, 10)
+    calls = []
+    seq = iter(sequence)
+    mw.running_client_apps = lambda: calls.append(1) or next(seq, [])
+    try:
+        w._watch_launcher_session(p, **kw)
+        stopped = wait_for(lambda: (p.poll(), not mw.is_server_running())[1], 6)  # poll() reaps it, as the app's next spawn does
+    finally:
+        mw.running_client_apps = real_apps
+    return p, stopped, len(calls)
+
+
+p, stopped, n = run_watch([["SPT Launcher"], [], ["Escape From Tarkov"], [], [], [], []])
+check("a blip between the launcher closing and the game opening does not stop the server (stops on the 6th look)", stopped and n == 6, (stopped, n))
+p, stopped, n = run_watch([], waited=89)
+check("a launcher that never appears leaves the server running", not stopped and mw.is_server_running(), (stopped, n))
+reset_world()
+p = subprocess.Popen([str(srv)])
+wait_for(mw.is_server_running, 10)
+mw.stop_server()
+wait_for(lambda: not mw.is_server_running(), 10)
+asked = []
+mw.running_client_apps = lambda: asked.append(1) or []
+try:
+    w._watch_launcher_session(p)
+    pump(0.5)
+finally:
+    mw.running_client_apps = real_apps
+check("if the server is already gone the watch does nothing", asked == [], asked)
+reset_world()
+
+# ================================================================================================
 section("15. Update-available button and download strip")
 from spt_stash.catalog.updates import newer_release  # noqa: E402
 
@@ -907,13 +1083,27 @@ T10 = PLUGINS[9]  # "Test Plugin 10": catalog says 2.0.0
 SERVER_DEP = FIKAS
 
 
+BREAK = {}  # url fragment -> "raise" (the download fails) or "corrupt" (it arrives, but is not a zip)
+
+
 def archive_for(url):
     """What the Forge would send for these download links: a real zip with a real plugin inside."""
+    if any(k in url and v == "corrupt" for k, v in BREAK.items()):
+        return b"this is not a zip file"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         if "/9010/" in url:
             ver = url.rstrip("/").rsplit("/", 1)[-1]
             zf.writestr("BepInEx/plugins/TestPlugin10/TestPlugin10.dll", plugin_dll("com.test.plugin10", "Test Plugin 10", ver))
+            zf.writestr("BepInEx/plugins/TestPlugin10/Old.dll" if ver == "1.0.0" else "BepInEx/plugins/TestPlugin10/New.txt", b"x")
+            zf.writestr("BepInEx/plugins/TestPlugin10/settings.ini", f"default-{ver}")
+            if ver == "1.0.0":
+                zf.writestr("BepInEx/plugins/TestPlugin10/OldNotes.txt", b"notes only v1 ships")
+        elif "/9011/" in url:  # a single bare .dll whose own version never moves (the release is the same file each time)
+            zf.writestr("BepInEx/plugins/TestPlugin11.dll", plugin_dll("com.test.plugin11", "Test Plugin 11", "1.0.0"))
+        elif "/9012/" in url:  # a single bare .exe with no version inside it at all
+            ver = url.rstrip("/").rsplit("/", 1)[-1]
+            zf.writestr("BepInEx/plugins/TestTool12.exe", b"MZ tool " + ver.encode())
         elif "/3001/" in url:
             zf.writestr("SPT_Runtime/user/mods/Project-Fika-Server/FikaServer.dll", b"MZ fika server")
         else:
@@ -936,6 +1126,8 @@ FETCHED = []
 
 def fake_download(url, timeout=10, tries=1, on_wait=None, stop=None):
     FETCHED.append(url)
+    if any(k in url and v == "raise" for k, v in BREAK.items()):
+        raise OSError("connection reset by the Forge")
     return FakeDownload(url)
 
 
@@ -966,6 +1158,16 @@ def staged_dirs():
 check("the real queue downloaded and installed v1.0.0", len(rows("Test Plugin 10")) == 1, [m["name"] for m in w.all_installed_mods][:6])
 check("the installed copy really is 1.0.0 before the update", any(b"\x051.0.0" in d.read_bytes() for d in (SPT / ".staged/client").rglob("TestPlugin10.dll")))
 check("it is enabled (linked into BepInEx/plugins)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Plugin10*")) or any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Test*")), list((SPT / "BepInEx/plugins").glob("*")))
+P10 = SPT / ".staged/client/TestPlugin10"
+(P10 / "presets").mkdir()  # what a user (or the mod itself) adds after installing
+(P10 / "config.json").write_text("my settings")
+(P10 / "settings.ini").write_text("my edited settings")  # a file the release ships, edited by the user
+from spt_stash.staging import shipped as SH  # noqa: E402
+
+first_record = SH.read_manifest(P10) or {}
+check("the install recorded what the release shipped", {"TestPlugin10.dll", "Old.dll", "OldNotes.txt", "settings.ini"} <= set(first_record), sorted(first_record))
+check("the record holds only release files, not the user's", "config.json" not in first_record and not any(k.startswith("presets") for k in first_record), sorted(first_record))
+(P10 / "presets" / "mine.json").write_text("my preset")
 before_dirs = staged_dirs()
 w.refresh_update_badges()
 check("the catalog's 2.0.0 shows as an update for it", "Test Plugin 10" in getattr(w, "update_info", {}), getattr(w, "update_info", None))
@@ -983,10 +1185,91 @@ dll_versions = []
 for dll in (SPT / ".staged/client").rglob("TestPlugin10.dll"):
     dll_versions.append(dll.read_bytes())
 check("the file on disk is the new version", len(dll_versions) == 1 and b"\x052.0.0" in dll_versions[0] and b"\x051.0.0" not in dll_versions[0], [d[20:70] for d in dll_versions])
+def read_or_none(path):
+    return path.read_text() if path.is_file() else None
+
+
+check("the update kept the user's config and presets", read_or_none(P10 / "config.json") == "my settings" and read_or_none(P10 / "presets/mine.json") == "my preset", [str(p.relative_to(P10)) for p in P10.rglob("*")])
+check("the new release's file arrived and the old release's code is gone", (P10 / "New.txt").is_file() and not (P10 / "Old.dll").exists(), [str(p.relative_to(P10)) for p in P10.rglob("*")])
+check("a non-code file the new release dropped is removed (it was the release's own)", not (P10 / "OldNotes.txt").exists(), [str(p.relative_to(P10)) for p in P10.rglob("*")])
+check("a shipped file the user edited keeps the user's edit", read_or_none(P10 / "settings.ini") == "my edited settings", read_or_none(P10 / "settings.ini"))
+second_record = SH.read_manifest(P10) or {}
+check("the new record is the new release's only", "New.txt" in second_record and "OldNotes.txt" not in second_record and "config.json" not in second_record, sorted(second_record))
+check("there is exactly one record in the folder", [p.name for p in P10.rglob(".manifest.json")] == [".manifest.json"])
 check("it stayed enabled after the update", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
 w.refresh_update_badges()
 check("the update badge is gone afterwards", "Test Plugin 10" not in w.update_info, w.update_info)
 check("and the Updates chip says so", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# enable/disable only adds or removes the one link to the folder: the record is not duplicated, lost or left behind
+live10 = SPT / "BepInEx/plugins/TestPlugin10"
+record_before = read_or_none(P10 / ".manifest.json")
+tp10 = mod_named("Test Plugin 10")
+w.toggle_mod(tp10)
+pump(0.5)
+check("disabling removes the link and keeps the record in the stash", not live10.exists() and read_or_none(P10 / ".manifest.json") == record_before, live10.exists())
+w.load_installed_mods()
+w.toggle_mod(mod_named("Test Plugin 10"))
+pump(0.5)
+check("enabling links it again; the record is unchanged and still the only one", live10.is_symlink() and read_or_none(P10 / ".manifest.json") == record_before and len(list(P10.rglob(".manifest.json"))) == 1, str(record_before)[:60])
+check("the game folder sees the record only inside the mod's folder", [p.name for p in (SPT / "BepInEx/plugins").glob(".manifest*")] == [], list((SPT / "BepInEx/plugins").glob(".*")))
+ANSWER["question"] = QMessageBox.Yes
+w.load_installed_mods()
+w.delete_mod(mod_named("Test Plugin 10"))
+pump(0.5)
+ANSWER["question"] = None
+check("deleting the mod leaves no record anywhere in the stash", not list((SPT / ".staged").rglob(".manifest.json")) and not P10.exists(), [str(p) for p in (SPT / ".staged").rglob(".manifest.json")])
+
+# single-file mods (a bare .dll / .exe): the update must be recorded, or the badge never clears (found on a real install)
+P11, P12 = PLUGINS[10], PLUGINS[11]
+old11 = dict(P11, download_url=P11["download_url"].replace("/2.0.0", "/1.0.0"), version="1.0.0")
+old12 = dict(P12, download_url=P12["download_url"].replace("/2.0.0", "/1.0.0"), version="1.0.0")
+reset_sandbox()
+paths.ensure_dirs()  # the app makes these at startup
+w.remote_mods = [old11 if m is P11 else old12 if m is P12 else m for m in CATALOG]
+w.start_dependency_queue_download([old11, old12], None)
+pump(7)
+w.remote_mods = list(CATALOG)
+w.load_installed_mods()
+pump(0.5)
+check("single-file mods installed from the Forge", (SPT / ".staged/client/TestPlugin11.dll").is_file() and (SPT / ".staged/client/TestTool12.exe").is_file(), ([p.name for p in (SPT / ".staged/client").glob("*")], FETCHED[-4:], [(d["title"], d["text"][:160]) for d in DIALOGS[-3:]]))
+m11 = load_mod_meta(SPT / ".staged/client/TestPlugin11.dll") or {}
+check("a fresh single-file install records its Forge link and version", m11.get("link") == P11["link"] and m11.get("version") == "1.0.0", m11)
+w.refresh_update_badges()
+check("both show a 2.0.0 update", len(w.update_info) == 2, w.update_info)
+w.update_all_mods()
+pump(7)
+w.load_installed_mods()
+pump(0.5)
+m11 = load_mod_meta(SPT / ".staged/client/TestPlugin11.dll") or {}
+m12 = load_mod_meta(SPT / ".staged/client/TestTool12.exe") or {}
+check("the .dll update is recorded even though the plugin still reports 1.0.0 inside", m11.get("version") == "2.0.0", m11)
+check("the .exe update is recorded though it has no version inside", m12.get("version") == "2.0.0", m12)
+check("the .exe file itself was replaced", b"2.0.0" in (SPT / ".staged/client/TestTool12.exe").read_bytes(), (SPT / ".staged/client/TestTool12.exe").read_bytes()[:30])
+w.refresh_update_badges()
+check("no update badges are left", not w.update_info, w.update_info)
+check("and the chip is back to plain Updates", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# one item failing must not take the rest of the queue down with it (Update All used to stop at the first failure)
+reset_sandbox()
+paths.ensure_dirs()
+DIALOGS.clear()
+BREAK.update({"/9011/": "raise", "/9012/": "corrupt"})
+w.remote_mods = list(CATALOG)
+w.start_dependency_queue_download([PLUGINS[10], PLUGINS[9], PLUGINS[11]], None)  # 11 fails to download FIRST, then 10 is fine, 12 is corrupt
+summary = wait_for(lambda: any("did not install" in d["title"] for d in DIALOGS), 30)
+pump(0.5)
+check("the queue finished and reported its failures in one summary", summary, [d["title"] for d in DIALOGS])
+txt = next((d["text"] for d in DIALOGS if "did not install" in d["title"]), "")
+check("the healthy mod still installed", (SPT / ".staged/client/TestPlugin10").is_dir(), [p.name for p in (SPT / ".staged/client").glob("*")])
+check("the summary says 1 of 3 and names both failures", "1 of 3 installed" in txt and "Test Plugin 11" in txt and "Test Plugin 12" in txt, txt)
+check("no per-item error dialog interrupted the queue", not any("Error" in d["title"] for d in DIALOGS), [d["title"] for d in DIALOGS])
+check("the Install button is usable again", w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install", w.btn_download_mod.text())
+BREAK.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([PLUGINS[10]], None)
+pump(5)
+check("a new queue works after a failed one", (SPT / ".staged/client/TestPlugin11.dll").is_file() and not any("did not install" in d["title"] for d in DIALOGS), [p.name for p in (SPT / ".staged/client").glob("*")])
 
 # the popup's Install button, for real
 reset_sandbox()

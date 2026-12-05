@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """SPT Stash — SPT server process start/stop/status with self-match protection."""
 
+import ipaddress
+import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -76,6 +79,29 @@ def is_server_running():
     return len(_server_pids()) > 0
 
 
+def read_http_config(spt_root):
+    """(ip, port) from SPT's http.json, 127.0.0.1:6969 if it is missing or unreadable."""
+    try:
+        data = json.loads((Path(spt_root) / "SPT_Runtime" / "SPT_Data" / "configs" / "http.json").read_text(encoding="utf-8"))
+        return data.get("ip", "127.0.0.1"), int(data.get("port", 6969))
+    except (OSError, ValueError):
+        return "127.0.0.1", 6969
+
+
+def server_accepts_connections(ip, port, timeout=0.3):
+    """True once something is listening. A bind address like 0.0.0.0 means 'every interface', so ask this machine."""
+    try:
+        unspecified = not ip or ipaddress.ip_address(ip).is_unspecified
+    except ValueError:  # a hostname
+        unspecified = False
+    host = "127.0.0.1" if unspecified else ip
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def stop_server(grace=8):
     """SIGTERM all SPT.Server processes; any still alive after `grace` seconds are SIGKILLed.
 
@@ -89,11 +115,13 @@ def stop_server(grace=8):
         except OSError:
             pass
 
+    signalled = set(pids)  # only these: a server started after this stop must never be killed by its follow-up
+
     def _reap():
         deadline = time.monotonic() + grace
-        while time.monotonic() < deadline and _server_pids():
+        while time.monotonic() < deadline and signalled & set(_server_pids()):
             time.sleep(0.5)
-        for pid in _server_pids():
+        for pid in signalled & set(_server_pids()):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
