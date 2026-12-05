@@ -91,8 +91,8 @@ class ModInstallerThread(QThread):
                 save_mod_meta(p, m)
 
     def _save_staged_metadata(self, target_staged):
-        if not target_staged.is_dir():
-            return
+        # Folders and single files (a bare .dll or .exe) both get a record; skipping files left an updated mod showing its
+        # old version, and an update badge that never cleared.
         self._staged_parts.append(target_staged)
         # What the archive actually is: the plugin's own version, else the file name; never the catalog's latest.
         version = detect_version(target_staged, self.archive_path.stem)

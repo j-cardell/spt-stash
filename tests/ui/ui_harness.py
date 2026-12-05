@@ -914,6 +914,11 @@ def archive_for(url):
         if "/9010/" in url:
             ver = url.rstrip("/").rsplit("/", 1)[-1]
             zf.writestr("BepInEx/plugins/TestPlugin10/TestPlugin10.dll", plugin_dll("com.test.plugin10", "Test Plugin 10", ver))
+        elif "/9011/" in url:  # a single bare .dll whose own version never moves (the release is the same file each time)
+            zf.writestr("BepInEx/plugins/TestPlugin11.dll", plugin_dll("com.test.plugin11", "Test Plugin 11", "1.0.0"))
+        elif "/9012/" in url:  # a single bare .exe with no version inside it at all
+            ver = url.rstrip("/").rsplit("/", 1)[-1]
+            zf.writestr("BepInEx/plugins/TestTool12.exe", b"MZ tool " + ver.encode())
         elif "/3001/" in url:
             zf.writestr("SPT_Runtime/user/mods/Project-Fika-Server/FikaServer.dll", b"MZ fika server")
         else:
@@ -987,6 +992,36 @@ check("it stayed enabled after the update", any(p.is_symlink() for p in (SPT / "
 w.refresh_update_badges()
 check("the update badge is gone afterwards", "Test Plugin 10" not in w.update_info, w.update_info)
 check("and the Updates chip says so", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# single-file mods (a bare .dll / .exe): the update must be recorded, or the badge never clears (found on a real install)
+P11, P12 = PLUGINS[10], PLUGINS[11]
+old11 = dict(P11, download_url=P11["download_url"].replace("/2.0.0", "/1.0.0"), version="1.0.0")
+old12 = dict(P12, download_url=P12["download_url"].replace("/2.0.0", "/1.0.0"), version="1.0.0")
+reset_sandbox()
+paths.ensure_dirs()  # the app makes these at startup
+w.remote_mods = [old11 if m is P11 else old12 if m is P12 else m for m in CATALOG]
+w.start_dependency_queue_download([old11, old12], None)
+pump(7)
+w.remote_mods = list(CATALOG)
+w.load_installed_mods()
+pump(0.5)
+check("single-file mods installed from the Forge", (SPT / ".staged/client/TestPlugin11.dll").is_file() and (SPT / ".staged/client/TestTool12.exe").is_file(), ([p.name for p in (SPT / ".staged/client").glob("*")], FETCHED[-4:], [(d["title"], d["text"][:160]) for d in DIALOGS[-3:]]))
+m11 = load_mod_meta(SPT / ".staged/client/TestPlugin11.dll") or {}
+check("a fresh single-file install records its Forge link and version", m11.get("link") == P11["link"] and m11.get("version") == "1.0.0", m11)
+w.refresh_update_badges()
+check("both show a 2.0.0 update", len(w.update_info) == 2, w.update_info)
+w.update_all_mods()
+pump(7)
+w.load_installed_mods()
+pump(0.5)
+m11 = load_mod_meta(SPT / ".staged/client/TestPlugin11.dll") or {}
+m12 = load_mod_meta(SPT / ".staged/client/TestTool12.exe") or {}
+check("the .dll update is recorded even though the plugin still reports 1.0.0 inside", m11.get("version") == "2.0.0", m11)
+check("the .exe update is recorded though it has no version inside", m12.get("version") == "2.0.0", m12)
+check("the .exe file itself was replaced", b"2.0.0" in (SPT / ".staged/client/TestTool12.exe").read_bytes(), (SPT / ".staged/client/TestTool12.exe").read_bytes()[:30])
+w.refresh_update_badges()
+check("no update badges are left", not w.update_info, w.update_info)
+check("and the chip is back to plain Updates", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
 
 # the popup's Install button, for real
 reset_sandbox()
