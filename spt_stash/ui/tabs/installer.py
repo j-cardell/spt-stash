@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...staging.workers import ModInstallerThread
+from ..format import human_size
 from ..theme import ACCENT, BORDER, BORDER_HOVER, SURFACE, SURFACE_2, TEXT, TEXT_MUTED
 
 
@@ -179,8 +180,7 @@ def set_install_archive(self, path: Path):
         return
     self.pending_archive_path = path
     self.lbl_install_file.setText(path.name)
-    size_mb = path.stat().st_size / (1024 * 1024)
-    self.lbl_install_type.setText(f"{size_mb:.1f} MB")
+    self.lbl_install_type.setText(human_size(path.stat().st_size))
     self.btn_install_archive.setEnabled(True)
     self.btn_remove_archive.setEnabled(True)
     self.install_file_card.setVisible(True)

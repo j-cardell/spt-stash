@@ -32,6 +32,7 @@ from ..paths import DOWNLOADS_CACHE_DIR
 from ..staging.links import create_relative_symlink
 from ..system.hardware import find_umu_run, find_wine_prefix, get_available_proton_versions
 from ..system.procenv import external_env
+from .format import human_size
 from .theme import (
     ACCENT,
     BG,
@@ -439,8 +440,7 @@ class StageInstallDialog(QDialog):
                 )
                 layout.addWidget(dep_box)
 
-        size_mb = self.archive_path.stat().st_size / (1024 * 1024)
-        lbl_info = QLabel(f"Downloaded Archive: <b>{self.archive_path.name}</b> ({size_mb:.2f} MB)")
+        lbl_info = QLabel(f"Downloaded Archive: <b>{self.archive_path.name}</b> ({human_size(self.archive_path.stat().st_size)})")
         lbl_info.setStyleSheet(f"color: {TEXT_MUTED};")
         layout.addWidget(lbl_info)
 

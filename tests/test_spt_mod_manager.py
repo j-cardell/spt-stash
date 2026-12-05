@@ -583,6 +583,15 @@ class TestSPTModManagerCore(unittest.TestCase):
                 t.requestInterruption()
                 self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
+    def test_human_size(self):
+        from spt_stash.ui.format import human_size
+
+        self.assertEqual(human_size(12), "12 B")
+        self.assertEqual(human_size(17448), "17.0 KB")  # was shown as "0.0 MB"
+        self.assertEqual(human_size(541623), "528.9 KB")
+        self.assertEqual(human_size(3_500_000), "3.3 MB")
+        self.assertEqual(human_size(2 * 1024**3), "2.00 GB")
+
     def test_dependency_issues_and_ignore(self):
         import json
         import tempfile
