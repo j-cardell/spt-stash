@@ -22,7 +22,7 @@
 - **Forge browser**: search and filter the catalog (five sort modes, target SPT version), then install with automatic dependency handling. The catalog is cached and topped up with a couple of requests at startup, so new mods and version bumps show up without a full re-download. Downloads and installs show progress in a bar at the bottom of the window, and rate limits from the site are retried automatically.
 - **Presets**: save the set of enabled mods as a preset, apply it later (missing mods are downloaded for you), and export or import presets as HTML manifests.
 - **Local archive installer**: install a `.zip` or `.7z` you already have, by dropping it on the page or with **Choose file...**. Windows-style paths are handled.
-- **Server control**: start and stop the server from the sidebar, with a live status badge read from `http.json`. If the launcher or game is still open when you stop the server, you get a warning first.
+- **Server control**: start and stop the server from the sidebar, with a live status badge read from `http.json`. If the launcher or game is still open when you stop the server, you get a warning first. **Launch SPT** also starts the server for you and stops it again a few seconds after the launcher and game close (a setting, on by default; see [Settings](#settings)).
 - **Performance tab**: MangoHud, FSR 4, DXVK async, NVIDIA options, GameMode, and CPU core pinning with `taskset`. The settings are applied every time you start the server or launch SPT. Your launch scripts are never rewritten.
 - **Greed.exe (SVM)**: run the official Server Value Modifier configurator under Proton or Wine, in a prefix you choose.
 - **Fika compatibility badges** and clickable author profile links.
@@ -162,3 +162,9 @@ tests/ui/run.sh        # drives the real window in a Debian 13 container (needs 
 
 ## License
 MIT. See [LICENSE](LICENSE).
+
+---
+
+## AI assisted
+
+This project is developed with the help of AI coding tools (Claude). A person directs the work, reviews it, and tests it on a real SPT install; the unit tests and the Debian 13 UI suite run on every change.
