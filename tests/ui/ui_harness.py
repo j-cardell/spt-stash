@@ -1009,7 +1009,7 @@ ANSWER["question"] = None
 
 # ================================================================================================
 if LIVE:
-    section("17. LIVE: real Browse download from the Forge and catalog sync")
+    section("17. LIVE: catalog sync and a real download from the Forge")
     import urllib.request  # noqa: E402,F401
 
     from spt_stash.catalog.http import urlopen_retry  # noqa: E402
@@ -1020,6 +1020,34 @@ if LIVE:
     go(2)
     pump(8)
     check("sync against the real Forge kept the catalog valid", len(json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))) >= len(CATALOG))
+
+    # a real download through the real queue, downloader and installer. A small mod (about 19 KB), chosen after checking its size.
+    BOTMON = {"title": "Botmon Trend", "link": "https://sp-mod.com/mod/3233/botmon-trend",
+              "download_url": "https://sp-mod.com/mod/download/3233/botmon-trend/1.4.4", "version": "1.4.4",
+              "spt_version": "SPT 4.1.6", "creator": "", "image_url": "", "category": "Other", "description": "", "date": ""}
+    SW.urlopen_retry = urlopen_retry  # undo the fake network from section 18
+    reset_sandbox()
+    DIALOGS.clear()
+    w.remote_mods = [BOTMON]
+    w.load_installed_mods()
+    pump(0.5)
+    w.start_dependency_queue_download([BOTMON], None)
+    for _ in range(60):  # up to ~30 s for the real Forge
+        pump(0.5)
+        if any(m["name"] == "Botmon Trend" for m in w.all_installed_mods):
+            break
+    w.load_installed_mods()
+    pump(0.5)
+    got = [m for m in w.all_installed_mods if m["name"] == "Botmon Trend"]
+    check("LIVE: the real download installed Botmon Trend", len(got) == 1, [m["name"] for m in w.all_installed_mods])
+    files = [p for p in (SPT / ".staged").rglob("*") if p.is_file() and not p.name.startswith(".")]
+    check("LIVE: real files are staged (not an error page)", any(p.suffix == ".dll" for p in files), [str(p.relative_to(SPT)) for p in files])
+    from spt_stash.staging.metadata import load_mod_meta  # noqa: E402
+    meta = next((load_mod_meta(p) for p in files if p.suffix == ".dll"), None) or {}
+    check("LIVE: it recorded the Forge link and version", meta.get("link") == BOTMON["link"] and meta.get("version") == "1.4.4", meta)
+    check("LIVE: it is enabled (linked into the game)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
+    check("LIVE: no error dialog", not any("Error" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:100]) for d in DIALOGS])
+    print("LIVE staged files:", [str(p.relative_to(SPT)) for p in files], flush=True)
 
 # ================================================================================================
 section("Summary")
