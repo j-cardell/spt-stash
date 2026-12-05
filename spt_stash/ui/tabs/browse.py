@@ -361,7 +361,7 @@ def on_remote_mod_selected(self):
     self.detail_action_card.setVisible(True)
     self.lbl_detail_title.setText(mod.get("title", "Mod"))
 
-    status, _ = check_dep_status(mod.get("title", ""))
+    status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
     if status == "ENABLED":
         self.btn_download_mod.setText("Disable")
         self.btn_download_mod.setProperty("role", "danger")

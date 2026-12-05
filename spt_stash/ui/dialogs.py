@@ -418,7 +418,7 @@ class StageInstallDialog(QDialog):
         deps = mod_info.get("dependencies", [])
         if deps:
             for d in deps:
-                d["installed"] = is_dependency_installed(d["title"])
+                d["installed"] = is_dependency_installed(d["title"], d.get("link"))
             missing = [d for d in deps if not d.get("installed")]
             if missing:
                 dep_box = QLabel(

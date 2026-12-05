@@ -34,6 +34,16 @@ def _installed_by_forge_id():
     return index
 
 
+def _is_other_mod(path, dep_id):
+    """True if this installed mod was recorded with a different Forge mod id: it is not the one we are looking for, even if
+    its folder name sits inside the title ("SAIN" inside "[SAIN] Twitch Players")."""
+    if not dep_id:
+        return False
+    meta = load_mod_meta(path.resolve()) or {}
+    m = re.search(r"/mod/(\d+)/", meta.get("link", ""))
+    return bool(m and m.group(1) != dep_id)
+
+
 def check_dep_status(dep_title, dep_link=None):
     """Return (status, path) where status ∈ {ENABLED, STAGED_DISABLED, MISSING}.
 
@@ -41,9 +51,11 @@ def check_dep_status(dep_title, dep_link=None):
     mod, whatever its folder is called ("WTT - CommonLib" is installed as WTT-ClientCommonLib + WTT-ServerCommonLib).
     The folder-name guess below only runs when there is no link or nothing installed carries it.
     """
+    dep_id = None
     if dep_link:
         m = re.search(r"/mod/(\d+)/", dep_link)
-        hits = _installed_by_forge_id().get(m.group(1)) if m else None
+        dep_id = m.group(1) if m else None
+        hits = _installed_by_forge_id().get(dep_id) if dep_id else None
         if hits:
             for _staged, live in hits:
                 if live.is_symlink() or live.exists():
@@ -70,6 +82,8 @@ def check_dep_status(dep_title, dep_link=None):
                 p_clean = re.sub(r"[^a-z0-9]", "", p.name.lower())
                 if not p_clean or p.name.lower() == "spt":  # never match SPT's own core plugin folder
                     continue
+                if _is_other_mod(p, dep_id):
+                    continue
                 if target_alphanumeric and (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
                     return "ENABLED", p
 
@@ -81,14 +95,16 @@ def check_dep_status(dep_title, dep_link=None):
                 if p.name.startswith("."):
                     continue
                 p_clean = re.sub(r"[^a-z0-9]", "", p.name.lower())
+                if _is_other_mod(p, dep_id):
+                    continue
                 if target_alphanumeric and (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
                     return "STAGED_DISABLED", p
 
     return "MISSING", None
 
 
-def is_dependency_installed(dep_title):
-    status, _ = check_dep_status(dep_title)
+def is_dependency_installed(dep_title, dep_link=None):
+    status, _ = check_dep_status(dep_title, dep_link)
     return status == "ENABLED"
 
 
