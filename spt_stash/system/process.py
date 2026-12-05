@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """SPT Stash — SPT server process start/stop/status with self-match protection."""
 
+import ipaddress
 import json
 import os
 import shutil
@@ -89,7 +90,11 @@ def read_http_config(spt_root):
 
 def server_accepts_connections(ip, port, timeout=0.3):
     """True once something is listening. A bind address like 0.0.0.0 means 'every interface', so ask this machine."""
-    host = "127.0.0.1" if ip in ("", "0.0.0.0", "::") else ip
+    try:
+        unspecified = not ip or ipaddress.ip_address(ip).is_unspecified
+    except ValueError:  # a hostname
+        unspecified = False
+    host = "127.0.0.1" if unspecified else ip
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
