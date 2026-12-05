@@ -205,6 +205,8 @@ def on_remote_mods_fetched(self, items):
     self.combo_category.blockSignals(False)
 
     self.filter_remote_mods()
+    if hasattr(self, "refresh_update_badges") and hasattr(self, "table_mods"):
+        self.refresh_update_badges()  # a catalog that just synced may know newer releases
 
 
 def filter_remote_mods(self):

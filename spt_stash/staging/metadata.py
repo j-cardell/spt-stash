@@ -26,6 +26,8 @@ def save_mod_meta(staged_path, meta_dict):
         }
         if meta_dict.get("check_updates") is False:  # only written when switched off; absent means "check"
             data["check_updates"] = False
+        if meta_dict.get("skip_version"):  # a release the user chose not to be offered
+            data["skip_version"] = meta_dict["skip_version"]
         if meta_dict.get("bundled_in"):  # {title, version, link, author} of the archive this part shipped in
             data["bundled_in"] = meta_dict["bundled_in"]
         with open(meta_file, "w", encoding="utf-8") as f:

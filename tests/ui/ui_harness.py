@@ -489,24 +489,69 @@ check("adopted folders are now symlinks", all(p.is_symlink() for p in (SPT / "Be
 unknown = [m["name"] for m in mods if not (load_mod_meta(m["staged_path"]) or {}).get("version")]
 check("every adopted plugin has a version read from its DLL", not unknown, unknown)
 shot(w, "installed_handinstalled")
-ANSWER["question"] = QMessageBox.No
-DIALOGS.clear()
-w.check_installed_mod_updates()
-pump(0.5)
-txt = DIALOGS[-1]["text"] if DIALOGS else ""
-check("update prompt appeared", bool(DIALOGS), DIALOGS)
-check("no 'v0' in the prompt", not re.search(r"\bv0\b", txt), txt[:300])
-check("exactly the 3 plugins with a newer Forge release are listed", re.search(r"3 mod update", txt) and all(f"Test Plugin {i}" in txt for i in (10, 11, 12)), txt[:300])
-check("up-to-date plugins are not listed", "Test Plugin 01" not in txt and "BigBrain" not in txt, txt[:300])
+from PySide6.QtWidgets import QPushButton  # noqa: E402
+
+
+def badge_of(name):
+    """The green '-> vX' button in a row's Version cell, or None."""
+    r = row_of(name)
+    cell = w.table_mods.cellWidget(r, 3) if r is not None else None
+    return next((b for b in cell.findChildren(QPushButton)), None) if cell else None
+
+
+def visible_rows():
+    return [w.table_mods.item(r, 2).text() for r in range(w.table_mods.rowCount()) if not w.table_mods.isRowHidden(r)]
+
+
+QUEUED = []
+w.start_dependency_queue_download = lambda queue, target: QUEUED.append(queue)  # real downloads need the Forge
+w.refresh_update_badges()
+pump(0.3)
+check("Updates chip counts the 3 plugins with a newer release", w.chip_updates.text() == "Updates 3", w.chip_updates.text())
+check("Update All shows the same count and is enabled", w.btn_update_all.text() == "Update All (3)" and w.btn_update_all.isEnabled(), w.btn_update_all.text())
+check("each outdated plugin shows its new version under the current one", [badge_of(f"Test Plugin {i}").text() if badge_of(f"Test Plugin {i}") else None for i in (10, 11, 12)] == ["\u2192 v2.0.0"] * 3)
+check("up-to-date plugins have no badge", badge_of("Test Plugin 01") is None and badge_of("BigBrain") is None)
+check("no 'v0' anywhere in the table", not any("v0 " in t or t == "v0" for t in rows()))
+shot(w, "installed_with_update_badges")
+w.chip_updates.click()
+pump(0.4)
+check("the Updates chip shows only those 3", len(visible_rows()) == 3 and all("Test Plugin 1" in n for n in visible_rows()), visible_rows())
+w.chip_all.click()
+pump(0.3)
+
+MENU_PICK.append("Skip this version")
+badge_of("Test Plugin 12").click()
+pump(0.6)
+check("Skip this version removes the badge and lowers the count", badge_of("Test Plugin 12") is None and w.chip_updates.text() == "Updates 2", w.chip_updates.text())
+check("the skip is remembered in the mod's metadata", meta_of("client", "TestPlugin12").get("skip_version") == "2.0.0", meta_of("client", "TestPlugin12"))
+
+w.btn_update_all.click()
+pump(0.3)
+check("Update All queues exactly the 2 remaining updates, with their Forge download links",
+      len(QUEUED) == 1 and sorted(q["title"] for q in QUEUED[0]) == ["Test Plugin 10", "Test Plugin 11"] and all(q["download_url"] and q["version"] == "2.0.0" for q in QUEUED[0]), QUEUED)
+QUEUED.clear()
+check("Update Selected is disabled with nothing selected", not w.btn_bulk_update.isEnabled())
+w._on_mod_row_checked(mod_named("BigBrain"), True)
+pump(0.2)
+check("a selected mod with no update does not enable it", not w.btn_bulk_update.isEnabled(), w.btn_bulk_update.text())
+w._on_mod_row_checked(mod_named("Test Plugin 11"), True)
+pump(0.2)
+check("selecting an outdated mod enables 'Update Selected (1)'", w.btn_bulk_update.isEnabled() and w.btn_bulk_update.text() == "Update Selected (1)", w.btn_bulk_update.text())
+w.btn_bulk_update.click()
+pump(0.3)
+check("Update Selected queues only the selected outdated mod", len(QUEUED) == 1 and [q["title"] for q in QUEUED[0]] == ["Test Plugin 11"], QUEUED)
+QUEUED.clear()
+w._on_mod_row_checked(mod_named("BigBrain"), False)
+w._on_mod_row_checked(mod_named("Test Plugin 11"), False)
+
 installed_tab.set_update_tracking(w, mod_named("Test Plugin 10"), False)
 pump(0.6)
-DIALOGS.clear()
+check("a pinned mod drops out: chip is down to 1 and its tooltip says why", w.chip_updates.text() == "Updates 1" and "pinned" in w.chip_updates.toolTip(), (w.chip_updates.text(), w.chip_updates.toolTip()))
+check("the pinned mod has no badge", badge_of("Test Plugin 10") is None)
+n_dialogs = len(DIALOGS)
 w.check_installed_mod_updates()
-pump(0.4)
-txt2 = DIALOGS[-1]["text"] if DIALOGS else ""
-check("a pinned mod drops out of the prompt", "Test Plugin 10" not in txt2 and re.search(r"2 mod update", txt2), txt2[:300])
-check("the prompt says how many are pinned", "1 pinned" in txt2, txt2[-160:])
-ANSWER["question"] = None
+pump(0.3)
+check("'Check Updates' no longer opens a dialog", len(DIALOGS) == n_dialogs, DIALOGS[n_dialogs:])
 
 # ================================================================================================
 section("10. Browse tab (catalog loaded from the cache)")

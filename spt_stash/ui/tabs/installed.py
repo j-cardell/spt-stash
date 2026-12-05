@@ -39,11 +39,25 @@ from ...staging.links import (
     remove_path,
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
+from ...staging.modupdates import find_mod_updates
 from ...staging.versions import detect_version
 from ...staging.workers import FikaSyncThread
 from ...system.procenv import external_env
 from ...version import is_version_newer
-from ..theme import ACCENT, BG, BORDER, DANGER, DISABLED_TEXT, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
+from ..theme import (
+    ACCENT,
+    BG,
+    BORDER,
+    DANGER,
+    DISABLED_TEXT,
+    SUCCESS,
+    SUCCESS_DIM,
+    SURFACE,
+    SURFACE_2,
+    TEXT,
+    TEXT_MUTED,
+    WARNING,
+)
 from ..widgets import (
     CheckBox,
     ClickableLabel,
@@ -80,6 +94,7 @@ def setup_installed_tab(self):
     btn_updates = QPushButton("Check Updates")
     btn_updates.setProperty("size", "sm")
     btn_updates.setProperty("role", "ghost")
+    btn_updates.setToolTip("Re-check installed mods against the catalog. Updates also show up on their own.")
     btn_updates.clicked.connect(lambda: self.check_installed_mod_updates())
     top_row.addWidget(btn_updates)
 
@@ -137,7 +152,20 @@ def setup_installed_tab(self):
     self.chip_fika.clicked.connect(lambda: self._set_chip_filter("fika"))
     toolbar.addWidget(self.chip_fika)
 
+    self.chip_updates = QPushButton("Updates")
+    self.chip_updates.setProperty("chip", "true")
+    self.chip_updates.setCheckable(True)
+    self.chip_updates.clicked.connect(lambda: self._set_chip_filter("updates"))
+    toolbar.addWidget(self.chip_updates)
+
     toolbar.addStretch()
+
+    self.btn_update_all = QPushButton("Update All")
+    self.btn_update_all.setProperty("role", "success")
+    self.btn_update_all.setProperty("size", "sm")
+    self.btn_update_all.setEnabled(False)
+    self.btn_update_all.clicked.connect(lambda: self.update_all_mods())
+    toolbar.addWidget(self.btn_update_all)
 
     btn_export = QPushButton("Export")
     btn_export.setProperty("size", "sm")
@@ -177,7 +205,7 @@ def setup_installed_tab(self):
     self.table_mods.setColumnWidth(1, 58)
     self.table_mods.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
     self.table_mods.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
-    self.table_mods.setColumnWidth(3, 80)
+    self.table_mods.setColumnWidth(3, 112)  # room for "v1.2.0" over a "-> v1.3.0" badge
     self.table_mods.horizontalHeader().setSectionResizeMode(4, QHeaderView.Fixed)
     self.table_mods.setColumnWidth(4, 80)
     self.table_mods.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
@@ -247,6 +275,13 @@ def setup_installed_tab(self):
 
     bulk_layout.addStretch()
 
+    self.btn_bulk_update = QPushButton("Update Selected")
+    self.btn_bulk_update.setProperty("role", "success")
+    self.btn_bulk_update.setProperty("size", "sm")
+    self.btn_bulk_update.clicked.connect(lambda: self.update_selected_mods())
+    self.btn_bulk_update.setEnabled(False)
+    bulk_layout.addWidget(self.btn_bulk_update)
+
     self.btn_bulk_enable = QPushButton("Enable Selected")
     self.btn_bulk_enable.setProperty("role", "success")
     self.btn_bulk_enable.setProperty("size", "sm")
@@ -273,7 +308,7 @@ def setup_installed_tab(self):
 
 
 def _set_chip_filter(self, mode):
-    chips = ["all", "enabled", "client", "server", "fika"]
+    chips = ["all", "enabled", "client", "server", "fika", "updates"]
     for c in chips:
         btn = getattr(self, f"chip_{c}", None)
         if btn:
@@ -407,6 +442,7 @@ def load_installed_mods(self):
         mods.append(m)
 
     self.all_installed_mods = mods
+    _compute_updates(self)
     self.filter_installed_mods(self.installed_search.text())
 
     if getattr(self, "remote_mods", None) and hasattr(self, "list_remote"):
@@ -522,6 +558,31 @@ def render_installed_mods(self, mods):
         item_ver = QTableWidgetItem(display_ver)
         item_ver.setForeground(QColor(TEXT_MUTED))
         item_ver.setTextAlignment(Qt.AlignCenter)
+        info = getattr(self, "update_info", {}).get(mod["name"])
+        if info:
+            item_ver.setText("")  # the cell widget below draws both versions
+            self.table_mods.setRowHeight(row, 66)  # two lines: the current version and the badge under it
+            ver_widget = QWidget()
+            ver_layout = QVBoxLayout(ver_widget)
+            ver_layout.setContentsMargins(4, 2, 4, 2)
+            ver_layout.setSpacing(2)
+            ver_layout.setAlignment(Qt.AlignCenter)
+            lbl_cur = QLabel(display_ver)
+            lbl_cur.setAlignment(Qt.AlignCenter)
+            lbl_cur.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent;")
+            ver_layout.addWidget(lbl_cur)
+            badge = QPushButton(f"\u2192 v{info['latest']}")
+            badge.setCursor(Qt.PointingHandCursor)
+            badge.setFixedHeight(22)
+            badge.setToolTip("A newer release is on the Forge. Click to update or skip this version.")
+            badge.setStyleSheet(
+                f"QPushButton {{ color: {SUCCESS}; background: {SUCCESS_DIM}; border: 1px solid {SUCCESS}; "
+                f"border-radius: 6px; padding: 1px 8px; font-weight: 600; font-size: 12px; }}"
+                f"QPushButton:hover {{ background: rgba(74, 222, 128, 0.25); }}"
+            )
+            badge.clicked.connect(lambda _checked=False, m=mod, b=badge: show_update_menu(self, m, b))
+            ver_layout.addWidget(badge, 0, Qt.AlignCenter)
+            self.table_mods.setCellWidget(row, 3, ver_widget)
         self.table_mods.setItem(row, 3, item_ver)
 
         # Col 4: Type
@@ -628,6 +689,11 @@ def update_bulk_actions_bar(self):
     total_pkgs = len(getattr(self, "all_installed_mods", []))
     if hasattr(self, "lbl_bulk_count"):
         self.lbl_bulk_count.setText(f"{cnt} of {total_pkgs} selected")
+
+    if hasattr(self, "btn_bulk_update"):
+        n_upd = sum(1 for m in selected_mods if m["name"] in getattr(self, "update_info", {}))
+        self.btn_bulk_update.setText(f"Update Selected ({n_upd})" if n_upd else "Update Selected")
+        self.btn_bulk_update.setEnabled(n_upd > 0)
 
     if hasattr(self, "btn_bulk_enable"):
         self.btn_bulk_enable.setEnabled(cnt > 0)
@@ -1034,81 +1100,93 @@ def show_bundle_info(self, mod):
         QDesktopServices.openUrl(QUrl(meta["link"]))
 
 
+def _compute_updates(self):
+    """Find which installed mods have a newer release (offline) and update the chip and the Update All button."""
+    result = find_mod_updates(getattr(self, "all_installed_mods", []))
+    self.update_info, self.update_summary = result["updates"], result
+    n = len(self.update_info)
+    if hasattr(self, "chip_updates"):
+        self.chip_updates.setText(f"Updates {n}" if n else "Updates")
+        notes = []
+        if result["unknown"]:
+            notes.append(f"{len(result['unknown'])} mod(s) have no readable version and are not compared.")
+        if result["pinned"]:
+            notes.append(f"{result['pinned']} pinned mod(s) are not checked.")
+        if result["bundled"]:
+            notes.append(f"{result['bundled']} bundled mod(s) update with their bundle.")
+        self.chip_updates.setToolTip("\n".join(notes) or "Mods with a newer release on the Forge")
+    if hasattr(self, "btn_update_all"):
+        self.btn_update_all.setText(f"Update All ({n})" if n else "Update All")
+        self.btn_update_all.setEnabled(n > 0)
+
+
+def refresh_update_badges(self):
+    """Recompute updates (e.g. after the catalog synced) and redraw the table."""
+    _compute_updates(self)
+    self.filter_installed_mods(self.installed_search.text())
+
+
 def check_installed_mod_updates(self, *args):
-    if not hasattr(self, "all_installed_mods") or not self.all_installed_mods:
+    if not getattr(self, "all_installed_mods", None):
         self.load_installed_mods()
+    else:
+        refresh_update_badges(self)
+    n = len(self.update_info)
+    self.toast.info(f"{n} update(s) available" if n else "All mods with a known version are up to date")
 
-    updates = []
-    unknown_version = []
-    pinned = bundled = 0
-    for mod in getattr(self, "all_installed_mods", []):
-        if not mod.get("track_updates", True):
-            pinned += 1
-            continue
-        if mod.get("bundled_in"):
-            bundled += 1  # it updates when its bundle does
-            continue
-        staged_p = mod.get("staged_path")
-        meta = load_mod_meta(staged_p) if staged_p else {}
-        matched = find_best_catalog_match_global(mod["name"])
 
-        curr_ver = (meta.get("version") if meta else "") or detect_version(staged_p or "", mod["name"])
-        latest_ver = matched.get("version") if matched else None
-        if matched and latest_ver and not curr_ver:
-            unknown_version.append(mod["name"])  # can't compare, so don't offer to reinstall it
-            continue
-
-        if matched and latest_ver and is_version_newer(latest_ver, curr_ver):
-            updates.append(
-                {
-                    "mod": mod,
-                    "current_ver": curr_ver,
-                    "latest_ver": latest_ver,
-                    "title": matched.get("title", mod["name"]),
-                    "download_url": matched.get("download_url", ""),
-                    "link": matched.get("link", ""),
-                }
-            )
-
-    notes = []
-    if unknown_version:
-        notes.append(f"{len(unknown_version)} mod(s) have no detectable version and were skipped.")
-    if pinned:
-        notes.append(f"{pinned} pinned mod(s) are not checked.")
-    if bundled:
-        notes.append(f"{bundled} bundled mod(s) update with their bundle.")
-    skipped_note = ("\n\n" + " ".join(notes)) if notes else ""
-    if not updates:
-        QMessageBox.information(
-            self,
-            "Up to Date!",
-            "<b>All mods with a known version are up to date.</b><br>No newer versions were found on sp-mod.com."
-            + skipped_note.replace("\n", "<br>"),
-        )
+def update_mods(self, mods):
+    """Queue the given installed mods for update. Reuses the download queue that presets use (no dialog per mod)."""
+    queue = []
+    for m in mods:
+        info = self.update_info.get(m["name"])
+        if info and info["download_url"]:
+            queue.append({"title": info["title"], "download_url": info["download_url"], "link": info["link"], "version": info["latest"]})
+    if not queue:
+        self.toast.info("No updates to install")
         return
+    self.start_dependency_queue_download(queue, None)
 
-    upd_list = "\n".join(
-        f"• <b>{html.escape(u['title'])}</b>: v{u['current_ver']} → <b style='color:{SUCCESS};'>v{u['latest_ver']}</b>"
-        for u in updates[:15]
-    )
-    extra = f"\n...and {len(updates) - 15} more" if len(updates) > 15 else ""
 
-    reply = QMessageBox.question(
-        self,
-        "Mod Updates Available",
-        f"<b>{len(updates)} mod update(s) available</b>:\n\n"
-        f"{upd_list}{extra}{skipped_note}\n\n"
-        f"Would you like to download and install all available updates now?",
-        QMessageBox.Yes | QMessageBox.No,
-    )
-    if reply == QMessageBox.Yes:
-        update_mods_queue = [
-            {"title": u["title"], "download_url": u["download_url"], "link": u["link"], "version": u["latest_ver"]}
-            for u in updates
-            if u["download_url"]
-        ]
-        if update_mods_queue:
-            self.start_dependency_queue_download(update_mods_queue, None)
+def update_all_mods(self):
+    update_mods(self, [m for m in self.all_installed_mods if m["name"] in self.update_info])
+
+
+def update_selected_mods(self):
+    update_mods(self, [m for m in self.get_selected_installed_mods() if m["name"] in self.update_info])
+
+
+def skip_update_version(self, mod):
+    """Stop offering the current latest release of this mod (it comes back when a newer one appears)."""
+    info = self.update_info.get(mod["name"])
+    if not info:
+        return
+    for item in mod.get("client_items", []) + mod.get("server_items", []):
+        meta = load_mod_meta(item[0]) or {}
+        meta["skip_version"] = info["latest"]
+        save_mod_meta(item[0], meta)
+    self.toast.info(f"Skipped v{info['latest']} of {mod['name']}")
+    refresh_update_badges(self)
+
+
+def show_update_menu(self, mod, anchor):
+    info = self.update_info.get(mod["name"])
+    if not info:
+        return
+    menu = QMenu(self)
+    menu.setStyleSheet(f"""
+        QMenu {{ background-color: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 8px; padding: 6px; }}
+        QMenu::item {{ padding: 8px 24px; border-radius: 4px; font-weight: 500; }}
+        QMenu::item:selected {{ background-color: {SURFACE_2}; color: {ACCENT}; }}
+    """)
+    act_update = menu.addAction(f"Update to v{info['latest']}")
+    act_skip = menu.addAction("Skip this version")
+    act_skip.setToolTip("Some plugins report an older version inside the file than the release they shipped in.")
+    action = menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+    if action == act_update:
+        update_mods(self, [mod])
+    elif action == act_skip:
+        skip_update_version(self, mod)
 
 
 def filter_installed_mods(self, text=None):
@@ -1125,6 +1203,8 @@ def filter_installed_mods(self, text=None):
         elif mode == "client" and not m.get("has_client", False):
             continue
         elif mode == "server" and not m.get("has_server", False):
+            continue
+        elif mode == "updates" and m["name"] not in getattr(self, "update_info", {}):
             continue
         elif mode == "fika":
             meta = load_mod_meta(m.get("staged_path")) if m.get("staged_path") else {}
