@@ -583,6 +583,33 @@ class TestSPTModManagerCore(unittest.TestCase):
                 t.requestInterruption()
                 self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
+    def test_dependency_issues_and_ignore(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from spt_stash import config
+        from spt_stash.staging import depissues
+
+        fika = {"title": "Project Fika", "link": "https://sp-mod.com/mod/1/fika"}
+        big = {"title": "BigBrain", "link": "https://sp-mod.com/mod/2/bigbrain"}
+        issues = [
+            {"mod_name": "A", "missing": [fika, big], "disabled": []},
+            {"mod_name": "B", "missing": [fika], "disabled": []},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            old = config.CONFIG_FILE
+            config.CONFIG_FILE = Path(d) / "config.json"
+            try:
+                depissues.ignore_dep(fika)
+                depissues.ignore_dep(fika)  # twice: still one entry
+                self.assertEqual(json.load(open(config.CONFIG_FILE))["ignored_deps"], [fika["link"]])
+                out = depissues.issues_by_mod(issues, depissues.ignored_deps())
+            finally:
+                config.CONFIG_FILE = old
+        self.assertEqual(list(out), ["A"])  # B only needed the ignored mod, so it drops out entirely
+        self.assertEqual(out["A"]["missing"], [big])
+
     def test_find_mod_updates(self):
         from spt_stash.staging.modupdates import find_mod_updates
 

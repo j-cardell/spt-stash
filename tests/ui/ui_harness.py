@@ -135,6 +135,7 @@ CFG = {"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script"
        "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_cpu_pinning": False}
 json.dump(CFG, open(HOME / ".config/spt-mod-manager/config.json", "w"))
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMenu, QMessageBox  # noqa: E402
 
 app = QApplication([])
@@ -804,17 +805,55 @@ go(0)
 w.load_installed_mods()
 pump(0.6)
 DIALOGS.clear()
-ANSWER["question"] = QMessageBox.No
+w.dep_issues = {}
 w.audit_installed_dependencies()
 pump(0.8)
-audit = [d for d in DIALOGS if "dependency issues" in d["text"].lower()]
-check("audit reported issues", bool(audit), DIALOGS)
-if audit:
-    raw, txt = audit[0]["raw"], audit[0]["text"]
-    check("dependency names carry no leftover page markup", "shrink-0" not in raw and "<!--" not in raw, raw[:200])
-    miss = re.findall(r"Missing: (Project Fika(?: - Server)?)", txt)
-    check("only the two Fika mods are reported missing", sorted(miss) == ["Project Fika", "Project Fika - Server"], txt[:300])
-    check("BigBrain, Waypoints and CommonLib (installed under different names) are found", all(x not in txt for x in ("BigBrain", "Waypoints - Expanded", "WTT - CommonLib")), txt[:300])
+issues = w.dep_issues
+check("audit found the one mod with problems", list(issues) == [PLUGINS[0]["title"]], list(issues))
+missing = sorted(d["title"] for d in issues.get(PLUGINS[0]["title"], {}).get("missing", []))
+check("only the two Fika mods are reported missing", missing == ["Project Fika", "Project Fika - Server"], missing)
+check("BigBrain, Waypoints and CommonLib (installed under different names) are found", all(x not in " ".join(missing) for x in ("BigBrain", "Waypoints", "CommonLib")), missing)
+check("the audit no longer asks an all-or-nothing question", not any("dependency issues" in d["text"].lower() for d in DIALOGS), [d["title"] for d in DIALOGS])
+
+
+def name_cell_pills(name):
+    for r in range(w.table_mods.rowCount()):
+        it = w.table_mods.item(r, 2)
+        if it and it.data(Qt.UserRole)["name"] == name:
+            return [lb.text() for lb in w.table_mods.cellWidget(r, 2).findChildren(QLabel)]
+    return []
+
+
+check("the mod shows a 'Needs 2' pill", "Needs 2" in name_cell_pills(PLUGINS[0]["title"]), name_cell_pills(PLUGINS[0]["title"]))
+w.show_dependency_popup(PLUGINS[0]["title"])
+pump(0.3)
+w.dep_popup.grab().save(str(OUT / "dependency_popup.png"))
+w.grab().save(str(OUT / "installed_with_needs_pill.png"))
+btns = {(b.property("dep_title"), b.property("dep_action")) for b in w.dep_popup.findChildren(QPushButton)}
+check("each dependency has its own Install, Forge and Ignore", {(t, a) for t in ("Project Fika", "Project Fika - Server") for a in ("fix", "forge", "ignore")} <= btns, btns)
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_title") == "Project Fika" and b.property("dep_action") == "ignore":
+        b.click()
+        break
+pump(0.5)
+left = sorted(d["title"] for d in w.dep_issues.get(PLUGINS[0]["title"], {}).get("missing", []))
+check("Ignore removes just that dependency", left == ["Project Fika - Server"], left)
+check("and the pill drops to 'Needs 1'", "Needs 1" in name_cell_pills(PLUGINS[0]["title"]), name_cell_pills(PLUGINS[0]["title"]))
+check("the ignore is saved in config.json", json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("ignored_deps") == [FIKA["link"]], json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("ignored_deps"))
+w.audit_installed_dependencies()
+pump(0.8)
+again = sorted(d["title"] for d in w.dep_issues.get(PLUGINS[0]["title"], {}).get("missing", []))
+check("a later audit does not bring the ignored mod back", again == ["Project Fika - Server"], again)
+QUEUES = []
+w.start_dependency_queue_download = lambda deps, target: QUEUES.append([d["title"] for d in deps])
+w.show_dependency_popup(PLUGINS[0]["title"])
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_action") == "fix":
+        b.click()
+        break
+pump(0.5)
+check("Install queues just that one dependency", QUEUES == [["Project Fika - Server"]], QUEUES)
+check("and the mod no longer shows a pill", not any(t.startswith("Needs") for t in name_cell_pills(PLUGINS[0]["title"])), name_cell_pills(PLUGINS[0]["title"]))
 REFUSE.add(PLUGINS[0]["link"])  # the Forge rate-limits the one page that matters
 DIALOGS.clear()
 w.audit_installed_dependencies()

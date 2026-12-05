@@ -508,7 +508,7 @@ class SPTModManagerWindow(QMainWindow):
     filter_installed_mods = installed_tab.filter_installed_mods
     toggle_mod = installed_tab.toggle_mod
     audit_installed_dependencies = installed_tab.audit_installed_dependencies
-    show_audit_issues_dialog = installed_tab.show_audit_issues_dialog
+    show_dependency_popup = installed_tab.show_dependency_popup
     open_author_profile = installed_tab.open_author_profile
     open_mod_folder = installed_tab.open_mod_folder
     open_mod_web = installed_tab.open_mod_web
