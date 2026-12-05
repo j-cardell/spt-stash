@@ -592,6 +592,30 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertEqual(human_size(3_500_000), "3.3 MB")
         self.assertEqual(human_size(2 * 1024**3), "2.00 GB")
 
+    def test_update_keeps_user_files_but_replaces_code(self):
+        from spt_stash.staging.workers import swap_in_staged
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            old = root / "staged" / "Mod"
+            (old / "presets").mkdir(parents=True)
+            (old / "Mod.dll").write_bytes(b"old code")
+            (old / "Removed.dll").write_bytes(b"code the new release dropped")
+            (old / "config.json").write_text("user settings")
+            (old / "shipped.txt").write_text("old default")
+            (old / "presets" / "mine.json").write_text("my preset")
+            new = root / "extracted" / "Mod"
+            new.mkdir(parents=True)
+            (new / "Mod.dll").write_bytes(b"new code")
+            (new / "shipped.txt").write_text("new default")
+            swap_in_staged(new, old)
+            self.assertEqual((old / "Mod.dll").read_bytes(), b"new code")
+            self.assertFalse((old / "Removed.dll").exists())  # old code is not left running beside the new
+            self.assertEqual((old / "config.json").read_text(), "user settings")  # not shipped by the release: kept
+            self.assertEqual((old / "presets" / "mine.json").read_text(), "my preset")
+            self.assertEqual((old / "shipped.txt").read_text(), "new default")  # shipped by both: the release wins
+            self.assertFalse((old.parent / ".Mod.bak").exists())  # the safety copy is cleaned up
+
     def test_a_different_forge_mod_is_not_matched_by_name(self):
         """SAIN is installed; '[SAIN] Twitch Players' (a different Forge mod) must not read as installed because of it."""
         from spt_stash.catalog import dependencies as D

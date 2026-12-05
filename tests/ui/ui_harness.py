@@ -919,6 +919,7 @@ def archive_for(url):
         if "/9010/" in url:
             ver = url.rstrip("/").rsplit("/", 1)[-1]
             zf.writestr("BepInEx/plugins/TestPlugin10/TestPlugin10.dll", plugin_dll("com.test.plugin10", "Test Plugin 10", ver))
+            zf.writestr("BepInEx/plugins/TestPlugin10/Old.dll" if ver == "1.0.0" else "BepInEx/plugins/TestPlugin10/New.txt", b"x")
         elif "/9011/" in url:  # a single bare .dll whose own version never moves (the release is the same file each time)
             zf.writestr("BepInEx/plugins/TestPlugin11.dll", plugin_dll("com.test.plugin11", "Test Plugin 11", "1.0.0"))
         elif "/9012/" in url:  # a single bare .exe with no version inside it at all
@@ -978,6 +979,10 @@ def staged_dirs():
 check("the real queue downloaded and installed v1.0.0", len(rows("Test Plugin 10")) == 1, [m["name"] for m in w.all_installed_mods][:6])
 check("the installed copy really is 1.0.0 before the update", any(b"\x051.0.0" in d.read_bytes() for d in (SPT / ".staged/client").rglob("TestPlugin10.dll")))
 check("it is enabled (linked into BepInEx/plugins)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Plugin10*")) or any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Test*")), list((SPT / "BepInEx/plugins").glob("*")))
+P10 = SPT / ".staged/client/TestPlugin10"
+(P10 / "presets").mkdir()  # what a user (or the mod itself) adds after installing
+(P10 / "config.json").write_text("my settings")
+(P10 / "presets" / "mine.json").write_text("my preset")
 before_dirs = staged_dirs()
 w.refresh_update_badges()
 check("the catalog's 2.0.0 shows as an update for it", "Test Plugin 10" in getattr(w, "update_info", {}), getattr(w, "update_info", None))
@@ -995,6 +1000,12 @@ dll_versions = []
 for dll in (SPT / ".staged/client").rglob("TestPlugin10.dll"):
     dll_versions.append(dll.read_bytes())
 check("the file on disk is the new version", len(dll_versions) == 1 and b"\x052.0.0" in dll_versions[0] and b"\x051.0.0" not in dll_versions[0], [d[20:70] for d in dll_versions])
+def read_or_none(path):
+    return path.read_text() if path.is_file() else None
+
+
+check("the update kept the user's config and presets", read_or_none(P10 / "config.json") == "my settings" and read_or_none(P10 / "presets/mine.json") == "my preset", [str(p.relative_to(P10)) for p in P10.rglob("*")])
+check("the new release's file arrived and the old release's code is gone", (P10 / "New.txt").is_file() and not (P10 / "Old.dll").exists(), [str(p.relative_to(P10)) for p in P10.rglob("*")])
 check("it stayed enabled after the update", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
 w.refresh_update_badges()
 check("the update badge is gone afterwards", "Test Plugin 10" not in w.update_info, w.update_info)

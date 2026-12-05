@@ -70,6 +70,67 @@ def install_game_root_files(extract_dir, game_root):
     return added
 
 
+_CODE_SUFFIXES = (".dll", ".exe", ".so", ".pdb", ".deps.json", ".runtimeconfig.json")
+
+
+def carry_over_user_files(old_dir, new_dir):
+    """Keep what an update must not delete: files the old folder had that the new release does not ship (a mod's config,
+    presets and generated data). Code is not carried over, so a plugin removed in the new release is not left behind next
+    to it. Where both have a file the new release wins, like unzipping a new version over the old one.
+
+    shortcut: without a record of what each release shipped, 'not code' stands in for 'belongs to the user'; a file the
+    new release deliberately dropped can linger. Record the shipped file list in the metadata if that ever matters.
+    """
+    kept = []
+    for src in sorted(p for p in old_dir.rglob("*") if p.is_file() or p.is_symlink()):
+        rel = src.relative_to(old_dir)
+        if rel.name.startswith(".") and rel.name.endswith(".meta.json") or rel.name == ".meta.json":
+            continue
+        if src.name.lower().endswith(_CODE_SUFFIXES):
+            continue
+        dst = new_dir / rel
+        if dst.exists() or dst.is_symlink():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst, follow_symlinks=False)
+        kept.append(rel)
+    return kept
+
+
+def swap_in_staged(item, target_staged):
+    """Move a freshly extracted mod into the stash, replacing an older copy safely: the old one is kept aside until the new one
+    is in place (and put back if that fails), and an update keeps the old copy's user files (see carry_over_user_files)."""
+    bak_path = target_staged.parent / f".{target_staged.name}.bak"
+
+    if bak_path.exists():
+        if bak_path.is_dir():
+            shutil.rmtree(bak_path)
+        else:
+            bak_path.unlink()
+
+    if target_staged.exists():
+        target_staged.rename(bak_path)
+
+    try:
+        shutil.move(str(item), str(target_staged))
+        if bak_path.is_dir() and target_staged.is_dir():
+            carry_over_user_files(bak_path, target_staged)
+        if bak_path.exists():
+            if bak_path.is_dir():
+                shutil.rmtree(bak_path)
+            else:
+                bak_path.unlink()
+    except Exception:
+        if bak_path.exists():
+            if target_staged.exists():
+                if target_staged.is_dir():
+                    shutil.rmtree(target_staged)
+                else:
+                    target_staged.unlink()
+            bak_path.rename(target_staged)
+        raise
+
+
 class ModInstallerThread(QThread):
     finished = Signal(bool, str)
 
@@ -224,12 +285,7 @@ class ModInstallerThread(QThread):
                     target_live_dir = paths.SERVER_MODS_DIR if is_server else paths.CLIENT_MODS_DIR
 
                     target_staged = target_staged_dir / item.name
-                    if target_staged.exists():
-                        if target_staged.is_dir():
-                            shutil.rmtree(target_staged)
-                        else:
-                            target_staged.unlink()
-                    shutil.move(str(item), str(target_staged))
+                    swap_in_staged(item, target_staged)
 
                     create_relative_symlink(target_staged, target_live_dir / item.name)
                     self._save_staged_metadata(target_staged)
@@ -263,33 +319,7 @@ class ModInstallerThread(QThread):
                         logger.warning("Failed to copy Greed.exe into %s: %s", item.name, e)
 
             target_staged = staged_dir / item.name
-            bak_path = target_staged.parent / f".{target_staged.name}.bak"
-
-            if bak_path.exists():
-                if bak_path.is_dir():
-                    shutil.rmtree(bak_path)
-                else:
-                    bak_path.unlink()
-
-            if target_staged.exists():
-                target_staged.rename(bak_path)
-
-            try:
-                shutil.move(str(item), str(target_staged))
-                if bak_path.exists():
-                    if bak_path.is_dir():
-                        shutil.rmtree(bak_path)
-                    else:
-                        bak_path.unlink()
-            except Exception as swap_err:
-                if bak_path.exists():
-                    if target_staged.exists():
-                        if target_staged.is_dir():
-                            shutil.rmtree(target_staged)
-                        else:
-                            target_staged.unlink()
-                    bak_path.rename(target_staged)
-                raise swap_err
+            swap_in_staged(item, target_staged)
 
             create_relative_symlink(target_staged, live_dir / item.name)
             self._save_staged_metadata(target_staged)
