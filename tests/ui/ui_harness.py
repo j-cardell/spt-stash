@@ -907,8 +907,13 @@ T10 = PLUGINS[9]  # "Test Plugin 10": catalog says 2.0.0
 SERVER_DEP = FIKAS
 
 
+BREAK = {}  # url fragment -> "raise" (the download fails) or "corrupt" (it arrives, but is not a zip)
+
+
 def archive_for(url):
     """What the Forge would send for these download links: a real zip with a real plugin inside."""
+    if any(k in url and v == "corrupt" for k, v in BREAK.items()):
+        return b"this is not a zip file"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         if "/9010/" in url:
@@ -941,6 +946,8 @@ FETCHED = []
 
 def fake_download(url, timeout=10, tries=1, on_wait=None, stop=None):
     FETCHED.append(url)
+    if any(k in url and v == "raise" for k, v in BREAK.items()):
+        raise OSError("connection reset by the Forge")
     return FakeDownload(url)
 
 
@@ -1022,6 +1029,27 @@ check("the .exe file itself was replaced", b"2.0.0" in (SPT / ".staged/client/Te
 w.refresh_update_badges()
 check("no update badges are left", not w.update_info, w.update_info)
 check("and the chip is back to plain Updates", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# one item failing must not take the rest of the queue down with it (Update All used to stop at the first failure)
+reset_sandbox()
+paths.ensure_dirs()
+DIALOGS.clear()
+BREAK.update({"/9011/": "raise", "/9012/": "corrupt"})
+w.remote_mods = list(CATALOG)
+w.start_dependency_queue_download([PLUGINS[10], PLUGINS[9], PLUGINS[11]], None)  # 11 fails to download FIRST, then 10 is fine, 12 is corrupt
+summary = wait_for(lambda: any("did not install" in d["title"] for d in DIALOGS), 30)
+pump(0.5)
+check("the queue finished and reported its failures in one summary", summary, [d["title"] for d in DIALOGS])
+txt = next((d["text"] for d in DIALOGS if "did not install" in d["title"]), "")
+check("the healthy mod still installed", (SPT / ".staged/client/TestPlugin10").is_dir(), [p.name for p in (SPT / ".staged/client").glob("*")])
+check("the summary says 1 of 3 and names both failures", "1 of 3 installed" in txt and "Test Plugin 11" in txt and "Test Plugin 12" in txt, txt)
+check("no per-item error dialog interrupted the queue", not any("Error" in d["title"] for d in DIALOGS), [d["title"] for d in DIALOGS])
+check("the Install button is usable again", w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install", w.btn_download_mod.text())
+BREAK.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([PLUGINS[10]], None)
+pump(5)
+check("a new queue works after a failed one", (SPT / ".staged/client/TestPlugin11.dll").is_file() and not any("did not install" in d["title"] for d in DIALOGS), [p.name for p in (SPT / ".staged/client").glob("*")])
 
 # the popup's Install button, for real
 reset_sandbox()
