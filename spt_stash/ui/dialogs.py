@@ -137,13 +137,14 @@ class SettingsDialog(QDialog):
             self.browse_launcher_script,
         )
 
-        self.chk_start_server = QCheckBox("Start the SPT server when I click Launch SPT")
+        self.chk_start_server = QCheckBox("Start the SPT server when I click Launch SPT, and stop it when the launcher closes")
         self.chk_start_server.setStyleSheet("QCheckBox { spacing: 8px; }")
         self.chk_start_server.setChecked(bool(self.cfg.get("start_server_with_launch", True)))
         help_start = QLabel(
             f"<small style='color: {TEXT_MUTED};'>Launch SPT starts the server first (if it is not already running) and "
-            "opens the launcher once the server is ready. Turn this off if your server runs on another machine or you "
-            "start it yourself: Launch SPT then only opens the launcher.</small>"
+            "opens the launcher once the server is ready. When the launcher and the game are both closed it stops that "
+            "server again, safely; a server you started yourself is never stopped this way. Turn this off if your server "
+            "runs on another machine or you start it yourself: Launch SPT then only opens the launcher.</small>"
         )
         help_start.setWordWrap(True)
         layout.addWidget(self.chk_start_server)

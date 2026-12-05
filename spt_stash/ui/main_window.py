@@ -320,6 +320,12 @@ class SPTModManagerWindow(QMainWindow):
         else:
             self.toast.error("Server did not stop in 10s")
 
+    def _stop_server(self, message="Stopping SPT Server..."):
+        self._server_stop_requested = True  # so the crash dialog does not treat this as a failure
+        stop_server()
+        self.toast.error(message)
+        self._await_server_stop(attempts=40)
+
     def toggle_server_control(self):
         if is_server_running():
             open_apps = running_client_apps()
@@ -338,10 +344,7 @@ class SPTModManagerWindow(QMainWindow):
                 box.exec()
                 if box.clickedButton() is cancel:
                     return
-            self._server_stop_requested = True
-            stop_server()
-            self.toast.error("Stopping SPT Server...")
-            self._await_server_stop(attempts=40)
+            self._stop_server()
         else:
             self.start_server()
 
@@ -447,12 +450,38 @@ class SPTModManagerWindow(QMainWindow):
         elif server_accepts_connections(ip, port):
             self._finish_pending_launch()
             self._open_launcher(load_config())
+            self._watch_launcher_session(proc)
         elif attempts <= 0:
             self._finish_pending_launch()
             self.toast.info("The server is slow to start, opening the launcher anyway")
             self._open_launcher(load_config())
+            self._watch_launcher_session(proc)
         else:
             QTimer.singleShot(1000, lambda: self._launch_when_server_ready(proc, attempts - 1))
+
+    _session_poll_ms = 2000
+
+    def _watch_launcher_session(self, proc, seen=False, quiet=0, waited=0):
+        """Launch SPT started this server, so stop it again (gracefully) once the launcher and the game are both closed.
+
+        Stopping while either is still connected can make the server hang in shutdown, which is why the sidebar button
+        warns first. Only a server Launch SPT started is stopped: one that was already running, or that was started from
+        the sidebar, is left alone. If the launcher never shows up the server is left running too.
+        """
+        if proc.poll() is not None or not is_server_running():
+            return  # already gone: it crashed, or the user stopped it
+        if running_client_apps():
+            seen, quiet = True, 0
+        elif seen:
+            quiet += 1
+            if quiet >= 3:  # closed for a few polls in a row, not the gap between the launcher closing and the game opening
+                self._stop_server("Launcher closed, stopping the SPT Server...")
+                return
+        else:
+            waited += 1
+            if waited >= 90:  # the launcher never appeared: leave the server alone
+                return
+        QTimer.singleShot(self._session_poll_ms, lambda: self._watch_launcher_session(proc, seen, quiet, waited))
 
     def _finish_pending_launch(self):
         self._launch_pending = False

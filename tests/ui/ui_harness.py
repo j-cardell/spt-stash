@@ -756,17 +756,29 @@ check("Stop Anyway stops the server", wait_for(lambda: not mw.is_server_running(
 launcher.kill()
 
 # ================================================================================================
-section("14b. Launch SPT starts the server first (setting on by default), and only opens the launcher when it is off")
+section("14b. Launch SPT starts the server (setting on by default) and stops it safely when the launcher closes")
 import socket  # noqa: E402
 import threading  # noqa: E402
 
 from spt_stash.config import save_config  # noqa: E402
 
 LOG = Path("/tmp/ui_launch_log")
-srv.write_text(f'#!/bin/sh\necho "server $(date +%s.%N)" >> {LOG}\nsleep 300\n')
-(SPT / "SPT_Runtime/SPT.Launcher.Linux").write_text(f'#!/bin/sh\necho "launcher $(date +%s.%N)" >> {LOG}\n')
-(SPT / "SPT_Runtime/SPT.Launcher.Linux").chmod(0o755)
-srv.chmod(0o755)
+w._session_poll_ms = 150  # the real app polls every 2 s
+
+
+def write_server(body):
+    srv.write_text("#!/bin/sh\n" + body)
+    srv.chmod(0o755)
+
+
+def write_launcher(life, game=0):
+    """A launcher that stays open (a process named SPT.Launcher.*) for `life` seconds, and optionally a game that outlives it."""
+    body = f'#!/bin/bash\necho "launcher $(date +%s.%N)" >> {LOG}\n'
+    if game:
+        body += f"(exec -a EscapeFromTarkov.exe sleep {game}) &\n"
+    body += f"exec -a SPT.Launcher.Linux sleep {life}\n"
+    (SPT / "SPT_Runtime/SPT.Launcher.Linux").write_text(body)
+    (SPT / "SPT_Runtime/SPT.Launcher.Linux").chmod(0o755)
 
 
 def events():
@@ -774,7 +786,7 @@ def events():
 
 
 class Listener:
-    """Stands in for a server that takes a couple of seconds after its process starts before it accepts connections."""
+    """Stands in for a server that takes a moment after its process starts before it accepts connections."""
     sock = None
 
     def start_after(self, delay):
@@ -795,10 +807,21 @@ class Listener:
 
 
 lst = Listener()
-if mw.is_server_running():
-    mw.stop_server()
-    wait_for(lambda: not mw.is_server_running(), 20)
-LOG.unlink(missing_ok=True)
+
+
+def reset_world():
+    if mw.is_server_running():
+        mw.stop_server()
+        wait_for(lambda: not mw.is_server_running(), 20)
+    lst.stop()
+    wait_for(lambda: not mw.running_client_apps(), 20)  # let leftover fake launchers and games exit
+    LOG.unlink(missing_ok=True)
+
+
+# --- A: on by default; server first, launcher second; stopped only after BOTH the launcher and the game are closed
+reset_world()
+write_server(f'echo "server $(date +%s.%N)" >> {LOG}\nsleep 300\n')
+write_launcher(life=2, game=6)  # the launcher closes after 2 s, the game it started stays open for 6 s
 cfg0 = load_config()
 cfg0.pop("start_server_with_launch", None)
 save_config(cfg0)
@@ -808,42 +831,58 @@ sd3.show()
 pump(0.3)
 shot(sd3, "settings_start_server")
 check("Settings shows the option ticked by default", sd3.chk_start_server.isChecked() and "Launch SPT" in sd3.chk_start_server.text(), sd3.chk_start_server.text())
+check("and says the server is stopped when the launcher closes", "stop it when the launcher closes" in sd3.chk_start_server.text(), sd3.chk_start_server.text())
+sd3.close()
 
-lst.start_after(2.5)  # the server will accept connections 2.5 s after it is started
+DIALOGS.clear()
+lst.start_after(2.0)  # the server accepts connections 2 s after it is started
 w.btn_launch.click()
 check("Launch SPT starts the server", wait_for(lambda: mw.is_server_running() and "server" in events(), 10), events())
 check("the launcher waits for the server to be ready", "launcher" not in events() and not w.btn_launch.isEnabled() and "server" in w.btn_launch.text().lower(), (events(), w.btn_launch.text()))
 w.launch_spt()  # a second request while waiting must not open it twice
 check("the launcher opens once the server accepts connections", wait_for(lambda: "launcher" in events(), 20), events())
-pump(1.5)
+check("the button is back to normal", wait_for(lambda: w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", 5), w.btn_launch.text())
+pump(0.5)
+check("the server keeps running while the launcher is open", mw.is_server_running() and "SPT Launcher" in mw.running_client_apps(), mw.running_client_apps())
+check("the launcher closes", wait_for(lambda: "SPT Launcher" not in mw.running_client_apps(), 10), mw.running_client_apps())
+pump(1.2)  # well past the debounce, but the game is still open
+check("the launcher is closed but the game is still open: the server is NOT stopped", mw.is_server_running() and "Escape From Tarkov" in mw.running_client_apps(), mw.running_client_apps())
+check("once the game closes too, the server is stopped", wait_for(lambda: not mw.is_server_running(), 20), mw.running_client_apps())
+pump(0.5)
 check("server first, launcher second, launcher exactly once", events() == ["server", "launcher"], events())
-check("the button is back to normal", w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", w.btn_launch.text())
+check("the automatic stop is not reported as a crash", not any("stopped right after" in d["title"] for d in DIALOGS), [d["title"] for d in DIALOGS])
 
-w.btn_launch.click()  # the server is already running now: just open the launcher, never start a second server
-check("with the server already running it only opens the launcher", wait_for(lambda: events().count("launcher") == 2, 10) and events().count("server") == 1, events())
+# --- B: a server that was already running (started from the sidebar) is never stopped by Launch SPT
+reset_world()
+write_launcher(life=1.5)
+lst.start_after(0.5)
+w.btn_server_control.click()
+check("server started from the sidebar and listening", wait_for(lambda: mw.is_server_running() and Listener.sock is not None, 20))
+w.btn_launch.click()
+check("with the server already running it only opens the launcher (no second server)", wait_for(lambda: events().count("launcher") == 1, 10) and events() == ["server", "launcher"], events())
+check("the launcher closes", wait_for(lambda: "SPT Launcher" not in mw.running_client_apps(), 10))
+pump(1.5)
+check("a server Launch SPT did not start is not stopped when the launcher closes", mw.is_server_running())
 
-mw.stop_server()
-check("server stopped", wait_for(lambda: not mw.is_server_running(), 20))
-lst.stop()
-LOG.unlink(missing_ok=True)
+# --- C: off, Launch SPT only opens the launcher
+reset_world()
 cfg0 = load_config()
 cfg0["start_server_with_launch"] = False
 save_config(cfg0)
 sd4 = SettingsDialog(w)
 check("Settings shows the option unticked when it is off", not sd4.chk_start_server.isChecked())
+write_launcher(life=1)
 w.btn_launch.click()
 check("with the option off, Launch SPT only opens the launcher", wait_for(lambda: events() == ["launcher"], 10) and not mw.is_server_running(), (events(), mw.is_server_running()))
 pump(1.0)
 check("and it did not start a server in the background", events() == ["launcher"] and not mw.is_server_running(), events())
-
 sd4.chk_start_server.setChecked(True)
 sd4.save_settings()
 check("ticking it in Settings and saving turns it back on", load_config().get("start_server_with_launch") is True, load_config().get("start_server_with_launch"))
 
-# a server that dies at startup must not be followed by the launcher
-srv.write_text(f'#!/bin/sh\necho "server $(date +%s.%N)" >> {LOG}\necho boom >&2\nexit 1\n')
-srv.chmod(0o755)
-LOG.unlink(missing_ok=True)
+# --- D: a server that dies at startup is not followed by the launcher
+reset_world()
+write_server(f'echo "server $(date +%s.%N)" >> {LOG}\necho boom >&2\nexit 1\n')
 DIALOGS.clear()
 CLICKS.append("Close")
 w.btn_launch.click()
@@ -851,6 +890,46 @@ check("a server that crashes at startup shows why", wait_for(lambda: any("stoppe
 pump(2.5)
 check("and the launcher is not opened after a failed server start", events() == ["server"], events())
 check("the button is usable again after the failure", w.btn_launch.isEnabled() and w.btn_launch.text() == "Launch SPT", w.btn_launch.text())
+
+# --- E: the stop rules, driven by an exact sequence of what is open
+reset_world()
+write_server("sleep 300\n")
+real_apps = mw.running_client_apps
+
+
+def run_watch(sequence, **kw):
+    reset_world()
+    p = subprocess.Popen([str(srv)])
+    wait_for(mw.is_server_running, 10)
+    calls = []
+    seq = iter(sequence)
+    mw.running_client_apps = lambda: calls.append(1) or next(seq, [])
+    try:
+        w._watch_launcher_session(p, **kw)
+        stopped = wait_for(lambda: (p.poll(), not mw.is_server_running())[1], 6)  # poll() reaps it, as the app's next spawn does
+    finally:
+        mw.running_client_apps = real_apps
+    return p, stopped, len(calls)
+
+
+p, stopped, n = run_watch([["SPT Launcher"], [], ["Escape From Tarkov"], [], [], [], []])
+check("a blip between the launcher closing and the game opening does not stop the server (stops on the 6th look)", stopped and n == 6, (stopped, n))
+p, stopped, n = run_watch([], waited=89)
+check("a launcher that never appears leaves the server running", not stopped and mw.is_server_running(), (stopped, n))
+reset_world()
+p = subprocess.Popen([str(srv)])
+wait_for(mw.is_server_running, 10)
+mw.stop_server()
+wait_for(lambda: not mw.is_server_running(), 10)
+asked = []
+mw.running_client_apps = lambda: asked.append(1) or []
+try:
+    w._watch_launcher_session(p)
+    pump(0.5)
+finally:
+    mw.running_client_apps = real_apps
+check("if the server is already gone the watch does nothing", asked == [], asked)
+reset_world()
 
 # ================================================================================================
 section("15. Update-available button and download strip")
