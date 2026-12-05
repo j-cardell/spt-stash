@@ -3,7 +3,7 @@
 
 import re
 
-__version__ = "1.3.1"  # keep in sync with pyproject.toml
+__version__ = "1.4.0"  # keep in sync with pyproject.toml
 
 
 def parse_version_tuple(ver_str):
