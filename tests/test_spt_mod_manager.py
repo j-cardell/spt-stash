@@ -657,6 +657,43 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual(list(root.rglob(".manifest.json")), [])
             self.assertFalse(staged.exists())
 
+    def test_stop_server_only_force_kills_what_it_signalled(self):
+        """The follow-up SIGKILL after a stop must not hit a server that was started afterwards.
+
+        Hermetic: the process finder is replaced so it only ever sees the throwaway processes spawned here, never a real
+        SPT server running on the machine.
+        """
+        import subprocess
+        import time
+
+        from spt_stash.system import process
+
+        spawned = []
+
+        def spawn(cmd):
+            pr = subprocess.Popen(cmd)
+            spawned.append(pr)
+            return pr
+
+        def visible_pids():
+            return [pr.pid for pr in spawned if pr.poll() is None]
+
+        try:
+            with mock.patch.object(process, "_server_pids", visible_pids):
+                # an old server that takes a moment to go down (it ignores SIGTERM for 0.8 s, like a slow shutdown)
+                old = spawn(["bash", "-c", "trap '' TERM; sleep 0.8"])
+                time.sleep(0.2)
+                self.assertEqual(process.stop_server(grace=2), 1)
+                new = spawn(["sleep", "60"])  # a new server starts while the old stop's follow-up is still waiting
+                old.wait(timeout=5)
+                time.sleep(3)  # well past the old stop's 2 s grace
+                self.assertIsNone(new.poll(), "the old stop's follow-up killed a server that started afterwards")
+        finally:
+            for pr in spawned:
+                if pr.poll() is None:
+                    pr.kill()
+                pr.wait()
+
     def test_a_different_forge_mod_is_not_matched_by_name(self):
         """SAIN is installed; '[SAIN] Twitch Players' (a different Forge mod) must not read as installed because of it."""
         from spt_stash.catalog import dependencies as D

@@ -110,11 +110,13 @@ def stop_server(grace=8):
         except OSError:
             pass
 
+    signalled = set(pids)  # only these: a server started after this stop must never be killed by its follow-up
+
     def _reap():
         deadline = time.monotonic() + grace
-        while time.monotonic() < deadline and _server_pids():
+        while time.monotonic() < deadline and signalled & set(_server_pids()):
             time.sleep(0.5)
-        for pid in _server_pids():
+        for pid in signalled & set(_server_pids()):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:

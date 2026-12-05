@@ -850,7 +850,7 @@ check("the launcher is closed but the game is still open: the server is NOT stop
 check("once the game closes too, the server is stopped", wait_for(lambda: not mw.is_server_running(), 20), mw.running_client_apps())
 pump(0.5)
 check("server first, launcher second, launcher exactly once", events() == ["server", "launcher"], events())
-check("the automatic stop is not reported as a crash", not any("stopped right after" in d["title"] for d in DIALOGS), [d["title"] for d in DIALOGS])
+check("the automatic stop is not reported as a crash", not any("stopped right after" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:160]) for d in DIALOGS])
 
 # --- B: a server that was already running (started from the sidebar) is never stopped by Launch SPT
 reset_world()
