@@ -135,6 +135,7 @@ CFG = {"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script"
        "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_cpu_pinning": False}
 json.dump(CFG, open(HOME / ".config/spt-mod-manager/config.json", "w"))
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMenu, QMessageBox  # noqa: E402
 
 app = QApplication([])
@@ -294,6 +295,17 @@ go(0)
 section("2. SAIN-like client+server archive through the Install tab")
 go(3)
 w.set_install_archive(FX / "SAIN.zip")
+check("a small archive shows a real size, not 0.0 MB", w.lbl_install_type.text().endswith((" B", " KB")), w.lbl_install_type.text())
+w.clear_local_install()
+_asked = []
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: _asked.append(a) or (str(FX / "SAIN.zip"), ""))
+w.btn_choose_archive.click()
+pump(0.4)
+check("Choose file... opens the file chooser and loads the pick", len(_asked) == 1 and "SAIN" in w.lbl_install_file.text() and w.btn_install_archive.isEnabled(), (len(_asked), w.lbl_install_file.text()))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: ("", ""))  # cancelling changes nothing
+w.btn_choose_archive.click()
+pump(0.2)
+check("cancelling the chooser keeps the current pick", "SAIN" in w.lbl_install_file.text(), w.lbl_install_file.text())
 pump(0.3)
 check("install card shows the file", w.install_file_card.isVisible() and "SAIN" in w.lbl_install_file.text())
 check("'check for updates' box ticked by default", w.chk_track_updates.isChecked())
@@ -804,17 +816,78 @@ go(0)
 w.load_installed_mods()
 pump(0.6)
 DIALOGS.clear()
-ANSWER["question"] = QMessageBox.No
+w.dep_issues = {}
 w.audit_installed_dependencies()
 pump(0.8)
-audit = [d for d in DIALOGS if "dependency issues" in d["text"].lower()]
-check("audit reported issues", bool(audit), DIALOGS)
-if audit:
-    raw, txt = audit[0]["raw"], audit[0]["text"]
-    check("dependency names carry no leftover page markup", "shrink-0" not in raw and "<!--" not in raw, raw[:200])
-    miss = re.findall(r"Missing: (Project Fika(?: - Server)?)", txt)
-    check("only the two Fika mods are reported missing", sorted(miss) == ["Project Fika", "Project Fika - Server"], txt[:300])
-    check("BigBrain, Waypoints and CommonLib (installed under different names) are found", all(x not in txt for x in ("BigBrain", "Waypoints - Expanded", "WTT - CommonLib")), txt[:300])
+issues = w.dep_issues
+check("audit found the one mod with problems", list(issues) == [PLUGINS[0]["title"]], list(issues))
+missing = sorted(d["title"] for d in issues.get(PLUGINS[0]["title"], {}).get("missing", []))
+check("only the two Fika mods are reported missing", missing == ["Project Fika", "Project Fika - Server"], missing)
+check("BigBrain, Waypoints and CommonLib (installed under different names) are found", all(x not in " ".join(missing) for x in ("BigBrain", "Waypoints", "CommonLib")), missing)
+check("the audit no longer asks an all-or-nothing question", not any("dependency issues" in d["text"].lower() for d in DIALOGS), [d["title"] for d in DIALOGS])
+
+
+def name_cell_pills(name):
+    for r in range(w.table_mods.rowCount()):
+        it = w.table_mods.item(r, 2)
+        if it and it.data(Qt.UserRole)["name"] == name:
+            return [lb.text() for lb in w.table_mods.cellWidget(r, 2).findChildren(QLabel)]
+    return []
+
+
+check("the mod shows a 'Needs 2' pill", "Needs 2" in name_cell_pills(PLUGINS[0]["title"]), name_cell_pills(PLUGINS[0]["title"]))
+w.show_dependency_popup(PLUGINS[0]["title"])
+pump(0.3)
+w.dep_popup.grab().save(str(OUT / "dependency_popup.png"))
+w.grab().save(str(OUT / "installed_with_needs_pill.png"))
+btns = {(b.property("dep_title"), b.property("dep_action")) for b in w.dep_popup.findChildren(QPushButton)}
+check("each dependency has its own Install, Forge and Ignore", {(t, a) for t in ("Project Fika", "Project Fika - Server") for a in ("fix", "forge", "ignore")} <= btns, btns)
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_title") == "Project Fika" and b.property("dep_action") == "ignore":
+        b.click()
+        break
+pump(0.5)
+left = sorted(d["title"] for d in w.dep_issues.get(PLUGINS[0]["title"], {}).get("missing", []))
+check("Ignore removes just that dependency", left == ["Project Fika - Server"], left)
+check("and the pill drops to 'Needs 1'", "Needs 1" in name_cell_pills(PLUGINS[0]["title"]), name_cell_pills(PLUGINS[0]["title"]))
+check("the ignore is saved in config.json", json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("ignored_deps") == [FIKA["link"]], json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("ignored_deps"))
+w.audit_installed_dependencies()
+pump(0.8)
+again = sorted(d["title"] for d in w.dep_issues.get(PLUGINS[0]["title"], {}).get("missing", []))
+check("a later audit does not bring the ignored mod back", again == ["Project Fika - Server"], again)
+QUEUES = []
+w.start_dependency_queue_download = lambda deps, target: QUEUES.append([d["title"] for d in deps])
+w.show_dependency_popup(PLUGINS[0]["title"])
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_action") == "fix":
+        b.click()
+        break
+pump(0.5)
+check("Install queues just that one dependency", QUEUES == [["Project Fika - Server"]], QUEUES)
+check("and the mod no longer shows a pill", not any(t.startswith("Needs") for t in name_cell_pills(PLUGINS[0]["title"])), name_cell_pills(PLUGINS[0]["title"]))
+CFGP = HOME / ".config/spt-mod-manager/config.json"
+T0 = PLUGINS[0]["title"]
+check("only ignored dependencies left: a muted '1 ignored' pill and no 'Needs'", "1 ignored" in name_cell_pills(T0) and not any(t.startswith("Needs") for t in name_cell_pills(T0)), name_cell_pills(T0))
+w.show_dependency_popup(T0)
+w.dep_popup.grab().save(str(OUT / "dependency_popup_ignored.png"))
+undo = [b for b in w.dep_popup.findChildren(QPushButton) if b.property("dep_action") == "unignore"]
+check("the popup lists the ignored mod with a 'Stop ignoring' button", [b.property("dep_title") for b in undo] == ["Project Fika"], [b.property("dep_title") for b in undo])
+undo[0].click()
+pump(0.5)
+check("Stop ignoring brings it back as a normal dependency", [d["title"] for d in w.dep_issues[T0]["missing"]] == ["Project Fika"], w.dep_issues[T0])
+check("the pill is 'Needs 1' again", "Needs 1" in name_cell_pills(T0), name_cell_pills(T0))
+check("config.json no longer lists it", json.load(open(CFGP)).get("ignored_deps") == [], json.load(open(CFGP)).get("ignored_deps"))
+w.audit_installed_dependencies()
+pump(0.8)
+check("a later audit now reports Fika again", "Project Fika" in [d["title"] for d in w.dep_issues[T0]["missing"]], w.dep_issues[T0])
+w.show_dependency_popup(T0)
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_title") == "Project Fika" and b.property("dep_action") == "ignore":
+        b.click()
+        break
+pump(0.5)
+# Fika Server is still missing (the Install click above only queued a download, nothing was fetched), so the pill stays 'Needs 1'
+check("it can be ignored again (toggle works both ways)", json.load(open(CFGP)).get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
 REFUSE.add(PLUGINS[0]["link"])  # the Forge rate-limits the one page that matters
 DIALOGS.clear()
 w.audit_installed_dependencies()
@@ -825,8 +898,129 @@ check("no false 'all satisfied' message for the refused page", not any("All inst
 ANSWER["question"] = None
 
 # ================================================================================================
+section("18. The real download queue end to end (only the Forge is faked): Update All and the popup's Install")
+import io  # noqa: E402
+
+from spt_stash.staging import workers as SW  # noqa: E402
+
+T10 = PLUGINS[9]  # "Test Plugin 10": catalog says 2.0.0
+SERVER_DEP = FIKAS
+
+
+def archive_for(url):
+    """What the Forge would send for these download links: a real zip with a real plugin inside."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        if "/9010/" in url:
+            ver = url.rstrip("/").rsplit("/", 1)[-1]
+            zf.writestr("BepInEx/plugins/TestPlugin10/TestPlugin10.dll", plugin_dll("com.test.plugin10", "Test Plugin 10", ver))
+        elif "/3001/" in url:
+            zf.writestr("SPT_Runtime/user/mods/Project-Fika-Server/FikaServer.dll", b"MZ fika server")
+        else:
+            raise RuntimeError(f"unexpected download {url}")
+    return buf.getvalue()
+
+
+class FakeDownload:
+    def __init__(self, url):
+        self.url = url
+        self._b = io.BytesIO(archive_for(url))
+        self.headers = {"Content-Disposition": f'attachment; filename="{url.rstrip("/").rsplit("/", 2)[-2]}-{url.rstrip("/").rsplit("/", 1)[-1]}.zip"'}
+
+    def read(self, n=-1):
+        return self._b.read(n)
+
+
+FETCHED = []
+
+
+def fake_download(url, timeout=10, tries=1, on_wait=None, stop=None):
+    FETCHED.append(url)
+    return FakeDownload(url)
+
+
+SW.urlopen_retry = fake_download
+w.__dict__.pop("start_dependency_queue_download", None)  # earlier sections replaced it with a recorder: use the real one
+reset_sandbox()
+DIALOGS.clear()
+w.dep_issues = {}
+w.load_installed_mods()
+pump(0.5)
+
+# a v1.0.0 comes in through the real queue, while the catalog still advertised 1.0.0 (as it did when it was first installed)
+old = dict(T10, download_url=T10["download_url"].replace("/2.0.0", "/1.0.0"), version="1.0.0")
+w.remote_mods = [old if m is T10 else m for m in CATALOG]
+w.start_dependency_queue_download([old], None)
+pump(5)
+w.remote_mods = list(CATALOG)  # the Forge has moved on to 2.0.0 since
+
+
+def rows(title):
+    return [m for m in w.all_installed_mods if m["name"] == title]
+
+
+def staged_dirs():
+    return sorted(p.name for p in (SPT / ".staged/client").glob("*") if "Test" in p.name or "Plugin10" in p.name)
+
+
+check("the real queue downloaded and installed v1.0.0", len(rows("Test Plugin 10")) == 1, [m["name"] for m in w.all_installed_mods][:6])
+check("the installed copy really is 1.0.0 before the update", any(b"\x051.0.0" in d.read_bytes() for d in (SPT / ".staged/client").rglob("TestPlugin10.dll")))
+check("it is enabled (linked into BepInEx/plugins)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Plugin10*")) or any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*Test*")), list((SPT / "BepInEx/plugins").glob("*")))
+before_dirs = staged_dirs()
+w.refresh_update_badges()
+check("the catalog's 2.0.0 shows as an update for it", "Test Plugin 10" in getattr(w, "update_info", {}), getattr(w, "update_info", None))
+
+FETCHED.clear()
+w.update_all_mods()
+pump(6)
+check("Update All fetched the 2.0.0 download", any(u.endswith("/2.0.0") for u in FETCHED), FETCHED)
+check("no error dialog during the update", not any("Error" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:80]) for d in DIALOGS])
+w.load_installed_mods()
+pump(0.5)
+cur = rows("Test Plugin 10")
+check("still exactly one 'Test Plugin 10' (updated in place, not installed twice)", len(cur) == 1 and staged_dirs() == before_dirs, (staged_dirs(), before_dirs))
+dll_versions = []
+for dll in (SPT / ".staged/client").rglob("TestPlugin10.dll"):
+    dll_versions.append(dll.read_bytes())
+check("the file on disk is the new version", len(dll_versions) == 1 and b"\x052.0.0" in dll_versions[0] and b"\x051.0.0" not in dll_versions[0], [d[20:70] for d in dll_versions])
+check("it stayed enabled after the update", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
+w.refresh_update_badges()
+check("the update badge is gone afterwards", "Test Plugin 10" not in w.update_info, w.update_info)
+check("and the Updates chip says so", w.chip_updates.text().strip() in ("Updates", "Updates 0"), w.chip_updates.text())
+
+# the popup's Install button, for real
+reset_sandbox()
+w.dep_issues = {"Test Plugin 01": {"missing": [{"title": SERVER_DEP["title"], "link": SERVER_DEP["link"]}], "disabled": [], "ignored": []}}
+w.load_installed_mods()
+FETCHED.clear()
+w.show_dependency_popup("Test Plugin 01")
+for b in w.dep_popup.findChildren(QPushButton):
+    if b.property("dep_action") == "fix":
+        b.click()
+        break
+pump(5)
+check("the popup's Install downloaded that dependency", any("/3001/" in u for u in FETCHED), FETCHED)
+w.load_installed_mods()
+check("it is installed on disk (server mod staged and linked)", any((SPT / "SPT_Runtime/user/mods").glob("*Fika*")), list((SPT / "SPT_Runtime/user/mods").glob("*")))
+check("and listed in the Installed table", any("Fika" in m["name"] for m in w.all_installed_mods), [m["name"] for m in w.all_installed_mods])
+check("the pill is gone because the entry was resolved", "Test Plugin 01" not in w.dep_issues, w.dep_issues)
+
+# delete: files and link really go, and declining changes nothing
+fk = next(m for m in w.all_installed_mods if "Fika" in m["name"])
+ANSWER["question"] = QMessageBox.No
+w.delete_mod(fk)
+check("declining the delete keeps the mod", any("Fika" in m["name"] for m in (w.load_installed_mods() or w.all_installed_mods)), "")
+ANSWER["question"] = QMessageBox.Yes
+w.delete_mod(next(m for m in w.all_installed_mods if "Fika" in m["name"]))
+pump(0.5)
+check("deleting removes the staged files", not list((SPT / ".staged").rglob("FikaServer.dll")), list((SPT / ".staged").rglob("*")))
+check("deleting removes the link from the game folder", not any((SPT / "SPT_Runtime/user/mods").glob("*Fika*")), list((SPT / "SPT_Runtime/user/mods").glob("*")))
+check("and it leaves the Installed table", not any("Fika" in m["name"] for m in w.all_installed_mods), [m["name"] for m in w.all_installed_mods])
+ANSWER["question"] = None
+
+# ================================================================================================
 if LIVE:
-    section("17. LIVE: real Browse download from the Forge and catalog sync")
+    section("17. LIVE: catalog sync and a real download from the Forge")
     import urllib.request  # noqa: E402,F401
 
     from spt_stash.catalog.http import urlopen_retry  # noqa: E402
@@ -837,6 +1031,34 @@ if LIVE:
     go(2)
     pump(8)
     check("sync against the real Forge kept the catalog valid", len(json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))) >= len(CATALOG))
+
+    # a real download through the real queue, downloader and installer. A small mod (about 19 KB), chosen after checking its size.
+    BOTMON = {"title": "Botmon Trend", "link": "https://sp-mod.com/mod/3233/botmon-trend",
+              "download_url": "https://sp-mod.com/mod/download/3233/botmon-trend/1.4.4", "version": "1.4.4",
+              "spt_version": "SPT 4.1.6", "creator": "", "image_url": "", "category": "Other", "description": "", "date": ""}
+    SW.urlopen_retry = urlopen_retry  # undo the fake network from section 18
+    reset_sandbox()
+    DIALOGS.clear()
+    w.remote_mods = [BOTMON]
+    w.load_installed_mods()
+    pump(0.5)
+    w.start_dependency_queue_download([BOTMON], None)
+    for _ in range(60):  # up to ~30 s for the real Forge
+        pump(0.5)
+        if any(m["name"] == "Botmon Trend" for m in w.all_installed_mods):
+            break
+    w.load_installed_mods()
+    pump(0.5)
+    got = [m for m in w.all_installed_mods if m["name"] == "Botmon Trend"]
+    check("LIVE: the real download installed Botmon Trend", len(got) == 1, [m["name"] for m in w.all_installed_mods])
+    files = [p for p in (SPT / ".staged").rglob("*") if p.is_file() and not p.name.startswith(".")]
+    check("LIVE: real files are staged (not an error page)", any(p.suffix == ".dll" for p in files), [str(p.relative_to(SPT)) for p in files])
+    from spt_stash.staging.metadata import load_mod_meta  # noqa: E402
+    meta = next((load_mod_meta(p) for p in files if p.suffix == ".dll"), None) or {}
+    check("LIVE: it recorded the Forge link and version", meta.get("link") == BOTMON["link"] and meta.get("version") == "1.4.4", meta)
+    check("LIVE: it is enabled (linked into the game)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
+    check("LIVE: no error dialog", not any("Error" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:100]) for d in DIALOGS])
+    print("LIVE staged files:", [str(p.relative_to(SPT)) for p in files], flush=True)
 
 # ================================================================================================
 section("Summary")

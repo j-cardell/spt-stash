@@ -583,6 +583,80 @@ class TestSPTModManagerCore(unittest.TestCase):
                 t.requestInterruption()
                 self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
+    def test_human_size(self):
+        from spt_stash.ui.format import human_size
+
+        self.assertEqual(human_size(12), "12 B")
+        self.assertEqual(human_size(17448), "17.0 KB")  # was shown as "0.0 MB"
+        self.assertEqual(human_size(541623), "528.9 KB")
+        self.assertEqual(human_size(3_500_000), "3.3 MB")
+        self.assertEqual(human_size(2 * 1024**3), "2.00 GB")
+
+    def test_a_different_forge_mod_is_not_matched_by_name(self):
+        """SAIN is installed; '[SAIN] Twitch Players' (a different Forge mod) must not read as installed because of it."""
+        from spt_stash.catalog import dependencies as D
+
+        sain = "https://sp-mod.com/mod/791/sain-solarints-ai-modifications"
+        twitch = "https://sp-mod.com/mod/1895/sain-twitch-players"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            old = (paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR)
+            try:
+                paths.apply_spt_root(root)
+                paths.STAGED_CLIENT.mkdir(parents=True)
+                (paths.STAGED_CLIENT / "SAIN").mkdir()
+                metadata.save_mod_meta(paths.STAGED_CLIENT / "SAIN", {"title": "SAIN", "link": sain})
+                paths.CLIENT_MODS_DIR.mkdir(parents=True)
+                links.create_relative_symlink(paths.STAGED_CLIENT / "SAIN", paths.CLIENT_MODS_DIR / "SAIN")
+                D._index_cache = (0.0, {})
+                with mock.patch.object(D, "find_spt_root", lambda: root):
+                    self.assertEqual(D.check_dep_status("[SAIN] Twitch Players", twitch)[0], "MISSING")
+                    self.assertEqual(D.check_dep_status("SAIN", sain)[0], "ENABLED")  # the real one still matches
+                    # a mod with no recorded link (hand-installed) still falls back to the name guess
+                    (paths.STAGED_CLIENT / "SAIN" / ".meta.json").unlink()
+                    self.assertEqual(D.check_dep_status("SAIN", sain)[0], "ENABLED")
+            finally:
+                paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR = old
+                D._index_cache = (0.0, {})
+
+    def test_dependency_issues_and_ignore(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from spt_stash import config
+        from spt_stash.staging import depissues
+
+        fika = {"title": "Project Fika", "link": "https://sp-mod.com/mod/1/fika"}
+        big = {"title": "BigBrain", "link": "https://sp-mod.com/mod/2/bigbrain"}
+        issues = [
+            {"mod_name": "A", "missing": [fika, big], "disabled": []},
+            {"mod_name": "B", "missing": [fika], "disabled": []},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            old = config.CONFIG_FILE
+            config.CONFIG_FILE = Path(d) / "config.json"
+            try:
+                depissues.ignore_dep(fika)
+                depissues.ignore_dep(fika)  # twice: still one entry
+                self.assertEqual(json.load(open(config.CONFIG_FILE))["ignored_deps"], [fika["link"]])
+                out = depissues.issues_by_mod(issues, depissues.ignored_deps())
+            finally:
+                config.CONFIG_FILE = old
+        self.assertEqual(out["A"]["missing"], [big])
+        self.assertEqual([i["dep"] for i in out["A"]["ignored"]], [fika])
+        self.assertEqual(out["B"]["missing"], [])  # B only needed the ignored mod: no active problem, but it stays listed
+        self.assertEqual(depissues.active_count(out["B"]), 0)
+        with tempfile.TemporaryDirectory() as d:
+            config.CONFIG_FILE = Path(d) / "config.json"
+            try:
+                depissues.ignore_dep(fika)
+                depissues.unignore_dep(fika)
+                depissues.unignore_dep(fika)  # not ignored any more: harmless
+                self.assertEqual(depissues.ignored_deps(), set())
+            finally:
+                config.CONFIG_FILE = old
+
     def test_find_mod_updates(self):
         from spt_stash.staging.modupdates import find_mod_updates
 

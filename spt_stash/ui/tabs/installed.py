@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QCursor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -32,6 +33,7 @@ from ... import paths
 from ...catalog.dependencies import fetch_mod_dependencies_sync
 from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
 from ...catalog.workers import ModDetailFetcherThread
+from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
 from ...staging.links import (
     adopt_unmanaged_mods,
     create_relative_symlink,
@@ -528,6 +530,18 @@ def render_installed_mods(self, mods):
             chip.setProperty("pill", "warn")
             chip.setToolTip("Not checked for updates. Right-click the mod to turn update checks back on.")
             name_row.addWidget(chip)
+        dep_entry = getattr(self, "dep_issues", {}).get(mod["name"])
+        if dep_entry:
+            n = active_count(dep_entry)
+            pill = ClickableLabel(f"Needs {n}" if n else f"{len(dep_entry['ignored'])} ignored")
+            pill.setProperty("pill", "warn" if n else "muted")
+            pill.setToolTip(
+                "Dependencies this mod needs. Click to install, enable or ignore them."
+                if n
+                else "Dependencies you chose to ignore. Click to stop ignoring them."
+            )
+            pill.clicked.connect(lambda _n=mod["name"]: self.show_dependency_popup(_n))
+            name_row.addWidget(pill)
         name_row.addStretch()
         name_layout.addLayout(name_row)
 
@@ -1337,7 +1351,10 @@ def audit_installed_dependencies(self):
             "not checked. Wait a minute and run the audit again.",
         )
         return
-    if not issues:
+    self.dep_issues = issues_by_mod(issues, ignored_deps())
+    self.load_installed_mods()  # draws a "Needs N" pill beside each mod with a problem
+    needing = [n for n, e in self.dep_issues.items() if active_count(e)]
+    if not needing:
         if hasattr(self, "toast"):
             self.toast.success("All dependencies satisfied!")
         else:
@@ -1345,46 +1362,74 @@ def audit_installed_dependencies(self):
                 self, "Audit Complete", "All installed mods have their required dependencies installed and enabled!"
             )
         return
+    note = f" ({len(failed)} mod page(s) could not be checked)" if failed else ""
+    self.toast.info(f"{len(needing)} mod(s) need dependencies. Click the orange pill beside each one.{note}")
 
-    self.show_audit_issues_dialog(issues, unchecked=len(failed))
 
+def show_dependency_popup(self, mod_name):
+    """One row per dependency, each with its own Install (or Enable), Forge and Ignore: nothing is all-or-nothing.
+    Ignored ones stay listed, dimmed, with 'Stop ignoring' so the choice can be undone."""
+    entry = getattr(self, "dep_issues", {}).get(mod_name)
+    if not entry:
+        return
+    pop = QDialog(self, Qt.Popup)
+    pop.setObjectName("dep_popup")
+    box = QVBoxLayout(pop)
+    n = active_count(entry)
+    box.addWidget(QLabel(f"<b>{html.escape(mod_name)}</b> needs {n} more mod{'s' if n != 1 else ''}" if n else f"<b>{html.escape(mod_name)}</b>: ignored dependencies"))
 
-def show_audit_issues_dialog(self, issues, unchecked=0):
-    msg = f"<b>Found dependency issues for {len(issues)} installed mod(s):</b><br/><br/>"
-    if unchecked:
-        msg += f"<i>{unchecked} mod page(s) could not be checked (Forge busy), so this list may be incomplete.</i><br/><br/>"
-    all_missing_to_download = []
-    all_disabled_to_enable = []
-
-    for item in issues:
-        msg += f"<b>• {item['mod_name']}</b>:<br/>"
-        for d in item["disabled"]:
-            msg += f"  - <span style='color:{WARNING};'>Disabled in Stash:</span> {d['title']}<br/>"
-            all_disabled_to_enable.append(d)
-        for m in item["missing"]:
-            msg += f"  - <span style='color:{DANGER};'>Missing:</span> {m['title']}<br/>"
-            all_missing_to_download.append(m)
-        msg += "<br/>"
-
-    msg += "Would you like to automatically enable disabled Stash dependencies and download missing dependencies?"
-
-    reply = QMessageBox.question(self, "Dependency Audit Results", msg, QMessageBox.Yes | QMessageBox.No)
-
-    if reply == QMessageBox.Yes:
-        for d in all_disabled_to_enable:
-            dep_p = d["path"]
-            is_srv = "server" in str(dep_p).lower()
-            link_p = (paths.SERVER_MODS_DIR if is_srv else paths.CLIENT_MODS_DIR) / dep_p.name
-            create_relative_symlink(dep_p, link_p)
-
-        if all_missing_to_download:
-            self.start_dependency_queue_download(all_missing_to_download, None)
-
-        self.load_installed_mods()
-        if hasattr(self, "toast"):
-            self.toast.success("Dependency auto-fix process completed!")
+    def finish(dep, kind, action):
+        pop.close()
+        if action == "ignore":
+            ignore_dep(dep)
+            entry[kind].remove(dep)
+            entry["ignored"].append({"kind": kind, "dep": dep})
+        elif action == "unignore":
+            unignore_dep(dep)
+            entry["ignored"] = [i for i in entry["ignored"] if i["dep"] is not dep]
+            entry[kind].append(dep)
         else:
-            QMessageBox.information(self, "Audit Auto-Fix", "Dependency auto-fix process completed!")
+            entry[kind].remove(dep)
+        if not (active_count(entry) or entry["ignored"]):
+            self.dep_issues.pop(mod_name, None)
+        self.load_installed_mods()
+
+    def add_row(dep, kind, actions, dim=False):
+        row = QHBoxLayout()
+        label = html.escape(dep["title"]) + ("  (installed, turned off)" if kind == "disabled" else "")
+        lbl = QLabel(label)
+        if dim:
+            lbl.setStyleSheet(f"color: {TEXT_MUTED};")
+        row.addWidget(lbl, 1)
+        for text, action in actions:
+            btn = QPushButton(text)
+            btn.setProperty("dep_action", action)
+            btn.setProperty("dep_title", dep["title"])
+            btn.clicked.connect(lambda _=False, d=dep, k=kind, a=action: _dep_action(self, d, k, a, finish))
+            row.addWidget(btn)
+        box.addLayout(row)
+
+    for kind in ("missing", "disabled"):
+        for dep in entry[kind]:
+            add_row(dep, kind, (("Install" if kind == "missing" else "Enable", "fix"), ("Forge", "forge"), ("Ignore", "ignore")))
+    for item in entry["ignored"]:
+        add_row(item["dep"], item["kind"], (("Stop ignoring", "unignore"),), dim=True)
+    self.dep_popup = pop
+    pop.move(QCursor.pos())
+    pop.show()
+
+
+def _dep_action(self, dep, kind, action, finish):
+    if action == "forge":
+        if dep.get("link"):
+            QDesktopServices.openUrl(QUrl(dep["link"]))
+        return
+    if action == "fix" and kind == "disabled":
+        is_srv = "server" in str(dep["path"]).lower()
+        create_relative_symlink(dep["path"], (paths.SERVER_MODS_DIR if is_srv else paths.CLIENT_MODS_DIR) / dep["path"].name)
+    elif action == "fix":
+        self.start_dependency_queue_download([dep], None)
+    finish(dep, kind, action)
 
 
 def delete_mod(self, mod):
