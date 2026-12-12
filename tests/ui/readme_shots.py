@@ -1,7 +1,10 @@
-"""Take the README screenshots of the Installed and Install tabs. Run it with tests/ui/readme_shots.sh.
+"""Take the README screenshots (Installed, Presets, Browse, Install and Performance). Run it with tests/ui/readme_shots.sh.
 
 Uses made-up mods (real Forge names, fake authors and files) in a throwaway sandbox, so no one's own mod list
 ends up in the repo. Shots go to docs/screenshots/.
+
+Two things are stand-ins because the container has no GPU or MangoHud: the Performance tab's GPU line and its
+"installed tools" check. The CPU line is whatever the machine running this reports.
 """
 
 import json
@@ -54,6 +57,10 @@ for d in (HOME / ".config/spt-mod-manager", HOME / ".cache/spt-mod-manager"):
     d.mkdir(parents=True, exist_ok=True)
 for sub in ("BepInEx/plugins", "SPT_Runtime/user/mods", ".staged/client", ".staged/server"):
     (SPT / sub).mkdir(parents=True, exist_ok=True)
+(SPT / "SPT_Runtime/SPTarkov.Server.Core.dll").write_bytes(b"\x004.1.6-RELEASE+731d7a2.20260918\x00")
+V5 = Path("/spt5")  # a second install, so the profile dropdown has something to switch to
+(V5 / "SPT_Runtime").mkdir(parents=True, exist_ok=True)
+(V5 / "SPT_Runtime/SPTarkov.Server.Core.dll").write_bytes(b"\x005.0.0-RELEASE+abc1234.20270101\x00")
 for i, (title, folder, author, ver, cat, newer) in enumerate(MODS):
     staged = SPT / ".staged/client" / folder
     staged.mkdir(exist_ok=True)
@@ -67,12 +74,48 @@ for i, (title, folder, author, ver, cat, newer) in enumerate(MODS):
     catalog.append({"title": title, "link": link(i, title), "download_url": "", "creator": author, "version": newer or ver,
                     "spt_version": "SPT 4.1.6", "image_url": "", "downloads": 1000 + i, "endorsements": i, "category": cat,
                     "description": "", "date": ""})
+# Browse: real Forge mods (public listing data, no images offline). The first is badged for 4.1.5 but the Forge lists an
+# older release that fits 4.1.6, which the card says.
+BROWSE = [
+    ("Headshot Damage Redirection", "AntiGravPilot", "1.9.0", "SPT 4.1.5", 5300, 22, "Gameplay", "Survive headshots by redirecting damage to other body parts. Fully configurable split ratios, thresholds, and RNG options."),
+    ("L115", "_niceguy", "0.0.3", "SPT 4.1.6", 424, 7, "Weapons", "L115 AWM addon"),
+    ("Manimal's Mask Maintenance", "Manimal1920", "1.0.0", "SPT 4.1.6", 371, 12, "Quality of Life", "Keep your masks and visors in shape."),
+    ("Skeleton Key", "inmortuae", "1.2.1", "SPT 4.1.6", 334, 3, "Items", "A key that opens everything."),
+    ("Cultist Circle Valuator", "DanW", "1.0.1", "SPT 4.1.6", 278, 6, "Quality of Life", "Shows what a cultist circle sacrifice is worth."),
+    ("Better tactical devices handling", "dmnv", "1.1.0", "SPT 4.1.6", 721, 15, "Gameplay", "Smoother handling of lasers and flashlights."),
+    ("BetterFlashbang", "Moonlight Yuki", "1.0.0", "SPT 4.1.6", 493, 8, "Gameplay", "Flashbangs that behave."),
+    ("Welcome Gifts", "inmortuae", "4.3.3", "SPT 4.1.6", 504, 3, "Items", "A little something at the start of a wipe."),
+]
+BROWSE_IDS = set()
+for j, (title, author, ver, spt, dl, en, cat, desc) in enumerate(BROWSE):
+    mid = 300 + j
+    BROWSE_IDS.add(mid)
+    catalog.insert(j, {"title": title, "link": f"https://sp-mod.com/mod/{mid}/{title.lower().replace(' ', '-')}", "download_url": "",
+                       "creator": author, "version": ver, "spt_version": spt, "image_url": "", "downloads": dl, "endorsements": en,
+                       "category": cat, "description": desc, "date": ""})
+BROWSE_IDS |= {100 + i for i in range(len(MODS))}
 json.dump(catalog, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
 (HOME / ".cache/spt-mod-manager/catalog.full").touch()
 json.dump({"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script": str(SPT / "SPT_Runtime/SPT.Server.Linux"),
-           "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_cpu_pinning": False},
+           "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_mangohud": True,
+           "enable_fsr4": True, "enable_dxvk_async": True, "enable_cpu_pinning": True, "enable_nvidia_opts": False,
+           "enable_gamemode": True, "server_cpu_cores": "0-7", "client_cpu_cores": "8-31"},
           open(HOME / ".config/spt-mod-manager/config.json", "w"))
 FX.mkdir(exist_ok=True)
+from spt_stash import config as profiles  # noqa: E402
+
+profiles.rename_profile("Default", "SPT 4")
+profiles.add_profile("SPT 5", V5)
+# presets (per profile; this is the first profile, whose presets live in the plain presets folder)
+INSTALLED_MODS = [(t, f, a, v) for t, f, a, v, _c, _n in MODS]
+MISSING_MOD = ("Arma Zoom", "ArmaZoom", "zolispt", "1.0.0")  # in the preset, not installed: shows as Missing
+for name, desc, picked in (("Full setup", "Everything I play with.", INSTALLED_MODS[:4] + [MISSING_MOD] + INSTALLED_MODS[4:]),
+                           ("Lean", "Just the essentials for a quick raid.", INSTALLED_MODS[:8])):
+    mods = [{"name": f, "title": t, "author": a, "version": v, "type": "Client", "link": link(900 + k, t)} for k, (t, f, a, v) in enumerate(picked)]
+    d = profiles.presets_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{name}.json").write_text(json.dumps({"name": name, "description": desc, "spt_version": "SPT 4.1.6",
+                                                "created_at": "2026-12-10 20:15:00", "mods": mods}, indent=2))
 with zipfile.ZipFile(FX / "Lots-of-Loot-2.4.2.zip", "w") as z:
     z.writestr("BepInEx/plugins/LotsOfLoot/LotsOfLoot.dll", dll("com.lol", "Lots of Loot", "2.4.2") + b"\x00" * 60000)
 
@@ -88,6 +131,12 @@ paths.ensure_dirs()
 from spt_stash.ui import main_window as mw  # noqa: E402
 
 
+def snap(name):
+    w.combo_profile.clearFocus()  # offscreen, the first widget holds the focus ring
+    pump(0.2)
+    w.grab().save(str(OUT / name))
+
+
 def pump(sec):
     end = time.time() + sec
     while time.time() < end:
@@ -95,6 +144,10 @@ def pump(sec):
         time.sleep(0.01)
 
 
+from spt_stash.ui.tabs import performance as perf_tab  # noqa: E402
+
+perf_tab.detect_gpu_hardware = lambda: {"vendor": "AMD", "name": "AMD Radeon Graphics (16GB VRAM)"}  # the container has no GPU
+perf_tab.audit_system_dependencies = lambda: {"mangohud": True, "taskset": True, "vulkan": True, "gamemode": True}
 w = mw.SPTModManagerWindow()
 w.resize(1282, 720)
 w.show()
@@ -106,12 +159,36 @@ pump(1.5)
 w.resize(1282, 940)  # tall enough that every row, and the Needs pills, are in the shot
 w.nav_buttons[0].click()
 pump(0.8)
-w.grab().save(str(OUT / "installed_mods.png"))
+snap("installed_mods.png")
+w.resize(1282, 720)
+w.nav_buttons[1].click()
+pump(0.8)
+w.list_presets.setCurrentRow(0)
+pump(0.8)
+snap("presets.png")
+from spt_stash.ui.tabs import browse as browse_tab  # noqa: E402
+
+browse_tab.last_releases = lambda mod_id, ver: [{"version": "1.8.0", "link": "https://sp-mod.com/mod/download/300/headshot-damage-redirection/1.8.0"}]
+w.remote_mods = json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))
+w.forge_ids = BROWSE_IDS  # what the Forge says fits 4.1.6
+w.nav_buttons[2].click()
+pump(0.8)
+w.chk_installed_version.setChecked(True)
+w.browse_search.setText("")
+w.filter_remote_mods()
+pump(1.0)
+w.list_remote.setCurrentRow(0)
+pump(2.0)
+snap("browse_forge.png")
 w.resize(1433, 720)
 w.nav_buttons[3].click()
 pump(0.5)
 w.set_install_archive(FX / "Lots-of-Loot-2.4.2.zip")
 pump(0.5)
-w.grab().save(str(OUT / "install_archive.png"))
+snap("install_archive.png")
+w.resize(1282, 720)
+w.nav_buttons[4].click()
+pump(0.8)
+snap("linux_performance.png")
 print("done")
 os._exit(0)

@@ -22,7 +22,7 @@ installer, matcher, update check, and process handling run for real. No network 
 **Adding a check:** add a `check("what should be true", condition)` to the section it belongs to. A failing check
 prints the last few dialogs shown, which is usually enough to see why.
 
-**README screenshots:** `tests/ui/readme_shots.sh` retakes the Installed and Install tab shots in `docs/screenshots/` from made-up mods, so no one's own mod list ends up in the repo.
+**README screenshots:** `tests/ui/readme_shots.sh` retakes the Installed, Presets, Browse, Install and Performance shots in `docs/screenshots/` from made-up mods and presets, so no one's own mod list ends up in the repo. The container has no GPU or MangoHud, so the Performance shot's GPU line and tools check are stand-ins; its CPU line is whatever the machine reports. `forge_versions.png` is a capture of a Forge page and is not made by the script.
 
 It is not part of `run_tests.py`: that one stays fast and needs no container.
 
