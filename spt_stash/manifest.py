@@ -58,7 +58,7 @@ def generate_html_stash_manifest(manifest):
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="referrer" content="no-referrer">
-    <title>🎒 SPT Stash Manifest — {html.escape(manifest.get("spt_version", "SPT"))}</title>
+    <title>🎒 SPT Stash Manifest — {html.escape(manifest.get("spt_version") or "SPT (version unknown)")}</title>
     <style>
         body {{ background-color: #11111b; color: #cdd6f4; font-family: 'Segoe UI', Ubuntu, Roboto, sans-serif; padding: 32px 20px; margin: 0; }}
         .container {{ max-width: 1200px; margin: 0 auto; }}
@@ -95,7 +95,7 @@ def generate_html_stash_manifest(manifest):
             <h1>🎒 SPT Stash Manifest</h1>
             <p>Single-Player Tarkov Co-Op & Raid Mod Loadout</p>
             <div class="meta-badges">
-                <span class="meta-badge">Target: {html.escape(manifest.get("spt_version", "SPT"))}</span>
+                <span class="meta-badge">Target: {html.escape(manifest.get("spt_version") or "SPT (version unknown)")}</span>
                 <span class="meta-badge">📦 {manifest.get("total_packages", len(manifest.get("mods", [])))} Mod Packages</span>
                 <span class="meta-badge">📁 {manifest.get("total_files", len(manifest.get("mods", [])))} Component Files</span>
             </div>

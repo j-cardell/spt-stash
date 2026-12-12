@@ -23,3 +23,50 @@ def is_version_newer(latest_ver, current_ver):
         return t
 
     return trim(parse_version_tuple(latest_ver)) > trim(parse_version_tuple(current_ver))
+
+
+def _listed(text):
+    """[(version, upper_only)] for every 'major.minor.patch' in a Forge badge or the server files ('SPT 4.1.6',
+    '4.0.0 - 4.1.6'); `upper_only` marks a '<' or '<=' bound, which caps the range but is not its lower end.
+
+    A missing part counts as 0 ('SPT 5' is (5, 0, 0)); 'x' or '*' parts stand for "any" and count as very high
+    ('4.1.x' is (4, 1, 999999)), so a wildcard badge covers every patch. '<=' keeps the version; '<' is an exclusive
+    upper bound, so it becomes the highest version just below it ('<5.0.0' is (4, 999999, 999999)). A number longer
+    than 9 digits is not a version and is ignored.
+    """
+    found = []
+    for m in re.finditer(r"(<=?)?\s*(?<![\d.])(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?![\d.]*\d)", str(text or "")):
+        op, parts = m.group(1), m.groups()[1:]
+        if any(p and len(p) > 9 for p in parts):
+            continue
+        v = tuple(int(p) if p and p.isdigit() else (999999 if p else 0) for p in parts)
+        if op == "<":
+            if v[2] > 0:
+                v = (v[0], v[1], v[2] - 1)
+            elif v[1] > 0:
+                v = (v[0], v[1] - 1, 999999)
+            elif v[0] > 0:
+                v = (v[0] - 1, 999999, 999999)
+        found.append((v, bool(op)))
+    return found
+
+
+def spt_versions_in(text):
+    """Every 'major.minor.patch' version in a Forge badge or the server files, as int tuples (see `_listed`)."""
+    return [v for v, _ in _listed(text)]
+
+
+def spt_compatible(installed, target):
+    """Can a release listed for `target` ('SPT 4.1.6') be used on the installed SPT? True when we can't tell.
+
+    The Forge badge is the HIGHEST SPT version the release is listed as compatible with (a range shows its top end;
+    the lower versions are not on the badge). So a badge below the installed version is a sure "no" (nothing newer is
+    supported), and so is a badge whose lowest major is above the installed one. A badge at or above the installed
+    version is a "maybe" and is allowed; the exact check on the Forge narrows it later. Unknown or unreadable on
+    either side is "compatible": only block what we are sure about.
+    """
+    have, want = spt_versions_in(installed), _listed(target)
+    if not have or not want:
+        return True
+    lows = [v for v, upper_only in want if not upper_only]  # '<=5.0.0' only caps the range, it is not a lower end
+    return (not lows or min(lows)[0] <= have[0][0]) and have[0] <= max(v for v, _ in want)

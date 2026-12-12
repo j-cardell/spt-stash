@@ -28,6 +28,7 @@ from ...catalog.workers import DependencyFetcherThread, RSSFetcherThread
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
+from ...version import spt_compatible
 from ..dialogs import StageInstallDialog
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, TEXT, TEXT_MUTED, WARNING
 from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, _nav_pixmap
@@ -63,8 +64,7 @@ def setup_browse_tab(self):
     self.combo_sort.currentTextChanged.connect(self.filter_remote_mods)
     filter_layout.addWidget(self.combo_sort)
 
-    self.installed_spt_ver = detect_installed_spt_version()
-    self.chk_installed_version = QCheckBox(f"Filter for Installed ({self.installed_spt_ver})")
+    self.chk_installed_version = QCheckBox()
     self.chk_installed_version.setStyleSheet(f"font-weight: 600; color: {TEXT_MUTED};")
     self.chk_installed_version.setChecked(True)
     self.chk_installed_version.toggled.connect(self.filter_remote_mods)
@@ -152,7 +152,21 @@ def setup_browse_tab(self):
 
     layout.addWidget(splitter)
 
+    self.set_installed_spt_ver(detect_installed_spt_version())
     self.fetch_remote_mods(force_refresh=False)
+
+
+def set_installed_spt_ver(self, ver, refresh=True):
+    """Remember the installed SPT version (None = unreadable) and relabel the Browse filter.
+
+    The Installed tab's update badges follow it; pass refresh=False when the caller reloads that tab right after."""
+    self.installed_spt_ver = ver
+    self.chk_installed_version.setText(f"Filter for Installed ({ver})" if ver else "Filter for Installed")
+    self.chk_installed_version.setToolTip("Hides mods that are not listed for your SPT version")
+    if hasattr(self, "remote_mods"):
+        self.filter_remote_mods()
+    if refresh and getattr(self, "all_installed_mods", None) and hasattr(self, "refresh_update_badges"):
+        self.refresh_update_badges()  # which updates fit depends on the version
 
 
 def fetch_remote_mods(self, force_refresh=False):
@@ -214,12 +228,12 @@ def filter_remote_mods(self):
     cat = self.combo_category.currentText()
     sort_mode = self.combo_sort.currentText() if hasattr(self, "combo_sort") else "Sort: Newest"
     only_compatible = self.chk_installed_version.isChecked() if hasattr(self, "chk_installed_version") else False
-    installed_ver = getattr(self, "installed_spt_ver", "SPT 4.1.3")
+    installed_ver = getattr(self, "installed_spt_ver", None)
 
     filtered = []
     for mod in self.remote_mods:
         mod_spt = mod.get("spt_version", "")
-        if only_compatible and mod_spt and mod_spt != installed_ver:
+        if only_compatible and not spt_compatible(installed_ver, mod_spt):
             continue
         if cat != "All Categories" and mod["category"] != cat:
             continue
@@ -241,11 +255,14 @@ def filter_remote_mods(self):
 
     # Reset detail pane to empty state when filter changes selection.
     self.list_remote.clearSelection()
+    title, line = "No mod selected", "Select a mod from the list to view details, dependencies, and install options."
+    if only_compatible and installed_ver and self.remote_mods and not filtered and not query and cat == "All Categories":
+        title, line = "Nothing to show", f'No mods are listed for {html.escape(installed_ver)} yet. Untick "Filter for Installed" to see everything.'
     self.web_detail.setHtml(f"""
         <div style='color:{TEXT_MUTED}; text-align:center; padding:48px 24px; font-size:14px;'>
             <div style='font-size:28px; margin-bottom:12px;'></div>
-            <div style='color:{TEXT}; font-weight:600; margin-bottom:8px;'>No mod selected</div>
-            <div>Select a mod from the list to view details, dependencies, and install options.</div>
+            <div style='color:{TEXT}; font-weight:600; margin-bottom:8px;'>{title}</div>
+            <div>{line}</div>
         </div>
     """)
 
@@ -431,6 +448,16 @@ def start_mod_download(self):
         QMessageBox.information(self, "Mod Enabled", f"<b>{mod['title']}</b> is now enabled in your game!")
         return
 
+    consented = not spt_compatible(getattr(self, "installed_spt_ver", None), mod.get("spt_version"))
+    deps_now = [d["title"] for d in mod.get("dependencies") or [] if d.get("status") != "ENABLED" and not d.get("installed")]
+    also = (
+        "<br><br>Its dependencies will not be checked against your SPT version either"
+        + (f" ({html.escape(', '.join(deps_now))})" if deps_now else "")
+        + "."
+    )
+    if consented and not _ask_other_spt(self, mod["title"], mod.get("spt_version"), "Install anyway?" + also):
+        return  # the answer covers this mod's dependencies too
+
     if "dependencies" not in mod or mod["dependencies"] is None or not mod["dependencies"]:
         self.btn_download_mod.setEnabled(False)
         self.btn_download_mod.setText("Checking dependencies...")
@@ -484,6 +511,16 @@ def start_mod_download(self):
             self.btn_download_mod.setText("Install")
             return
         if reply == QMessageBox.Yes:
+            if not consented:  # a dependency not listed for this SPT: ask, instead of leaving the mod half-working
+                for d in missing_deps:
+                    want = _spt_mismatch(self, d)
+                    if want and not _ask_other_spt(self, d["title"], want, "Install it anyway?"):
+                        self.btn_download_mod.setEnabled(True)
+                        self.btn_download_mod.setText("Install")
+                        QMessageBox.information(
+                            self, "Not Installed", f"Nothing was installed: you did not want {d['title']}, which {mod['title']} needs."
+                        )
+                        return
             self.start_dependency_queue_download(missing_deps, mod)
             return
 
@@ -526,7 +563,7 @@ def start_dependency_queue_download(self, missing_deps, target_mod):
                     "link": dep["link"],
                     "download_url": dep["link"].replace("/mod/", "/mod/download/"),
                     "version": "latest",
-                    "spt_version": getattr(self, "installed_spt_ver", "SPT 4.1.3"),
+                    "spt_version": "",
                 }
             )
 
@@ -562,6 +599,11 @@ def process_next_dependency_in_queue(self):
         return
 
     dep_mod = self.dep_queue.pop(0)
+    want = None if getattr(self, "target_mod_after_deps", None) else _spt_mismatch(self, dep_mod)  # a manual install asked already
+    if want:
+        self.hide_download_progress()
+        _queue_item_failed(self, dep_mod, f"listed for {want}, you have {self.installed_spt_ver}")
+        return
     dl_url = dep_mod.get("download_url") or dep_mod.get("link")
 
     self.btn_download_mod.setEnabled(False)
@@ -574,6 +616,32 @@ def process_next_dependency_in_queue(self):
     )
     self.dep_downloader.finished.connect(lambda ok, msg, path: self.on_dependency_downloaded(ok, msg, path, dep_mod))
     self.dep_downloader.start()
+
+
+def _spt_mismatch(self, item):
+    """The SPT version a queued item is listed for when that does not fit the installed one, or None when it fits."""
+    by_link = [m for m in self.remote_mods if item.get("link") and m.get("link") == item["link"]]
+    # An item with a link is that mod, so a different mod that shares its title is never used; without a link the
+    # title is a guess, and the same title on several mods means we can't tell.
+    by_title = [] if item.get("link") else [m for m in self.remote_mods if m["title"] == item["title"]]
+    found = by_link[:1] or by_title
+    if len(found) > 1:
+        return None
+    want = (found[0] if found else item).get("spt_version")
+    return None if spt_compatible(getattr(self, "installed_spt_ver", None), want) else want
+
+
+def _ask_other_spt(self, title, want, question):
+    """'<mod> is listed for SPT X, you have SPT Y. <question>' (default No). True when the user says Yes."""
+    reply = QMessageBox.question(
+        self,
+        "Different SPT Version",
+        f"<b>{html.escape(title)}</b> is listed for {html.escape(str(want))}, "
+        f"you have {html.escape(str(self.installed_spt_ver))}.<br><br>{question}",
+        QMessageBox.Yes | QMessageBox.No,
+        QMessageBox.No,
+    )
+    return reply == QMessageBox.Yes
 
 
 def _queue_item_failed(self, dep_mod, message):

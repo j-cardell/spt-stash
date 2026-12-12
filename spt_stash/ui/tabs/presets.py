@@ -162,7 +162,8 @@ def load_presets_list(self):
     for pr in presets:
         item = QListWidgetItem()
         mod_cnt = len(pr.get("mods", []))
-        item.setText(f"{pr.get('name', 'Preset')}\n{mod_cnt} mods · {pr.get('spt_version', 'SPT 4.1.3')}")
+        spt = f" · {pr['spt_version']}" if pr.get("spt_version") else ""
+        item.setText(f"{pr.get('name', 'Preset')}\n{mod_cnt} mods{spt}")
         item.setData(Qt.UserRole, pr)
         self.list_presets.addItem(item)
 
@@ -207,7 +208,7 @@ def on_preset_selected(self):
 
     name = html.escape(preset.get("name", "Preset"))
     desc = html.escape(preset.get("description", "No description provided."))
-    ver = html.escape(preset.get("spt_version", getattr(self, "installed_spt_ver", "SPT 4.1.3")))
+    ver = html.escape(preset.get("spt_version") or "SPT version unknown")
     created = html.escape(preset.get("created_at", ""))
     mods = preset.get("mods", [])
 
@@ -357,7 +358,7 @@ def create_preset_from_stash(self):
         QMessageBox.warning(self, "No Active Mods", "No currently enabled mods were found in your Stash.")
         return
 
-    dialog = SavePresetDialog(len(active_mods), getattr(self, "installed_spt_ver", "SPT 4.1.3"), self)
+    dialog = SavePresetDialog(len(active_mods), getattr(self, "installed_spt_ver", None), self)
     if dialog.exec() == QDialog.Accepted:
         preset_name, desc = dialog.get_data()
         safe_name = re.sub(r'[\/*?:"<>|]', "", preset_name).strip()
@@ -367,7 +368,7 @@ def create_preset_from_stash(self):
         preset_data = {
             "name": preset_name,
             "description": desc,
-            "spt_version": getattr(self, "installed_spt_ver", "SPT 4.1.3"),
+            "spt_version": getattr(self, "installed_spt_ver", None) or "",
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "mods": active_mods,
         }
@@ -440,14 +441,24 @@ def apply_selected_preset(self):
                 if matched and matched.get("download_url"):
                     download_queue.append(matched)
 
+            fits = [q for q in download_queue if not self._spt_mismatch(q)]
+            skipped = len(download_queue) - len(fits)
+            note = f"<br>{skipped} more are not listed for your SPT version and will be skipped." if skipped else ""
             if download_queue:
-                self.start_dependency_queue_download(download_queue, None)
+                if fits:
+                    self.start_dependency_queue_download(download_queue, None)  # the skipped ones are named in its summary
+                    QMessageBox.information(
+                        self,
+                        "Downloading Missing Mods",
+                        f"Initiated download of <b>{len(fits)} missing mod(s)</b>.{note}<br>Please wait for downloads to complete and then apply the preset again.",
+                    )
+                    return
                 QMessageBox.information(
                     self,
-                    "Downloading Missing Mods",
-                    f"Initiated download of <b>{len(download_queue)} missing mod(s)</b>.<br>Please wait for downloads to complete and then apply the preset again.",
+                    "Nothing to Download",
+                    "None of the missing mods are listed for your SPT version, so none will be downloaded. "
+                    "The preset is applied with the mods you have.",
                 )
-                return
 
     for live_dir in (paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR):
         if live_dir.is_dir():
@@ -613,7 +624,7 @@ def export_stash_manifest(self):
         html_out = generate_html_stash_manifest(
             {
                 "name": "SPT Stash — Installed Mods Manifest",
-                "spt_version": getattr(self, "installed_spt_ver", "SPT 4.1.3"),
+                "spt_version": getattr(self, "installed_spt_ver", None) or "",
                 "total_packages": len(active_mods),
                 "total_files": sum(
                     len(m.get("client_items", [])) + len(m.get("server_items", []))

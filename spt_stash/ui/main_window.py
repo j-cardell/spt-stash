@@ -506,7 +506,7 @@ class SPTModManagerWindow(QMainWindow):
             apply_spt_root(spt_root, cfg.get("staged_dir"))
             ensure_dirs()
 
-            self.installed_spt_ver = detect_installed_spt_version()
+            self.set_installed_spt_ver(detect_installed_spt_version(spt_root), refresh=False)  # the reload below redoes it
             self.load_installed_mods()
             self.toast.success("Settings saved and applied!")
 
@@ -588,12 +588,14 @@ class SPTModManagerWindow(QMainWindow):
     fetch_remote_mods = browse_tab.fetch_remote_mods
     on_remote_mods_fetched = browse_tab.on_remote_mods_fetched
     filter_remote_mods = browse_tab.filter_remote_mods
+    set_installed_spt_ver = browse_tab.set_installed_spt_ver
     render_mod_detail_html = browse_tab.render_mod_detail_html
     on_remote_mod_selected = browse_tab.on_remote_mod_selected
     on_dependencies_fetched = browse_tab.on_dependencies_fetched
     start_mod_download = browse_tab.start_mod_download
     execute_single_mod_download = browse_tab.execute_single_mod_download
     start_dependency_queue_download = browse_tab.start_dependency_queue_download
+    _spt_mismatch = browse_tab._spt_mismatch
     process_next_dependency_in_queue = browse_tab.process_next_dependency_in_queue
     on_dependency_downloaded = browse_tab.on_dependency_downloaded
     on_dependency_installed = browse_tab.on_dependency_installed

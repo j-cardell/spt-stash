@@ -75,7 +75,10 @@ FIKA = entry(3000, "project-fika", "Project Fika", "1.0.0")
 FIKAS = entry(3001, "project-fika-server", "Project Fika - Server", "1.0.0")
 PLUGINS = [entry(9000 + i, f"test-plugin-{i:02d}", f"Test Plugin {i:02d}", "2.0.0" if i >= 10 else "1.0.0") for i in range(1, 13)]
 FILLER = [entry(5000 + i, f"filler-{i}", f"Filler Mod {i:02d}", "1.0.0", "SPT 4.1.3" if i % 2 else "SPT 4.1.6") for i in range(60)]
-CATALOG = [SAIN, TACT, EPIC, PREF, DYN, COMMON, BIGB, WAYP, FIKA, FIKAS, *PLUGINS, *FILLER]
+V5ONLY = entry(7001, "five-only", "Five Only Mod", "1.0.0", "SPT 5.0.0")
+FITS = entry(7002, "fits-fine", "Fits Fine Mod", "1.0.0", "SPT 4.1.6")
+OLDONLY = entry(7003, "old-only", "Old Only Mod", "1.0.0", "SPT 4.1.5")  # listed up to 4.1.5: not for a 4.1.6 install
+CATALOG = [V5ONLY, FITS, OLDONLY, SAIN, TACT, EPIC, PREF, DYN, COMMON, BIGB, WAYP, FIKA, FIKAS, *PLUGINS, *FILLER]
 
 
 def build_fixtures():
@@ -186,6 +189,8 @@ def static_box(kind):
     def fn(parent, title, text, *a, **k):
         DIALOGS.append({"title": title, "text": plain(text), "raw": text, "buttons": [kind]})
         if kind == "question":
+            if ANSWER.get("seq"):  # one answer per question, in order
+                return ANSWER["seq"].pop(0)
             return ANSWER["question"] or QMessageBox.Yes
         return QMessageBox.Ok
 
@@ -573,6 +578,18 @@ ok = wait_for(lambda: w.list_remote.count() > 80, 30)
 all_n = w.list_remote.count()
 check("catalog list populated", ok, all_n)
 w.chk_installed_version.setChecked(True)
+pump(0.5)
+w.set_installed_spt_ver("SPT 4.1.6")
+w.chk_installed_version.setChecked(False)
+w.chk_installed_version.setChecked(True)
+pump(0.5)
+shown = [w.list_remote.item(i).data(Qt.UserRole)["title"] for i in range(w.list_remote.count())]
+check("the filter keeps a mod listed for 4.1.6 on a 4.1.6 install, and drops a 5.0.0-only and a 4.1.5-only one", "Fits Fine Mod" in shown and "Five Only Mod" not in shown and "Old Only Mod" not in shown, shown[:5])
+w.set_installed_spt_ver("SPT 4.1.3")  # an older 4.1 install still sees a release listed for 4.1.6 (a maybe)
+pump(0.5)
+shown3 = [w.list_remote.item(i).data(Qt.UserRole)["title"] for i in range(w.list_remote.count())]
+check("a 4.1.3 install still lists a mod badged 4.1.6 (not exact string equality)", "Fits Fine Mod" in shown3 and "Five Only Mod" not in shown3, shown3[:5])
+w.set_installed_spt_ver("SPT 4.1.6")
 pump(0.5)
 check("'filter for installed SPT version' narrows the list", 0 < w.list_remote.count() < all_n, (w.list_remote.count(), all_n))
 w.chk_installed_version.setChecked(False)
@@ -1104,6 +1121,14 @@ def archive_for(url):
         elif "/9012/" in url:  # a single bare .exe with no version inside it at all
             ver = url.rstrip("/").rsplit("/", 1)[-1]
             zf.writestr("BepInEx/plugins/TestTool12.exe", b"MZ tool " + ver.encode())
+        elif "/7102/" in url:
+            zf.writestr("BepInEx/plugins/FitsUpdateMod/FitsUpdateMod.dll", plugin_dll("com.test.fitsupdatemod", "Fits Update Mod", "2.0.0"))
+        elif "/7101/" in url:
+            zf.writestr("BepInEx/plugins/FiveUpdateMod.dll", plugin_dll("com.test.fiveupdate", "Five Update Mod", "2.0.0"))
+        elif "/7002/" in url:
+            zf.writestr("BepInEx/plugins/FitsFine.dll", plugin_dll("com.test.fits", "Fits Fine Mod", "1.0.0"))
+        elif "/7001/" in url:
+            zf.writestr("BepInEx/plugins/FiveOnly.dll", plugin_dll("com.test.five", "Five Only Mod", "1.0.0"))
         elif "/3001/" in url:
             zf.writestr("SPT_Runtime/user/mods/Project-Fika-Server/FikaServer.dll", b"MZ fika server")
         else:
@@ -1299,6 +1324,252 @@ pump(0.5)
 check("deleting removes the staged files", not list((SPT / ".staged").rglob("FikaServer.dll")), list((SPT / ".staged").rglob("*")))
 check("deleting removes the link from the game folder", not any((SPT / "SPT_Runtime/user/mods").glob("*Fika*")), list((SPT / "SPT_Runtime/user/mods").glob("*")))
 check("and it leaves the Installed table", not any("Fika" in m["name"] for m in w.all_installed_mods), [m["name"] for m in w.all_installed_mods])
+ANSWER["question"] = None
+
+# ================================================================================================
+section("19. SPT version guard: detection, Settings refresh, updates, Browse install, queue")
+from spt_stash.system.hardware import detect_installed_spt_version  # noqa: E402
+from spt_stash.ui.tabs import browse as browse_tab  # noqa: E402
+
+reset_sandbox()
+paths.ensure_dirs()
+core_dll = SPT / "SPT_Runtime/SPTarkov.Server.Core.dll"
+core_dll.write_bytes(b"\x0010.0.14.42308\x00" + b"4.1.6\x004.1.6-RELEASE+731d7a2.20260918\x00")
+check("detection reads the build string, not the other version-like text", detect_installed_spt_version(SPT) == "SPT 4.1.6", detect_installed_spt_version(SPT))
+
+
+class _SettingsOk:  # Settings saved with the same folder; only what is in the game folder changed
+    def __init__(self, *a, **k):
+        pass
+
+    def exec(self):
+        return QDialog.Accepted
+
+
+mw.SettingsDialog = _SettingsOk
+probe = SPT / ".staged/client/ProbeMod"
+probe.mkdir(parents=True, exist_ok=True)
+(probe / "ProbeMod.dll").write_bytes(plugin_dll("com.probe.mod", "Probe Mod", "1.0.0"))
+(SPT / "BepInEx/plugins/ProbeMod").symlink_to(probe) if not (SPT / "BepInEx/plugins/ProbeMod").is_symlink() else None
+w.load_installed_mods()  # so there is something for the version change to refresh
+_refreshes, _orig_refresh = [], w.refresh_update_badges
+w.refresh_update_badges = lambda *a, **k: (_refreshes.append(1), _orig_refresh(*a, **k))[1]
+w.open_settings_dialog()
+pump(0.5)
+w.refresh_update_badges = _orig_refresh
+check("Settings applied: the installed tab is not refreshed twice (the reload does it)", w.all_installed_mods and not _refreshes, (len(w.all_installed_mods), _refreshes))
+check("Settings applied: the installed version and the Browse label follow the game folder", w.installed_spt_ver == "SPT 4.1.6" and w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)" and "not listed for your SPT" in w.chk_installed_version.toolTip(), (w.installed_spt_ver, w.chk_installed_version.text()))
+core_dll.write_bytes(b"5.0.0-RELEASE+abcdef1.2027\x00")
+w.open_settings_dialog()
+pump(0.5)
+check("after the user moves to a v5 install it reads 5.0.0 everywhere", w.installed_spt_ver == "SPT 5.0.0" and w.chk_installed_version.text() == "Filter for Installed (SPT 5.0.0)", (w.installed_spt_ver, w.chk_installed_version.text()))
+core_dll.write_bytes(b"nothing useful 10.0.14.42308\x00")
+w.open_settings_dialog()
+pump(0.5)
+check("an unreadable version is unknown (None), not a made-up default", w.installed_spt_ver is None and w.chk_installed_version.text() == "Filter for Installed", (w.installed_spt_ver, w.chk_installed_version.text()))
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+w.open_settings_dialog()
+pump(0.5)
+check("back on 4.1.6", w.installed_spt_ver == "SPT 4.1.6", w.installed_spt_ver)
+
+# updates: a release for another SPT is not offered, and Update All does not download it
+V5U = dict(entry(7101, "five-update", "Five Update Mod", "2.0.0", "SPT 5.0.0"))
+FITU = dict(entry(7102, "fits-update", "Fits Update Mod", "2.0.0", "SPT 4.1.6"))
+for e_ in (V5U, FITU):
+    d_ = SPT / ".staged/client" / e_["title"].replace(" ", "")
+    d_.mkdir(parents=True)
+    (d_ / f"{d_.name}.dll").write_bytes(plugin_dll("com.test." + d_.name.lower(), e_["title"], "1.0.0"))
+    from spt_stash.staging.metadata import save_mod_meta  # noqa: E402
+
+    save_mod_meta(d_, {"title": e_["title"], "version": "1.0.0", "link": e_["link"], "track_updates": True})
+    (SPT / "BepInEx/plugins" / d_.name).symlink_to(d_)
+w.remote_mods = [V5U, FITU] + list(CATALOG)
+json.dump([V5U, FITU] + CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+w.load_installed_mods()
+pump(0.5)
+w.refresh_update_badges()
+check("the 4.1.6 release is offered, the 5.0.0 one is not", list(w.update_info) == ["Fits Update Mod"], list(w.update_info))
+check("the skipped mod is counted separately", w.update_summary["needs_other_spt"] == ["Five Update Mod"], w.update_summary)
+DIALOGS.clear()
+n_toast = []
+w.toast.info = lambda m, *a, **k: n_toast.append(m)
+w.check_installed_mod_updates()
+check("Check Updates names the skipped mod and says it can be installed by hand", n_toast and "Five Update Mod" in n_toast[-1] and "not listed for your SPT" in n_toast[-1] and "Browse" in n_toast[-1], n_toast)
+check("the Updates chip tooltip names it too", "Five Update Mod" in w.chip_updates.toolTip() and "Browse" in w.chip_updates.toolTip(), w.chip_updates.toolTip())
+w.set_installed_spt_ver("SPT 4.1.3")  # an older 4.1 install is still offered a release badged 4.1.6
+w.refresh_update_badges()
+check("a 4.1.3 install is still offered the release badged 4.1.6", list(w.update_info) == ["Fits Update Mod"], list(w.update_info))
+w.set_installed_spt_ver("SPT 4.1.6")
+w.refresh_update_badges()
+w.set_installed_spt_ver("SPT 5.0.0")  # no refresh call: setting the version alone must bring the chip and badges in line
+check("setting the version refreshes the update badges and chip at once", list(w.update_info) == ["Five Update Mod"] and w.chip_updates.text().strip() == "Updates 1", (list(w.update_info), w.chip_updates.text()))
+w.set_installed_spt_ver("SPT 4.1.6")
+check("and back again", list(w.update_info) == ["Fits Update Mod"], list(w.update_info))
+check("the Updates chip counts only the offered one", w.chip_updates.text().strip() == "Updates 1", w.chip_updates.text())
+FETCHED.clear()
+w.update_all_mods()
+pump(6)
+check("Update All downloaded the fitting one and never touched the 5.0.0 one", any("/7102/" in u for u in FETCHED), FETCHED)
+check("Update All did not request the 5.0.0 release", not any("/7101/" in u for u in FETCHED), FETCHED)
+
+# Browse: a manual install whose target does not fit asks first (default No), and can be overridden
+class _StageNo:
+    def __init__(self, *a, **k):
+        pass
+
+    def exec(self):
+        return QDialog.Rejected
+
+
+browse_tab.StageInstallDialog = _StageNo
+browse_tab.fetch_mod_dependencies_sync = lambda m: []
+go(2)
+w.current_selected_remote_mod = dict(V5ONLY)
+FETCHED.clear()
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.No
+w.start_mod_download()
+pump(1)
+ask = next((d for d in DIALOGS if "SPT" in d["title"]), None)
+check("it asked, naming the mod and both versions", ask and "Five Only Mod" in ask["text"] and "SPT 5.0.0" in ask["text"] and "SPT 4.1.6" in ask["text"] and "Install anyway?" in ask["text"] and "will not be checked against your SPT version either" in ask["text"], ask)
+check("answering No downloads nothing", not FETCHED, FETCHED)
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.Yes
+w.start_mod_download()
+wait_for(lambda: any("/7001/" in u for u in FETCHED), 20)
+pump(1)
+check("answering Yes goes ahead and downloads it", any("/7001/" in u for u in FETCHED), FETCHED)
+DIALOGS.clear()
+FETCHED.clear()
+w.current_selected_remote_mod = dict(FITS)
+w.start_mod_download()
+wait_for(lambda: any("/7002/" in u for u in FETCHED), 20)
+pump(1)
+check("a fitting mod installs without that question", any("/7002/" in u for u in FETCHED) and not any("Different SPT" in d["title"] for d in DIALOGS), (FETCHED, [d["title"] for d in DIALOGS]))
+
+# consent: a mod that fits but needs a dependency not listed for this SPT asks a second question (No stops, Yes goes on)
+w.remote_mods = [V5U] + list(CATALOG)
+dep_v5 = {"title": V5ONLY["title"], "link": V5ONLY["link"], "status": "MISSING", "installed": False}
+
+
+def asked(text):
+    return [d for d in DIALOGS if text in d["text"]]
+
+
+w.current_selected_remote_mod = dict(FITS, dependencies=[dict(dep_v5)])
+FETCHED.clear()
+DIALOGS.clear()
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.No]  # install the dependencies, then: install the 5.0.0 one anyway? No
+w.start_mod_download()
+pump(1)
+q = asked("Install it anyway?")
+check("the dependency not listed for this SPT gets its own question", len(q) == 1 and "Five Only Mod" in q[0]["text"] and "is listed for SPT 5.0.0, you have SPT 4.1.6" in q[0]["text"], [d["text"] for d in DIALOGS])
+check("answering No installs nothing and says so", not FETCHED and asked("Nothing was installed") and w.btn_download_mod.isEnabled(), (FETCHED, [d["text"] for d in DIALOGS]))
+FETCHED.clear()
+DIALOGS.clear()
+w.current_selected_remote_mod = dict(FITS, dependencies=[dict(dep_v5)])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]
+w.start_mod_download()
+wait_for(lambda: any("/7002/" in u for u in FETCHED), 30)
+check("answering Yes installs the dependency and then the mod", any("/7001/" in u for u in FETCHED) and any("/7002/" in u for u in FETCHED), FETCHED)
+pump(2)
+reset_sandbox()  # the dependency above really installed; start clean
+paths.ensure_dirs()
+w.load_installed_mods()
+FETCHED.clear()
+DIALOGS.clear()
+dep_v5b = {"title": V5U["title"], "link": V5U["link"], "status": "MISSING", "installed": False}
+w.current_selected_remote_mod = dict(V5ONLY, dependencies=[dep_v5b])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]  # install the 5.0.0 mod anyway; install its dependencies
+w.start_mod_download()
+wait_for(lambda: any("/7001/" in u for u in FETCHED), 30)
+q1 = next((d for d in DIALOGS if "Install anyway?" in d["text"]), None)
+check("the Install anyway question says dependencies are not version-checked either, and names them", q1 and "will not be checked against your SPT version either" in q1["text"] and "Five Update Mod" in q1["text"], q1)
+check("consent to a mod not listed for this SPT carries to its dependencies (no second question, no stop)", any("/7101/" in u for u in FETCHED) and any("/7001/" in u for u in FETCHED) and not asked("Install it anyway?") and not any("Not Installed" in d["title"] or "Dependency Not" in d["title"] for d in DIALOGS), (FETCHED, [d["text"][:80] for d in DIALOGS]))
+pump(2)
+ANSWER["seq"] = []
+ANSWER["question"] = None
+
+# the automatic queue: the incompatible one is not downloaded, goes to the summary, the rest installs
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+w.set_installed_spt_ver("SPT 4.1.6")
+w.remote_mods = list(CATALOG)
+w.load_installed_mods()
+FETCHED.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([V5ONLY, FITS], None)
+summary = wait_for(lambda: any("did not install" in d["title"] for d in DIALOGS), 30)
+pump(0.5)
+txt = next((d["text"] for d in DIALOGS if "did not install" in d["title"]), "")
+check("the queue ended with a summary", summary, [d["title"] for d in DIALOGS])
+check("the summary names the skipped mod and why", "Five Only Mod" in txt and "listed for SPT 5.0.0" in txt and "SPT 4.1.6" in txt and "1 of 2 installed" in txt, txt)
+check("the incompatible one was never downloaded", not any("/7001/" in u for u in FETCHED), FETCHED)
+check("the compatible one installed", (SPT / ".staged/client/FitsFine.dll").is_file(), [p.name for p in (SPT / ".staged/client").glob("*")])
+# unknown installed version lets everything through
+w.set_installed_spt_ver(None)
+FETCHED.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([V5ONLY], None)
+wait_for(lambda: any("/7001/" in u for u in FETCHED), 20)
+check("with an unknown installed version nothing is blocked", any("/7001/" in u for u in FETCHED) and not any("did not install" in d["title"] and "needs" in d["text"] for d in DIALOGS), (FETCHED, DIALOGS[-2:]))
+pump(3)
+w.set_installed_spt_ver("SPT 4.1.6")
+
+# Browse empty state: only when the version filter is the reason nothing is listed
+go(2)
+w.remote_mods = list(CATALOG)
+w.chk_installed_version.setChecked(True)
+w.set_installed_spt_ver("SPT 9.0.0")
+empty = plain(w.web_detail.toPlainText())
+check("an empty list because of the version filter says so", w.list_remote.count() == 0 and 'No mods are listed for SPT 9.0.0 yet. Untick "Filter for Installed"' in empty, (w.list_remote.count(), empty))
+w.browse_search.setText("zzz-no-such-mod")
+check("an empty list because of a search does not blame the version", "No mods are listed" not in plain(w.web_detail.toPlainText()), plain(w.web_detail.toPlainText()))
+w.browse_search.setText("")
+w.chk_installed_version.setChecked(False)
+check("nor does an unfiltered list", "No mods are listed" not in plain(w.web_detail.toPlainText()) and w.list_remote.count() > 0, plain(w.web_detail.toPlainText()))
+w.chk_installed_version.setChecked(True)
+w.set_installed_spt_ver("SPT 4.1.6")
+
+# the same title on two catalog entries: no link match means unknown, not blocked; an exact link always decides
+DUP_A, DUP_B = entry(7201, "dup-a", "Twin Mod", "1.0.0", "SPT 5.0.0"), entry(7202, "dup-b", "Twin Mod", "1.0.0", "SPT 4.1.6")
+w.remote_mods = [DUP_A, DUP_B]
+check("two catalog mods with one title and no link: not blocked", browse_tab._spt_mismatch(w, {"title": "Twin Mod"}) is None)
+check("an exact link match decides, even among same-title mods", browse_tab._spt_mismatch(w, {"title": "Twin Mod", "link": DUP_A["link"]}) == "SPT 5.0.0" and browse_tab._spt_mismatch(w, {"title": "Twin Mod", "link": DUP_B["link"]}) is None)
+w.remote_mods = [DUP_A]
+other_mod = {"title": "Twin Mod", "link": "https://sp-mod.com/mod/9999/another-twin", "spt_version": "SPT 4.1.6"}
+check("an item with its own link is never matched by title to a different mod", browse_tab._spt_mismatch(w, other_mod) is None, browse_tab._spt_mismatch(w, other_mod))
+w.remote_mods = list(CATALOG)
+
+# Presets apply: it says how many will download and how many are skipped as not listed for this SPT
+import spt_stash.ui.tabs.presets as presets_tab2  # noqa: E402
+
+presets_tab2.find_best_catalog_match_global = lambda t: next((m for m in CATALOG if m["title"] == t), None)
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+ANSWER["question"] = QMessageBox.Yes
+FETCHED.clear()
+DIALOGS.clear()
+w.current_selected_preset = {"name": "Mixed", "mods": [{"name": "Five Only Mod", "title": "Five Only Mod", "type": "Mod"}, {"name": "Fits Fine Mod", "title": "Fits Fine Mod", "type": "Mod"}]}
+w.apply_selected_preset()
+pump(1)
+info = next((d for d in DIALOGS if d["title"] == "Downloading Missing Mods"), None)
+check("preset apply counts only what will download and says how many are skipped", info and "download of 1 missing mod(s)" in info["text"] and "1 more are not listed for your SPT version" in info["text"], [d["text"][:100] for d in DIALOGS])
+wait_for(lambda: any("/7002/" in u for u in FETCHED), 30)
+check("the fitting one downloads, the other never does", any("/7002/" in u for u in FETCHED) and not any("/7001/" in u for u in FETCHED), FETCHED)
+pump(4)
+FETCHED.clear()
+DIALOGS.clear()
+w.current_selected_preset = {"name": "Only5", "mods": [{"name": "Five Only Mod", "title": "Five Only Mod", "type": "Mod"}]}
+_orig_success, applied_toast = w.toast.success, []
+w.toast.success = lambda m, *a, **k: applied_toast.append(m)
+w.apply_selected_preset()
+pump(1)
+w.toast.success = _orig_success
+check("when none fit the preset is still applied with what is installed (not stuck asking again)", any("Applied preset 'Only5'" in t for t in applied_toast), applied_toast)
+check("when none fit it does not claim any download", not any("Initiated" in d["text"] for d in DIALOGS) and any("None of the missing mods are listed for your SPT version" in d["text"] for d in DIALOGS) and not FETCHED, ([d["text"][:100] for d in DIALOGS], FETCHED))
 ANSWER["question"] = None
 
 # ================================================================================================

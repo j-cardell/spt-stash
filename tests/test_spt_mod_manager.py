@@ -583,6 +583,52 @@ class TestSPTModManagerCore(unittest.TestCase):
                 t.requestInterruption()
                 self.assertTrue(t.wait(3000), "the thread must finish when asked, not be killed")
 
+    def test_spt_compatibility(self):
+        ok = version.spt_compatible
+        # (installed SPT, the Forge badge, allowed?) The badge is the HIGHEST version the release is listed for.
+        cases = [
+            ("SPT 4.1.6", "SPT 4.1.6", True),
+            ("SPT 4.1.6", "SPT 4.1.5", False),  # nothing newer than 4.1.5 is supported: a sure no
+            ("SPT 4.1.6", "SPT 4.1.3", False),
+            ("SPT 4.1.3", "SPT 4.1.6", True),  # a maybe: the Forge check decides later
+            ("SPT 4.1.6", "SPT 5.0.0", False),  # lowest major above the installed one
+            ("SPT 5.0.1", "SPT 4.1.6", False),
+            ("SPT 5.0.1", "SPT 5.0.1", True),
+            ("SPT 5.0.1", "SPT 5", False),  # a bare major is read as 5.0.0
+            ("SPT 4.1.6", "SPT 4.1.x", True),  # a wildcard covers every patch
+            ("SPT 4.1.6", "4.0.0 - 4.1.6", True),
+            ("SPT 4.1.6", "4.0.0 - 4.1.5", False),
+            ("SPT 5.0.1", "SPT 4.0.0 - 5.0.0", False),  # highest end 5.0.0 is below 5.0.1
+            ("SPT 4.1.6", "4.2.0 - 5.0.0", True),  # a maybe
+            ("SPT 4.1.6", "SPT 4.2.0", True),
+            ("SPT 6.0.0", "4.2.0 - 5.0.0", False),
+            ("SPT 4.1.6", "", True),  # unknown on either side is never a reason to block
+            ("", "SPT 5.0.0", True),
+            (None, None, True),
+            ("SPT 4.1.6", ">=4.1.0 <5", True),  # '<' is an exclusive upper bound
+            ("SPT 5.0.1", ">=4.1.0 <5", False),
+            ("SPT 4.1.6", "<5.0.0", True),
+            ("SPT 4.1.6", "<4.1.6", False),
+            ("SPT 4.1.6", "<=4.1.6", True),
+            ("SPT 4.1.5", "<4.1.6", True),
+            ("SPT 4.1.6", "<=5.0.0", True),  # '<=' only caps the range; it is not a lower end
+            ("SPT 4.1.6", "<=4.1.5", False),
+            ("SPT 4.1.6", ">=4.1.0 <=5.0.0", True),
+            ("SPT 5.0.1", ">=4.1.0 <=5.0.0", False),
+            ("SPT 4.1.6", ">=5.0.0 <=5.1.0", False),
+        ]
+        for installed, target, want in cases:
+            with self.subTest(installed=installed, target=target):
+                self.assertEqual(ok(installed, target), want)
+        self.assertEqual(version.spt_versions_in("SPT 4.1.6"), [(4, 1, 6)])
+        self.assertEqual(version.spt_versions_in("<5.0.0"), [(4, 999999, 999999)])
+        self.assertEqual(version.spt_versions_in("<4.2.0"), [(4, 1, 999999)])
+        self.assertEqual(version.spt_versions_in("<4.1.6"), [(4, 1, 5)])
+        self.assertEqual(version.spt_versions_in("<=4.1.6"), [(4, 1, 6)])
+        self.assertEqual(version.spt_versions_in("9" * 5000 + ".1.1"), [])  # an absurd number is no version, and no crash
+        self.assertEqual(version.spt_versions_in("SPT 4.1.6 " + "9" * 12 + ".1.1"), [(4, 1, 6)])
+        self.assertEqual(version.spt_versions_in("1.2.3.4"), [])  # a four-part number is not an SPT version
+
     def test_human_size(self):
         from spt_stash.ui.format import human_size
 
@@ -790,6 +836,58 @@ class TestSPTModManagerCore(unittest.TestCase):
                 # a newer release than the one skipped brings the badge back
                 cache.write_text(json.dumps([e(3, "c", "Gamma Mod", "3.1.0")]))
                 self.assertEqual(list(find_mod_updates(mods[2:3])["updates"]), ["Gamma Mod"])
+
+    def test_detect_installed_spt_version(self):
+        from spt_stash.system.hardware import detect_installed_spt_version
+
+        def detect(blob):
+            with tempfile.TemporaryDirectory() as d:
+                dll = Path(d) / "SPT_Runtime" / "SPTarkov.Server.Core.dll"
+                dll.parent.mkdir()
+                dll.write_bytes(blob)
+                return detect_installed_spt_version(d)
+
+        noise = b"\x00" + b"10.0.14.42308\x00" + b"0.0.0.0\x00" + b"3.1.4\x00"
+        self.assertEqual(detect(noise + b"4.1.6\x004.1.6-RELEASE+731d7a2.20260918.731d7a2a44\x00"), "SPT 4.1.6")
+        self.assertEqual(detect(noise + b"5.0.1-RELEASE+abcdef1.2027\x00" + noise), "SPT 5.0.1")
+        self.assertEqual(detect(b"5.2.0-beta.1+abcdef1234\x00"), "SPT 5.2.0")
+        utf16 = "\x0210.0.14.42308\x00".encode("utf-16-le") + "6.0.0-RELEASE+0123abc".encode("utf-16-le")
+        self.assertEqual(detect(utf16), "SPT 6.0.0")
+        self.assertIsNone(detect(b"4.1.6.2+731d7a2\x00"))  # a four-part number is not 1.6.2 or 4.1.6
+        self.assertIsNone(detect(b"1.2.3.4-RELEASE+731d7a2\x00"))
+        self.assertEqual(detect(b"junk4.1.6.2+731d7a2\x00" + b"\x005.0.0+abcdef1\x00"), "SPT 5.0.0")
+        self.assertIsNone(detect(noise))  # version-like noise alone is not a version
+        self.assertIsNone(detect(b""))
+        with tempfile.TemporaryDirectory() as d:  # no dll at all
+            self.assertIsNone(detect_installed_spt_version(d))
+
+    def test_find_mod_updates_respects_spt_version(self):
+        from spt_stash.staging.modupdates import find_mod_updates
+
+        def e(i, title, spt):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/x", "version": "2.0.0", "download_url": f"https://x/{i}", "spt_version": spt}
+
+        cat = [e(1, "Fits Mod", "SPT 4.1.6"), e(2, "Five Mod", "SPT 5.0.0"), e(3, "Newer Mod", "SPT 4.2.0"), e(5, "Old Mod", "SPT 3.9.0"), e(6, "Stale Mod", "SPT 4.1.3"), e(4, "Plain Mod", "")]
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps(cat))
+            mods = []
+            for name in ("Fits Mod", "Five Mod", "Newer Mod", "Plain Mod", "Old Mod", "Stale Mod"):
+                p = Path(d) / name
+                p.mkdir()
+                metadata.save_mod_meta(p, {"title": name, "version": "1.0.0"})
+                mods.append({"name": name, "staged_path": p})
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                r = find_mod_updates(mods, "SPT 4.1.6")
+                # 4.1.6 installed: a badge at or above it is a maybe (offered); one below it, or for another major, is not
+                self.assertEqual(sorted(r["updates"]), ["Fits Mod", "Newer Mod", "Plain Mod"])
+                self.assertEqual(sorted(r["needs_other_spt"]), ["Five Mod", "Old Mod", "Stale Mod"])
+                # a 4.1.3 install is still offered the release badged 4.1.6 (and the 4.1.3 one)
+                self.assertEqual(sorted(find_mod_updates(mods, "SPT 4.1.3")["updates"]), ["Fits Mod", "Newer Mod", "Plain Mod", "Stale Mod"])
+                r = find_mod_updates(mods, None)  # unknown installed version: nothing is blocked
+                self.assertEqual((len(r["updates"]), r["needs_other_spt"]), (6, []))
+                r = find_mod_updates(mods, "SPT 5.0.0")
+                self.assertEqual(sorted(r["updates"]), ["Five Mod", "Plain Mod"])  # 5.0.0 install
 
 
 if __name__ == "__main__":

@@ -5,11 +5,9 @@ import glob
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 from ..paths import find_spt_root
-from .procenv import external_env
 
 
 def detect_cpu_core_allocation():
@@ -92,18 +90,19 @@ def detect_gpu_hardware():
 
 
 def detect_installed_spt_version(spt_root=None):
-    """Read SPT version from SPTarkov.Server.Core.dll. Pass spt_root explicitly, or use discovery."""
+    """'SPT X.Y.Z' read from the server dll's build version ('4.1.6-RELEASE+731d7a2...'), or None if unreadable."""
     root = Path(spt_root) if spt_root else find_spt_root()
-    dll_path = root / "SPT_Runtime" / "SPTarkov.Server.Core.dll"
-    if dll_path.exists():
-        try:
-            res = subprocess.run(["strings", str(dll_path)], capture_output=True, text=True, env=external_env())
-            matches = re.findall(r"\b(4\.\d+\.\d+)\b", res.stdout)
-            if matches:
-                return f"SPT {matches[0]}"
-        except Exception as e:
-            print(f"Error reading SPT version: {e}")
-    return "SPT 4.1.3"
+    try:
+        data = (root / "SPT_Runtime" / "SPTarkov.Server.Core.dll").read_bytes()
+    except OSError:
+        return None
+    # Only a build string ('<semver>[-tag]+<git hash>') counts: bare version-like strings in the dll are mostly noise.
+    pat = r"(?<![\d.])(\d+\.\d+\.\d+)(?![\d.])(?:-[0-9A-Za-z.]+)?\+[0-9a-f]{7,40}"
+    for text in (data.decode("latin-1"), data.decode("utf-16-le", "ignore"), data[1:].decode("utf-16-le", "ignore")):
+        m = re.search(pat, text)
+        if m:
+            return f"SPT {m.group(1)}"
+    return None
 
 
 def get_available_proton_versions():
