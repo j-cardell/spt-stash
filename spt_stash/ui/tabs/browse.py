@@ -24,7 +24,13 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync
-from ...catalog.forgecompat import compatible_mod_ids, compatible_releases, mod_id_from_link
+from ...catalog.forgecompat import (
+    compatible_mod_ids,
+    compatible_releases,
+    forge_version,
+    last_releases,
+    mod_id_from_link,
+)
 from ...catalog.workers import DependencyFetcherThread, ForgeQueryThread, RSSFetcherThread
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
@@ -299,6 +305,29 @@ def filter_remote_mods(self):
     """)
 
 
+def _your_release_row(self, mod):
+    """A card row naming the release you would get when it is not the one this page shows (the page shows the newest)."""
+    rel = last_releases(mod_id_from_link(mod.get("link")), getattr(self, "installed_spt_ver", None))
+    if not rel or str(rel[0]["version"]) == str(mod.get("version")):
+        return ""
+    text = f"v{html.escape(str(rel[0]['version']))} is the newest release for SPT {html.escape(str(forge_version(self.installed_spt_ver)))} (v{html.escape(str(mod.get('version', '')))} is listed for {html.escape(str(mod.get('spt_version', '')))})"
+    return f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>For your SPT:</b></td><td><span style='color:{ACCENT}; font-weight:bold;'>{text}</span></td></tr>"
+
+
+def _look_up_your_release(self, mod):
+    """Ask the Forge, once, which release fits when this mod's page badge is not your SPT version, then redraw the card."""
+    ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(mod.get("link"))
+    badge = forge_version(mod.get("spt_version", ""))
+    if not ver or mod_id is None or not badge or badge == forge_version(ver) or last_releases(mod_id, ver) is not None:
+        return  # a release badged for exactly your SPT fits, and an answer we already hold needs no request
+
+    def show(rel):
+        if rel and (getattr(self, "current_selected_remote_mod", None) or {}).get("link") == mod.get("link"):  # still the selected one
+            self.web_detail.setHtml(self.render_mod_detail_html(mod))
+
+    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), show)
+
+
 def render_mod_detail_html(self, mod):
     creator = html.escape(mod.get("creator", "Community"))
     ver = html.escape(str(mod.get("version", "")))
@@ -357,6 +386,7 @@ def render_mod_detail_html(self, mod):
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0; width:130px;'><b>Author:</b></td><td><b style='color:{ACCENT};'>{creator}</b></td></tr>
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Version:</b></td><td><span style='color:{TEXT}; font-weight:bold;'>v{ver}</span></td></tr>
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Target SPT:</b></td><td><span style='color:{SUCCESS}; font-weight:bold;'>{spt_ver}</span></td></tr>
+            {_your_release_row(self, mod)}
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Category:</b></td><td><span style='background-color:rgba(124,140,255,0.12); color:{ACCENT}; padding:2px 8px; border-radius:4px;'>{cat}</span></td></tr>
             {guid_html}
             {license_html}
@@ -425,6 +455,7 @@ def on_remote_mod_selected(self):
     self.btn_download_mod.setStyleSheet(self.btn_download_mod.styleSheet())
 
     self.web_detail.setHtml(self.render_mod_detail_html(mod))
+    _look_up_your_release(self, mod)
 
     # Fetch dependencies in background thread
     self.dep_thread = DependencyFetcherThread(mod, self)

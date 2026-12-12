@@ -2223,6 +2223,71 @@ check("a queued mod (preset or dependency) the Forge lists for 4.1.6 is not refu
 FORGE["mode"] = "ok"
 
 # ================================================================================================
+section("20e. The Browse card says which release you would get when it is not the one the page shows")
+CA = entry(7331, "card-alpha", "Card Alpha", "3.0.0", "SPT 4.1.5")  # newest is badged 4.1.5; the Forge's newest for 4.1.6 is 2.0.0
+CB = entry(7332, "card-beta", "Card Beta", "3.0.0", "SPT 4.1.6")  # badged for exactly the installed SPT: it fits, nothing to ask
+CC = entry(7333, "card-gamma", "Card Gamma", "3.0.0", "SPT 4.1.5")  # the Forge's newest for 4.1.6 is the shown 3.0.0
+FORGE["rel"].update({(7331, "4.1.6"): ["2.0.0", "1.0.0"], (7333, "4.1.6"): ["3.0.0"]})
+FORGE["ids"] = {"4.1.6": [7331, 7332, 7333]}
+
+
+def card_case(mode):
+    forge_fresh(mode)
+    go(2)
+    w.remote_mods = [CA, CB, CC] + list(CATALOG)
+    w.installed_spt_ver = "SPT 4.1.6"
+    w.chk_installed_version.setChecked(False)
+    w.browse_search.setText("")  # so the next pick is a new selection (picking the same mod again redraws nothing)
+    w.list_remote.clearSelection()
+    pump(0.3)
+    DIALOGS.clear()
+
+
+def pick(title):
+    w.browse_search.setText(title)
+    pump(0.4)
+    w.list_remote.setCurrentRow(0)
+    pump(0.3)
+
+
+def card():
+    return plain(w.web_detail.toPlainText())
+
+
+card_case("ok")
+pick("Card Alpha")
+check("the card is drawn at once, with the newest release", "v3.0.0" in card() and "SPT 4.1.5" in card(), card()[:160])
+check("the lookup finishes", idle())
+pump(0.5)
+check("then it names the release you would get, and why", "For your SPT" in card() and "v2.0.0 is the newest release for SPT 4.1.6" in card() and "v3.0.0 is listed for SPT 4.1.5" in card(), card()[:400])
+n = n_version_reqs()
+pick("Card Beta")
+idle()
+check("a mod badged for exactly your SPT needs no lookup and no note", n_version_reqs() == n and "For your SPT" not in card(), (n_version_reqs(), n))
+pick("Card Gamma")
+idle()
+pump(0.4)
+check("when the newest release is the one that fits there is no note", n_version_reqs() == n + 1 and "For your SPT" not in card() and "Card Gamma" in card(), (n_version_reqs(), n, card()[:200]))
+pick("Card Alpha")
+pump(0.4)
+check("selecting it again uses the answer already held (no second request)", n_version_reqs() == n + 1 and "For your SPT" in card(), (n_version_reqs(), n))
+card_case("down")
+pick("Card Alpha")
+idle()
+pump(0.4)
+check("with the Forge down the card stays as it was, quietly", "For your SPT" not in card() and not DIALOGS and "Card Alpha" in card(), (card()[:200], DIALOGS))
+card_case("ok")
+FORGE["hold"] = True  # the answer for the first mod is still on its way when the user picks another
+pick("Card Alpha")
+pick("Card Beta")
+FORGE["hold"] = False
+idle()
+pump(0.5)
+check("a late answer for a mod you moved away from does not redraw the new page", "Card Beta" in card() and "For your SPT" not in card(), card()[:200])
+w.browse_search.setText("")
+FORGE["mode"] = "ok"
+
+# ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")
 forge_fresh("ok")
 FORGE["ids"]["4.1.6"] = list(range(1, 101))  # 50 pages
