@@ -712,7 +712,7 @@ sd = SettingsDialog(w)
 sd.txt_prefix.setText("/tmp/my-prefix")
 sd.save_settings()
 pump(0.3)
-check("prefix saved", json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("wine_prefix") == "/tmp/my-prefix")
+check("prefix saved", load_config().get("wine_prefix") == "/tmp/my-prefix")
 from spt_stash.system.hardware import find_wine_prefix  # noqa: E402
 
 check("configured prefix wins over auto-detect", str(find_wine_prefix(SPT, "/tmp/my-prefix")) == "/tmp/my-prefix")
@@ -1051,7 +1051,7 @@ pump(0.5)
 left = sorted(d["title"] for d in w.dep_issues.get(PLUGINS[0]["title"], {}).get("missing", []))
 check("Ignore removes just that dependency", left == ["Project Fika - Server"], left)
 check("and the pill drops to 'Needs 1'", "Needs 1" in name_cell_pills(PLUGINS[0]["title"]), name_cell_pills(PLUGINS[0]["title"]))
-check("the ignore is saved in config.json", json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("ignored_deps") == [FIKA["link"]], json.load(open(HOME / ".config/spt-mod-manager/config.json")).get("ignored_deps"))
+check("the ignore is saved in config.json", load_config().get("ignored_deps") == [FIKA["link"]], load_config().get("ignored_deps"))
 w.audit_installed_dependencies()
 pump(0.8)
 again = sorted(d["title"] for d in w.dep_issues.get(PLUGINS[0]["title"], {}).get("missing", []))
@@ -1066,7 +1066,6 @@ for b in w.dep_popup.findChildren(QPushButton):
 pump(0.5)
 check("Install queues just that one dependency", QUEUES == [["Project Fika - Server"]], QUEUES)
 check("and the mod no longer shows a pill", not any(t.startswith("Needs") for t in name_cell_pills(PLUGINS[0]["title"])), name_cell_pills(PLUGINS[0]["title"]))
-CFGP = HOME / ".config/spt-mod-manager/config.json"
 T0 = PLUGINS[0]["title"]
 check("only ignored dependencies left: a muted '1 ignored' pill and no 'Needs'", "1 ignored" in name_cell_pills(T0) and not any(t.startswith("Needs") for t in name_cell_pills(T0)), name_cell_pills(T0))
 w.show_dependency_popup(T0)
@@ -1077,7 +1076,7 @@ undo[0].click()
 pump(0.5)
 check("Stop ignoring brings it back as a normal dependency", [d["title"] for d in w.dep_issues[T0]["missing"]] == ["Project Fika"], w.dep_issues[T0])
 check("the pill is 'Needs 1' again", "Needs 1" in name_cell_pills(T0), name_cell_pills(T0))
-check("config.json no longer lists it", json.load(open(CFGP)).get("ignored_deps") == [], json.load(open(CFGP)).get("ignored_deps"))
+check("config.json no longer lists it", load_config().get("ignored_deps") == [], load_config().get("ignored_deps"))
 w.audit_installed_dependencies()
 pump(0.8)
 check("a later audit now reports Fika again", "Project Fika" in [d["title"] for d in w.dep_issues[T0]["missing"]], w.dep_issues[T0])
@@ -1088,7 +1087,7 @@ for b in w.dep_popup.findChildren(QPushButton):
         break
 pump(0.5)
 # Fika Server is still missing (the Install click above only queued a download, nothing was fetched), so the pill stays 'Needs 1'
-check("it can be ignored again (toggle works both ways)", json.load(open(CFGP)).get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
+check("it can be ignored again (toggle works both ways)", load_config().get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
 REFUSE.add(PLUGINS[0]["link"])  # the Forge rate-limits the one page that matters
 DIALOGS.clear()
 w.audit_installed_dependencies()
@@ -2099,6 +2098,560 @@ FORGE["delay"] = 0
 check("the scroll position survives the redraw", bar.value() == pos, (bar.value(), pos))
 
 # ================================================================================================
+section("21. Profiles: two installs side by side, nothing leaks between them")
+from PySide6.QtCore import QThread  # noqa: E402
+from PySide6.QtWidgets import QInputDialog  # noqa: E402
+
+import spt_stash.config as CFGM  # noqa: E402
+from spt_stash.staging import depissues  # noqa: E402
+
+CONFIG_PATH = HOME / ".config/spt-mod-manager/config.json"
+BACKUP_PATH = CONFIG_PATH.with_name("config.json.pre-profiles")
+SPT_B = Path("/spt2")
+PLOG = Path("/tmp/ui_profiles_log")
+INPUT = []  # answers for QInputDialog.getText / getItem / getExistingDirectory, in order
+INPUT_CALLS = []
+
+
+def _input(kind):
+    def fn(*a, **k):
+        INPUT_CALLS.append(kind)
+        return INPUT.pop(0)
+
+    return staticmethod(fn)
+
+
+QInputDialog.getText = _input("text")
+QInputDialog.getItem = _input("item")
+QFileDialog.getExistingDirectory = _input("dir")
+
+# the process finder is faked: these checks never look at (let alone signal) real SPT processes
+PROC = {"server": False, "apps": []}
+_real_finders = (mw.is_server_running, mw.running_client_apps)
+mw.is_server_running = lambda: PROC["server"]
+mw.running_client_apps = lambda: list(PROC["apps"])
+
+
+def fake_scripts(root, tag, server, launcher):
+    for path, what in ((server, "server"), (launcher, "launcher")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\necho "{what}-{tag}" >> {PLOG}\n' + ("exec sleep 300\n" if what == "server" else ""))
+        path.chmod(0o755)
+
+
+def build_install(root, build, tag, server, launcher):
+    shutil.rmtree(root, ignore_errors=True)
+    (root / "BepInEx/plugins").mkdir(parents=True)
+    (root / "SPT_Runtime/user/mods").mkdir(parents=True)
+    (root / "SPT_Runtime/SPTarkov.Server.Core.dll").write_bytes(f"{build}-RELEASE+731d7a2.20260918\x00".encode())
+    fake_scripts(root, tag, server, launcher)
+
+
+def stage_in(root, folder, title, version, link):
+    d_ = root / ".staged/client" / folder
+    d_.mkdir(parents=True, exist_ok=True)
+    (d_ / f"{folder}.dll").write_bytes(plugin_dll(f"com.test.{folder.lower()}", title, version))
+    save_meta(d_, {"title": title, "version": version, "link": link, "track_updates": True})
+    live = root / "BepInEx/plugins" / folder
+    if not live.is_symlink():
+        live.symlink_to(d_)
+
+
+def tree(root):
+    """Every file and link under an install (and its staging), with where links point."""
+    out = {}
+    for p in sorted(Path(root).rglob("*")):
+        if p.is_symlink():
+            out[str(p.relative_to(root))] = "->" + os.readlink(p)
+        elif p.is_file():
+            out[str(p.relative_to(root))] = "file"
+    return out
+
+
+def names_now():  # section 18 turned rows() into something else
+    t = w.table_mods
+    return [t.item(r, 2).text() for r in range(t.rowCount()) if t.item(r, 2)]
+
+
+def row_now(substr):
+    return next((r for r, n in enumerate(names_now()) if _n(substr) in _n(n)), None)
+
+
+def last_dialog(title):
+    return next((d for d in reversed(DIALOGS) if d["title"] == title), None)
+
+
+reset_sandbox()
+build_install(SPT, "4.1.6", "A", SPT / "SPT_Runtime/SPT.Server.Linux", SPT / "SPT_Runtime/SPT.Launcher.Linux")
+build_install(SPT_B, "5.0.0", "B", SPT_B / "server.sh", SPT_B / "launcher.sh")  # B uses the default script names
+paths.apply_spt_root(SPT, SPT / ".staged")
+paths.ensure_dirs()
+MA = entry(7401, "mod-only-a", "Mod Only A", "2.0.0")  # the catalog has a newer release than A has
+MB = entry(7402, "mod-only-b", "Mod Only B", "1.0.0")
+json.dump([MA, MB, *CATALOG], open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+stage_in(SPT, "ModOnlyA", "Mod Only A", "1.0.0", MA["link"])
+stage_in(SPT_B, "ModOnlyB", "Mod Only B", "1.0.0", MB["link"])
+
+# --- the upgrade: a flat (pre-profiles) config file is one profile called Default, same data, nothing rewritten
+old_presets = sorted(p.name for p in paths.PRESETS_DIR.glob("*.json"))
+check("there are presets from the earlier sections to carry over", len(old_presets) >= 1, old_presets)
+check("the first save of this run kept the original file as config.json.pre-profiles", BACKUP_PATH.exists() and json.load(open(BACKUP_PATH)) == CFG, BACKUP_PATH.exists())
+flat = {**CFG, "wine_prefix": "/pfx-up", "ignored_deps": ["https://sp-mod.com/mod/9/up"], "enable_gamemode": True, "start_server_with_launch": False}
+CONFIG_PATH.write_text(json.dumps(flat))
+BACKUP_PATH.unlink()
+w._apply_active_profile()
+pump(0.5)
+check("upgrade: one profile, Default, selected", [w.combo_profile.itemText(i) for i in range(w.combo_profile.count())] == ["Default"] and w.combo_profile.currentText() == "Default")
+check("upgrade: every setting reads the same as before", all(load_config().get(k) == v for k, v in flat.items()), load_config())
+check("upgrade: the sidebar shows its SPT version", w.lbl_profile_spt.text() == "SPT 4.1.6", w.lbl_profile_spt.text())
+check("upgrade: Default still has its presets, none moved", CFGM.presets_dir() == paths.PRESETS_DIR and w.list_presets.count() == len(old_presets) and sorted(p.name for p in paths.PRESETS_DIR.glob("*.json")) == old_presets, (w.list_presets.count(), old_presets))
+check("upgrade: just looking rewrote nothing", json.load(open(CONFIG_PATH)) == flat and not BACKUP_PATH.exists())
+depissues.ignore_dep({"title": "Up", "link": "https://sp-mod.com/mod/9/up"})  # (already ignored: still saves)
+depissues.ignore_dep({"title": "DepA", "link": "https://sp-mod.com/mod/1/depa"})
+disk = json.load(open(CONFIG_PATH))
+check("first save writes profiles, with the old file kept beside it", json.load(open(BACKUP_PATH)) == flat and disk["profiles"]["Default"]["wine_prefix"] == "/pfx-up" and disk["enable_gamemode"] is True and "wine_prefix" not in disk, disk)
+check("Default's ignored dependencies are its own", depissues.ignored_deps() == {"https://sp-mod.com/mod/9/up", "https://sp-mod.com/mod/1/depa"})
+
+# --- profile A (Default): a preset, the Installed tab, Browse
+presets_tab.SavePresetDialog = type("_DlgN", (), {"__init__": lambda self, *a, **k: None, "exec": lambda self: QDialog.Accepted,
+                                                   "get_data": lambda self: (NEXT_PRESET["name"], "profile test")})
+NEXT_PRESET = {"name": "PresetA"}
+forge_fresh("ok")
+FORGE["delay"] = 0
+FORGE["ids"] = {"4.1.6": [7002, 7401], "5.0.0": [7001]}
+FORGE["rel"] = {(7401, "4.1.6"): ["2.0.0"], (7401, "5.0.0"): ["9.0.0"]}
+w.set_installed_spt_ver("SPT 4.1.6", refresh=False)
+w.load_installed_mods()
+idle()
+pump(0.3)
+check("A: the Installed tab shows A's mod and its update", row_now("Mod Only A") is not None and row_now("Mod Only B") is None and "Mod Only A" in w.update_info, (names_now(), list(w.update_info)))
+w.create_preset_from_stash()
+pump(0.4)
+check("A: its preset is saved in the old presets folder", (paths.PRESETS_DIR / "PresetA.json").exists())
+w.remote_mods = [V5ONLY, FITS, OLDONLY]
+w.chk_installed_version.setChecked(True)
+w.filter_remote_mods()
+idle()
+check("A: Browse is for SPT 4.1.6 and only lists what the Forge has for it", w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)" and shown() == ["Fits Fine Mod"], shown())
+ignore_a = set(depissues.ignored_deps())
+tree_a_before = tree(SPT)
+
+# --- creating profile B through the sidebar menu
+from spt_stash.catalog.dependencies import check_dep_status  # noqa: E402
+
+check("A: the dependency index sees A's mod (and remembers it for a moment)", check_dep_status("Mod Only A", MA["link"])[0] == "ENABLED")
+w.dep_issues = {"Mod Only A": {"missing": [], "disabled": [], "ignored": []}}  # an audit result of A
+PLOG.unlink(missing_ok=True)
+DIALOGS.clear()
+INPUT[:] = [("  Install B ", True), str(SPT_B)]
+ANSWER["question"] = QMessageBox.Yes
+w.act_profile_new.trigger()
+pump(1.0)
+ask = last_dialog("New Profile")
+check("New profile: asks to confirm and shows the detected SPT version", ask is not None and "SPT 5.0.0" in ask["text"] and str(SPT_B) in ask["text"], DIALOGS[-3:])
+check("New profile: created (name stripped) and switched to", CFGM.profile_names() == ["Default", "Install B"] and CFGM.active_profile_name() == "Install B" and w.combo_profile.currentText() == "Install B")
+cfg_b = load_config()
+check("New profile: staging and scripts follow the first-run rules from its SPT folder", (cfg_b["spt_path"], cfg_b["staged_dir"], cfg_b["server_script"], cfg_b["launcher_script"]) == (str(SPT_B), f"{SPT_B}/.staged", f"{SPT_B}/server.sh", f"{SPT_B}/launcher.sh"), cfg_b)
+check("B: the path constants follow", paths.STAGED_CLIENT == SPT_B / ".staged/client" and paths.CLIENT_MODS_DIR == SPT_B / "BepInEx/plugins" and paths.SERVER_MODS_DIR == SPT_B / "SPT_Runtime/user/mods", (paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR))
+check("B: the Installed tab shows only B's mod, and A's update does not follow", row_now("Mod Only B") is not None and row_now("Mod Only A") is None and not w.update_info, (names_now(), list(w.update_info)))
+check("B: SPT version everywhere (sidebar, Browse label)", w.installed_spt_ver == "SPT 5.0.0" and w.lbl_profile_spt.text() == "SPT 5.0.0" and w.chk_installed_version.text() == "Filter for Installed (SPT 5.0.0)", (w.installed_spt_ver, w.lbl_profile_spt.text()))
+idle()
+check("B: Browse lists what the Forge has for 5.0.0, not A's", w.forge_ids == {7001} and shown() == ["Five Only Mod"], (w.forge_ids, shown()))
+check("B: A's mod is not found by the dependency check (its cached index is dropped), and A's audit result is gone", check_dep_status("Mod Only A", MA["link"])[0] == "MISSING" and check_dep_status("Mod Only B", MB["link"])[0] == "ENABLED" and w.dep_issues == {}, (check_dep_status("Mod Only A", MA["link"]), w.dep_issues))
+check("B: no presets of A, no ignored dependencies of A", w.list_presets.count() == 0 and depissues.ignored_deps() == set() and w.dep_issues == {}, (w.list_presets.count(), depissues.ignored_deps()))
+check("B: its presets go to their own folder under presets/profiles/", CFGM.presets_dir() != paths.PRESETS_DIR and CFGM.presets_dir().parent == paths.PRESETS_DIR / "profiles")
+NEXT_PRESET["name"] = "PresetB"
+w.create_preset_from_stash()
+pump(0.4)
+check("B: its preset is in B's folder only", (CFGM.presets_dir() / "PresetB.json").exists() and not (paths.PRESETS_DIR / "PresetB.json").exists() and w.list_presets.count() == 1)
+
+# --- what Launch SPT and Start Server would run
+c = load_config()
+check("the launcher B would run is B's, and A's is not used", c["launcher_script"] == str(SPT_B / "launcher.sh"))
+w.launch_spt()
+check("Launch SPT in B ran B's launcher", wait_for(lambda: PLOG.exists() and "launcher-B" in PLOG.read_text(), 10), PLOG.read_text() if PLOG.exists() else None)
+proc = w.start_server()
+w._server_stop_requested = True
+check("Start Server in B ran B's server script", proc is not None and wait_for(lambda: "server-B" in PLOG.read_text(), 10), PLOG.read_text())
+if proc is not None:
+    proc.terminate()
+    proc.wait(10)
+
+# --- blocked while the server or the game runs, or something is downloading
+shown_before = (CFGM.active_profile_name(), paths.STAGED_CLIENT, list(names_now()))
+
+
+def blocked(why, call):
+    DIALOGS.clear()
+    ok = call()
+    d = last_dialog("Cannot Switch Profile")
+    same = (CFGM.active_profile_name(), paths.STAGED_CLIENT, list(names_now())) == shown_before
+    check(f"switching is blocked while {why}: refused, message shown, nothing changed", ok is False and d is not None and same, (ok, DIALOGS[-2:], same))
+    return d
+
+
+PROC["server"] = True
+d = blocked("the server is running", lambda: w.switch_profile("Default"))
+check("...and it says the server is running", d and "server is running" in d["text"], d)
+w.combo_profile.setCurrentText("Default")
+w.combo_profile.activated.emit(w.combo_profile.currentIndex())
+check("...choosing it in the dropdown puts the dropdown back", w.combo_profile.currentText() == "Install B" and CFGM.active_profile_name() == "Install B")
+n_calls = len(INPUT_CALLS)
+DIALOGS.clear()
+w.act_profile_new.trigger()
+check("...a new profile (which switches) is refused before asking anything", len(INPUT_CALLS) == n_calls and last_dialog("Cannot Switch Profile") is not None)
+PROC["server"] = False
+PROC["apps"] = ["SPT Launcher", "Escape From Tarkov"]
+d = blocked("the launcher and game are open", lambda: w.switch_profile("Default"))
+check("...and it names them", d and "SPT Launcher and Escape From Tarkov" in d["text"], d)
+PROC["apps"] = []
+
+
+class _Busy(QThread):
+    def run(self):
+        self.msleep(60000)
+
+
+busy = _Busy()
+busy.start()
+w.downloader_thread = busy
+d = blocked("a download is running", lambda: w.switch_profile("Default"))
+check("...and it says so", d and "download or install" in d["text"], d)
+busy.quit()
+busy.terminate()
+busy.wait(3000)
+w.downloader_thread = None
+w.dep_queue = [{"title": "queued"}]
+blocked("a download queue is in progress", lambda: w.switch_profile("Default"))
+w.dep_queue = []
+w._launch_pending = True
+blocked("Launch SPT is waiting for the server", lambda: w.switch_profile("Default"))
+w._launch_pending = False
+
+# --- switching back: A is exactly as it was, with the in-flight Forge lookups dropped
+forge_fresh("ok")
+FORGE["hold"] = True
+w.set_installed_spt_ver("SPT 5.0.0")  # a lookup that does not answer
+wait_for(lambda: any("filter[spt_version]=5.0.0" in u for u in REQS), 10)
+held = list(w.forge_threads)
+w.forge_refining, w.install_lookup = True, object()
+check("a Forge lookup is in flight before the switch", bool(held) and all(t.isRunning() for t in held))
+check("switch back to Default works", w.switch_profile("Default") is True and CFGM.active_profile_name() == "Default")
+check("the lookups of the previous install were told to stop, and no install click is waiting", all(t.isInterruptionRequested() for t in held) and w.install_lookup is None, [t.isInterruptionRequested() for t in held])
+check("A's reload started its own Forge refine, which is waiting", w.forge_refining is True)
+check("leaving again drops it too, and the 'refining' flag is not left stuck by a lookup that never answers", w.switch_profile("Install B") is True and w.forge_refining is False)
+check("back in A once more", w.switch_profile("Default") is True)
+FORGE["hold"] = False
+idle()
+check("the refine that A's reload started finished (the flag is not stuck)", w.forge_refining is False)
+check("A: Browse is for 4.1.6 again with the Forge's answer for 4.1.6 only", w.forge_ids == {7002, 7401} and shown() == ["Fits Fine Mod"] and w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)", (w.forge_ids, shown()))
+check("A: Installed tab and update are back", row_now("Mod Only A") is not None and row_now("Mod Only B") is None and "Mod Only A" in w.update_info, (names_now(), list(w.update_info)))
+check("A: update target comes from the Forge's answer for 4.1.6 (the 5.0.0 one is not used)", w.update_info.get("Mod Only A", {}).get("latest") == "2.0.0", w.update_info.get("Mod Only A"))
+check("A: ignored dependencies and presets are A's", depissues.ignored_deps() == ignore_a and w.list_presets.count() == len(old_presets) + 1 and paths.STAGED_CLIENT == SPT / ".staged/client")
+check("the Forge's release answer is kept per SPT version", FC.last_releases(7401, "SPT 4.1.6") is not None and [r["version"] for r in FC.compatible_releases(7401, "SPT 5.0.0")] == ["9.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 4.1.6")] == ["2.0.0"])
+w.launch_spt()
+check("Launch SPT in A ran A's launcher", wait_for(lambda: "launcher-A" in PLOG.read_text(), 10), PLOG.read_text())
+proc = w.start_server()
+w._server_stop_requested = True
+check("Start Server in A ran A's server script", proc is not None and wait_for(lambda: "server-A" in PLOG.read_text(), 10), PLOG.read_text())
+if proc is not None:
+    proc.terminate()
+    proc.wait(10)
+w.set_install_archive(FX / "Pappy-TacticalSelector-1.2.1.zip")
+check("a chosen archive is waiting in the Install tab", w.pending_archive_path is not None and w.btn_install_archive.isEnabled())
+w.switch_profile("Install B")
+pump(0.5)
+check("switching clears the archive that was waiting (it would go to the other install)", getattr(w, "pending_archive_path", None) is None and not w.btn_install_archive.isEnabled())
+
+# --- installs and toggles in both: nothing crosses over
+install_via_ui(FX / "DynamicMaps.zip")
+w.toggle_mod(mod_named("Mod Only B"))
+pump(0.5)
+w.toggle_mod(mod_named("Mod Only B"))
+pump(0.5)
+w.switch_profile("Default")
+install_via_ui(FX / "Pappy-TacticalSelector-1.2.1.zip")
+w.toggle_mod(mod_named("Mod Only A"))
+pump(0.5)
+w.toggle_mod(mod_named("Mod Only A"))
+pump(0.5)
+ta, tb = tree(SPT), tree(SPT_B)
+check("A got its own install and B's files are not in A", any("TacticalSelector" in k for k in ta) and not any("DynamicMaps" in k or "ModOnlyB" in k or "mpstark" in k for k in ta), sorted(ta)[:30])
+check("B got its own install and A's files are not in B", any("mpstark-dynamicmaps" in k for k in tb) and not any("TacticalSelector" in k or "ModOnlyA" in k for k in tb), sorted(tb)[:30])
+check("no link in either tree points into the other install", not any(str(SPT_B) in v for v in ta.values()) and not any(v.startswith("->") and str(SPT) + "/" in v for v in tb.values()), [(k, v) for k, v in tb.items() if v != "file"][:10])
+staged_a = {k: v for k, v in tree_a_before.items() if k.startswith(".staged") and "ModOnlyA" in k}
+check("A's staged mod was not touched by working in B", bool(staged_a) and {k: v for k, v in ta.items() if k.startswith(".staged") and "ModOnlyA" in k} == staged_a, staged_a)
+check("B's staging folder was never created inside A and vice versa", not (SPT / ".staged/client/mpstark-dynamicmaps").exists() and not (SPT_B / ".staged/client/Pappy-TacticalSelector").exists())
+check("both enabled mods are live links in their own install", (SPT / "BepInEx/plugins/ModOnlyA").is_symlink() and (SPT_B / "BepInEx/plugins/ModOnlyB").is_symlink())
+
+# --- Settings edits the active profile only
+w.switch_profile("Install B")
+pump(0.3)
+sdb = SettingsDialog(w)
+check("Settings shows B's paths and says whose they are", sdb.txt_spt.text() == str(SPT_B) and sdb.txt_staged.text() == f"{SPT_B}/.staged" and sdb.txt_server.text() == f"{SPT_B}/server.sh" and sdb.txt_launcher.text() == f"{SPT_B}/launcher.sh" and sdb.txt_prefix.text() == "" and "(Install B)" in sdb.windowTitle(), (sdb.txt_spt.text(), sdb.windowTitle()))
+sdb.txt_prefix.setText("/pfx-b")
+sdb.txt_launcher.setText(str(SPT_B / "other-launcher.sh"))
+sdb.save_settings()
+check("saving changes B only", CFGM.profile_settings("Install B")["wine_prefix"] == "/pfx-b" and CFGM.profile_settings("Install B")["launcher_script"] == str(SPT_B / "other-launcher.sh") and CFGM.profile_settings("Default")["wine_prefix"] == "/pfx-up" and CFGM.profile_settings("Default")["launcher_script"] == CFG["launcher_script"])
+sdb2 = SettingsDialog(w)
+sdb2.txt_spt.setText(str(SPT))
+DIALOGS.clear()
+sdb2.save_settings()
+check("pointing B at A's SPT folder is refused", last_dialog("SPT Folder Already Used") is not None and CFGM.profile_settings("Install B")["spt_path"] == str(SPT_B))
+sdb3 = SettingsDialog(w)
+sdb3.txt_spt.setText(f"{SPT_B}/../spt2")  # its own folder, spelled differently: fine
+sdb3.save_settings()
+check("keeping its own SPT folder is fine", CFGM.profile_settings("Install B")["spt_path"] == f"{SPT_B}/../spt2")
+sdb3 = SettingsDialog(w)
+sdb3.txt_spt.setText(str(SPT_B))
+sdb3.save_settings()
+sdb4 = SettingsDialog(w)
+sdb4.txt_staged.setText(CFGM.profile_settings("Default")["staged_dir"])  # A's stash
+DIALOGS.clear()
+sdb4.save_settings()
+check("pointing B's staging folder at A's is refused (two installs must not link each other's mods)", last_dialog("Staging Folder Already Used") is not None and CFGM.profile_settings("Install B")["staged_dir"] == f"{SPT_B}/.staged", CFGM.profile_settings("Install B")["staged_dir"])
+
+# --- a shared preset can name only mod folders: '../..' is the SPT folder itself, and applying links over that path
+(SPT_B / "marker.txt").write_text("the install is still here")
+ANSWER["question"] = QMessageBox.Yes
+DIALOGS.clear()
+w.current_selected_preset = {"name": "Evil", "mods": [{"name": "ModOnlyB", "title": "Mod Only B", "type": "Client"}, {"name": "../..", "title": "Evil Client", "type": "Client"}, {"name": "../..", "title": "Evil Server", "type": "Server"}, {"name": "..", "title": "Evil Up", "type": "Client"}]}
+w.apply_selected_preset()
+pump(1)
+check("applying a preset that names '../..' leaves the whole install in place", (SPT_B / "marker.txt").exists() and (SPT_B / "BepInEx").is_dir() and (SPT_B / ".staged/client/ModOnlyB").is_dir() and (SPT_B / "SPT_Runtime").is_dir(), sorted(p.name for p in SPT_B.iterdir()))
+check("...and the good mod in the same preset is still enabled", (SPT_B / "BepInEx/plugins/ModOnlyB").is_symlink(), sorted(p.name for p in (SPT_B / "BepInEx/plugins").iterdir()))
+ANSWER["question"] = None
+
+# --- ticked rows belong to the install they were ticked in
+w.selected_mod_keys = {"Mod Only B"}
+w.switch_profile("Default")
+pump(0.3)
+check("switching profiles clears the ticked rows (same-named mods in the other install are not ticked)", w.selected_mod_keys == set(), w.selected_mod_keys)
+w.switch_profile("Install B")
+pump(0.3)
+
+# --- a switch that fails while opening the install is undone, not left half-way
+real_ensure, tries = mw.ensure_dirs, {"n": 0}
+
+
+def flaky_ensure():
+    tries["n"] += 1
+    if tries["n"] == 1:
+        raise OSError("the staging folder is on a drive that is not mounted")
+    real_ensure()
+
+
+mw.ensure_dirs = flaky_ensure
+DIALOGS.clear()
+switched = w.switch_profile("Default")
+mw.ensure_dirs = real_ensure
+refusal = last_dialog("Cannot Switch Profile")
+check("a switch that fails while opening the install is refused with the reason", switched is False and refusal is not None and "could not be opened" in refusal["text"] and "not mounted" in refusal["text"], refusal)
+check("...and nothing is left half-way: B is still the active profile in the file, in the paths and on screen", CFGM.active_profile_name() == "Install B" and paths.CLIENT_MODS_DIR == SPT_B / "BepInEx/plugins" and w.combo_profile.currentText() == "Install B", (CFGM.active_profile_name(), paths.CLIENT_MODS_DIR, w.combo_profile.currentText()))
+
+# --- export a preset from B, import it into A: the round trip, the warnings, the refusals
+w.load_presets_list()
+w.list_presets.setCurrentRow(0)
+pump(0.3)
+exp_json = OUT / "profile_preset.json"
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(exp_json), ""))
+w.btn_export_preset_file.click()
+pump(0.4)
+exported = json.load(open(exp_json)) if exp_json.exists() else {}
+check("Export… wrote the preset as JSON, without our local file path", exported.get("name") == "PresetB" and len(exported.get("mods", [])) >= 1 and "file_path" not in exported and str(HOME) not in exp_json.read_text(), exported)
+w.switch_profile("Default")
+pump(0.4)
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(exp_json), ""))
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.No
+w.import_preset_file()
+pump(0.3)
+check("a preset made for another SPT major asks first, and No imports nothing", last_dialog("Different SPT Version") is not None and "SPT 5.0.0" in last_dialog("Different SPT Version")["text"] and not (paths.PRESETS_DIR / "PresetB.json").exists())
+ANSWER["question"] = QMessageBox.Yes
+w.import_preset_file()
+pump(0.4)
+imported = paths.PRESETS_DIR / "PresetB.json"
+check("Yes imports it into the active profile (A), same contents", imported.exists() and json.load(open(imported)) == exported and w.list_presets.count() == len(old_presets) + 2, (imported.exists(), w.list_presets.count()))
+check("...and B still has just its own", len(list(CFGM.presets_dir("Install B").glob("*.json"))) == 1)
+imported.write_text(json.dumps(dict(exported, description="edited since")))
+DIALOGS.clear()
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.No]  # the version question, then 'replace?'
+w.import_preset_file()
+pump(0.3)
+check("importing over an existing preset asks, and No leaves it alone", last_dialog("Replace Preset") is not None and json.load(open(imported))["description"] == "edited since")
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]
+w.import_preset_file()
+pump(0.3)
+check("...and Yes replaces it", json.load(open(imported)) == exported)
+ANSWER["seq"] = []
+same_major = dict(exported, name="Same Major", spt_version="SPT 4.1.3")
+(OUT / "same_major.json").write_text(json.dumps(same_major))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(OUT / "same_major.json"), ""))
+DIALOGS.clear()
+w.import_preset_file()
+pump(0.3)
+check("the same SPT major imports without a warning", (paths.PRESETS_DIR / "Same Major.json").exists() and last_dialog("Different SPT Version") is None, DIALOGS)
+weird = dict(exported, name="../../../evil")
+(OUT / "weird.json").write_text(json.dumps(weird))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(OUT / "weird.json"), ""))
+w.import_preset_file()
+pump(0.3)
+check("a name with path tricks is made safe: the file lands inside the presets folder", (paths.PRESETS_DIR / "evil.json").exists() and not (paths.PRESETS_DIR.parent.parent / "evil.json").exists())
+before_files = sorted(p.name for p in paths.PRESETS_DIR.glob("*.json"))
+bad_files = {
+    "garbage.json": b"\xff\xfe\x00 this is not json",
+    "shape.json": b'{"hello": "world"}',
+    "list.json": b"[1, 2, 3]",
+    "mods.json": b'{"name": "x", "mods": "nope"}',
+    "empty.json": b"",
+    "huge.json": b'{"name": "big", "mods": [], "pad": "' + b"a" * (3 * 1024 * 1024) + b'"}',
+    "nomanifest.html": b"<html>nothing here</html>",
+}
+for fname, data in bad_files.items():
+    (OUT / fname).write_bytes(data)
+    QFileDialog.getOpenFileName = staticmethod(lambda *a, f=fname, **k: (str(OUT / f), ""))
+    DIALOGS.clear()
+    w.import_preset_file()
+    d = last_dialog("Invalid Preset")
+    check(f"importing {fname} is refused with a message and imports nothing", d is not None and "Nothing was imported" in d["text"] and sorted(p.name for p in paths.PRESETS_DIR.glob("*.json")) == before_files, (d, DIALOGS))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(OUT / "does-not-exist.json"), ""))
+DIALOGS.clear()
+w.import_preset_file()
+check("a file that vanished is refused too", last_dialog("Invalid Preset") is not None)
+
+# --- rename: presets follow; refusals
+w.switch_profile("Install B")
+pump(0.3)
+DIALOGS.clear()
+for bad, why in (("default", "already a profile"), ("", "needs a name"), ("   ", "needs a name"), ("n" * 41, "at most 40")):
+    INPUT[:] = [(bad, True)]
+    w.act_profile_rename.trigger()
+    d = last_dialog("Cannot Rename Profile")
+    check(f"rename to {bad[:12]!r} is refused ({why})", d is not None and why in d["text"] and CFGM.active_profile_name() == "Install B", (d, DIALOGS[-1:]))
+    DIALOGS.clear()
+INPUT[:] = [("Second Install", True)]
+w.act_profile_rename.trigger()
+pump(0.3)
+check("rename works, stays active, shows in the dropdown", CFGM.active_profile_name() == "Second Install" and w.combo_profile.currentText() == "Second Install" and CFGM.profile_names() == ["Default", "Second Install"])
+w.load_presets_list()
+check("the renamed profile kept its presets and settings", w.list_presets.count() == 1 and CFGM.profile_settings("Second Install")["wine_prefix"] == "/pfx-b" and (CFGM.presets_dir() / "PresetB.json").exists())
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(OUT / "same_major.json"), ""))
+ANSWER["question"] = QMessageBox.Yes
+w.import_preset_file()
+pump(0.3)
+check("importing while a non-default profile is active lands in that profile's folder only", (CFGM.presets_dir() / "Same Major.json").exists() and (CFGM.presets_dir() / "Same Major.json") != paths.PRESETS_DIR / "Same Major.json" and w.list_presets.count() == 2, w.list_presets.count())
+(CFGM.presets_dir() / "Same Major.json").unlink()
+INPUT[:] = [("Second Install", True)]
+n_ = len(DIALOGS)
+w.act_profile_rename.trigger()
+check("renaming to the same name is a no-op", len(DIALOGS) == n_ and CFGM.profile_names() == ["Default", "Second Install"])
+INPUT[:] = [("main", True)]
+w.switch_profile("Default")
+w.act_profile_rename.trigger()
+pump(0.3)
+w.load_presets_list()
+check("renaming Default keeps its presets (the old folder)", CFGM.active_profile_name() == "main" and CFGM.presets_dir() == paths.PRESETS_DIR and w.list_presets.count() == len(old_presets) + 4, (w.list_presets.count(), len(old_presets)))
+INPUT[:] = [("Default", True)]
+w.act_profile_rename.trigger()
+pump(0.3)
+check("and back", CFGM.active_profile_name() == "Default")
+
+# --- new-profile refusals
+DIALOGS.clear()
+n_prof = len(CFGM.profile_names())
+INPUT[:] = [("Dup A", True), str(SPT)]
+w.act_profile_new.trigger()
+d = last_dialog("Cannot Create Profile")
+check("a second profile for the same SPT folder is refused, naming the profile that has it", d is not None and "already used by the profile 'Default'" in d["text"], d)
+check("...and nothing was created", len(CFGM.profile_names()) == n_prof and CFGM.active_profile_name() == "Default")
+for name in ("second install", "", "z" * 41):
+    DIALOGS.clear()
+    INPUT[:] = [(name, True), str(SPT_B)]
+    w.act_profile_new.trigger()
+    check(f"new profile named {name[:12]!r} is refused", last_dialog("Cannot Create Profile") is not None and len(CFGM.profile_names()) == n_prof, DIALOGS[-2:])
+INPUT[:] = [("Cancelled", False)]
+w.act_profile_new.trigger()
+INPUT[:] = [("Cancelled", True), ""]
+w.act_profile_new.trigger()
+check("cancelling either step creates nothing", len(CFGM.profile_names()) == n_prof)
+ANSWER["question"] = QMessageBox.No
+INPUT[:] = [("Declined", True), str(SPT_B / "SPT_Runtime")]
+DIALOGS.clear()
+w.act_profile_new.trigger()
+check("answering No to the confirmation creates nothing; an unreadable version says so", len(CFGM.profile_names()) == n_prof and "version unknown" in last_dialog("New Profile")["text"], DIALOGS[-1:])
+ANSWER["question"] = QMessageBox.Yes
+
+# --- a profile whose SPT folder is gone: cannot be switched to, can be deleted
+gone = Path("/tmp/ui_gone_install")
+hidden = Path("/tmp/ui_gone_install_hidden")
+for p_ in (gone, hidden):
+    shutil.rmtree(p_, ignore_errors=True)
+(gone / ".staged").mkdir(parents=True)
+(gone / "precious.txt").write_text("keep me")
+(gone / ".staged/mod.txt").write_text("staged")
+CFGM.add_profile("Gone", gone)
+gone_presets = CFGM.presets_dir("Gone")
+gone_presets.mkdir(parents=True, exist_ok=True)
+(gone_presets / "keep.json").write_text("{}")
+shutil.move(str(gone), str(hidden))  # the drive is not mounted
+w._refresh_profile_ui()
+DIALOGS.clear()
+check("a profile whose folder is missing is refused with the path in the message", w.switch_profile("Gone") is False and last_dialog("Cannot Switch Profile") is not None and str(gone) in last_dialog("Cannot Switch Profile")["text"] and CFGM.active_profile_name() == "Default")
+INPUT[:] = [("Gone", True)]
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.No]  # delete it; keep its presets
+w.act_profile_delete.trigger()
+pump(0.3)
+check("it can be deleted", "Gone" not in CFGM.profile_names() and "Gone" not in [w.combo_profile.itemText(i) for i in range(w.combo_profile.count())], CFGM.profile_names())
+check("deleting only removed the entry: its presets, staging folder and install are untouched", (gone_presets / "keep.json").exists() and (hidden / "precious.txt").exists() and (hidden / ".staged/mod.txt").exists())
+shutil.rmtree(hidden)
+
+# --- delete: the active and the last profile cannot be deleted; deleting presets only when asked
+tmp_install = Path("/tmp/ui_temp_install")
+shutil.rmtree(tmp_install, ignore_errors=True)
+tmp_install.mkdir()
+CFGM.add_profile("Temp", tmp_install)
+tp = CFGM.presets_dir("Temp")
+tp.mkdir(parents=True, exist_ok=True)
+(tp / "t.json").write_text("{}")
+w._refresh_profile_ui()
+DIALOGS.clear()
+INPUT[:] = [("Temp", True)]
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]  # delete it, and its presets too
+w.act_profile_delete.trigger()
+pump(0.3)
+check("deleting with 'also delete presets' removes that profile's presets and nothing else", "Temp" not in CFGM.profile_names() and not (tp / "t.json").exists() and tmp_install.exists() and len(list(paths.PRESETS_DIR.glob("*.json"))) >= len(old_presets), CFGM.profile_names())
+ANSWER["seq"] = []
+try:
+    CFGM.delete_profile("Default")
+    refused = False
+except CFGM.ProfileError:
+    refused = True
+check("the profile in use cannot be deleted", refused and "Default" in CFGM.profile_names())
+INPUT[:] = [("Second Install", True)]
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.No]
+w.act_profile_delete.trigger()
+pump(0.3)
+DIALOGS.clear()
+w.act_profile_delete.trigger()
+d = last_dialog("Cannot Delete Profile")
+check("with one profile left Delete… says the last one cannot be deleted", CFGM.profile_names() == ["Default"] and d is not None and "last profile" in d["text"], (CFGM.profile_names(), d))
+check("one profile left: the dropdown shows just it, and the install is untouched", w.combo_profile.count() == 1 and (SPT_B / "BepInEx/plugins/ModOnlyB").is_symlink(), w.combo_profile.count())
+shot(w, "profiles")
+
+# --- put the world back for the sections after this one
+ANSWER["question"], ANSWER["seq"] = None, []
+mw.is_server_running, mw.running_client_apps = _real_finders
+PROC["server"], PROC["apps"] = False, []
+w.dep_queue = []
+reset_sandbox()
+paths.apply_spt_root(SPT, SPT / ".staged")
+paths.ensure_dirs()
+json.dump(CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+forge_fresh("ok")
+shutil.rmtree(SPT_B, ignore_errors=True)
+shutil.rmtree(tmp_install, ignore_errors=True)
+
+# ================================================================================================
 if LIVE:
     section("17. LIVE: catalog sync and a real download from the Forge")
     import urllib.request  # noqa: E402,F401
@@ -2369,6 +2922,61 @@ pump(0.8)
 check("with the Forge unreachable it says so and still reports what the catalog knew", TOASTS[-1].startswith("Couldn't reach the Forge, so this is what the catalog already knew. ") and "1 update(s) available" in TOASTS[-1], TOASTS[-1])
 browse_tab.RSSFetcherThread = real_sync
 SYNC["mode"] = "new"
+
+# ================================================================================================
+section("21b. Toolbars, dropdowns and the profile selector")
+from PySide6.QtCore import QItemSelectionModel  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtWidgets import QLayout, QStyledItemDelegate  # noqa: E402
+
+from spt_stash.ui.theme import SURFACE, SURFACE_3  # noqa: E402
+
+w.setMinimumSize(0, 0)  # a tiling window manager can make the window narrower than its minimum
+w.centralWidget().setMinimumSize(0, 0)
+if w.layout():
+    w.layout().setSizeConstraint(QLayout.SetNoConstraint)
+go(0)
+for width_ in (1274, 1180):
+    w.resize(width_, 760)
+    pump(0.5)
+    right_ = w.installed_search.mapTo(w, w.installed_search.rect().topRight()).x()
+    chip_ = w.chip_all.mapTo(w, w.chip_all.rect().topLeft()).x()
+    check(f"at {width_}px the Installed search field gives way to the filter chips instead of sitting under them", right_ < chip_ and w.installed_search.width() >= 100, (right_, chip_, w.installed_search.width()))
+w.resize(1500, 760)
+pump(0.5)
+check("with room it is back at its full width", w.installed_search.width() == 320, w.installed_search.width())
+check("every dropdown takes the stylesheet's item rules", all(isinstance(c.itemDelegate(), QStyledItemDelegate) for c in (w.combo_profile, w.combo_category, w.combo_sort)))
+check("the dropdowns have a drawn arrow (so they look like dropdowns)", "combo-arrow.png" in w.styleSheet() and (paths.CACHE_DIR / "combo-arrow.png").is_file(), w.styleSheet().count("combo-arrow"))
+go(2)
+w.combo_sort.showPopup()
+pump(0.4)
+view_ = w.combo_sort.view()
+idx_ = view_.model().index(1, 0)
+view_.selectionModel().select(idx_, QItemSelectionModel.ClearAndSelect)
+pump(0.3)
+img_ = view_.window().grab().toImage()
+
+
+def px_(row):
+    r_ = view_.visualRect(view_.model().index(row, 0))
+    c_ = view_.viewport().mapTo(view_.window(), r_.center())
+    return img_.pixelColor(c_.x() + r_.width() // 2 - 6, c_.y()).name()  # the row's right edge: clear of its text
+
+
+check("a dropdown list highlights its selected/hovered row, and only that row", px_(1) == QColor(SURFACE_3).name() and px_(3) == QColor(SURFACE).name(), (px_(1), px_(3)))
+w.combo_sort.hidePopup()
+pump(0.2)
+check("the profile menu button says what it is", w.btn_profile_menu.text() == "Manage" and w.btn_profile_menu.menu() is not None, w.btn_profile_menu.text())
+from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtWidgets import QFrame  # noqa: E402
+
+sb_, lab_ = w.findChild(QFrame, "sidebar"), w.lbl_profile_spt
+img_ = w.grab().toImage()
+in_ = lab_.mapTo(w, QPoint(lab_.width() - 8, lab_.height() // 2))  # the label's right end: no text there
+beside_ = sb_.mapTo(w, QPoint(sb_.width() - 4, lab_.mapTo(sb_, QPoint(0, lab_.height() // 2)).y()))  # the sidebar at the same height
+check("the SPT version under the profile selector sits on the sidebar, not on a darker strip", img_.pixelColor(in_) == img_.pixelColor(beside_), (img_.pixelColor(in_).name(), img_.pixelColor(beside_).name()))
+w.resize(1180, 760)
+go(0)
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")

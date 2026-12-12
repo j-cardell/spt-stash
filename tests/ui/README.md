@@ -25,3 +25,5 @@ prints the last few dialogs shown, which is usually enough to see why.
 **README screenshots:** `tests/ui/readme_shots.sh` retakes the Installed and Install tab shots in `docs/screenshots/` from made-up mods, so no one's own mod list ends up in the repo.
 
 It is not part of `run_tests.py`: that one stays fast and needs no container.
+
+**Profiles (section 21):** two installs are built in the container (`/spt` as SPT 4.1.6 and `/spt2` as 5.0.0, via `build_install()`, with fake server and launcher scripts that log which install ran them). The server and game finders (`mw.is_server_running`, `mw.running_client_apps`) are replaced by a fake for that section, so it never looks at real processes. `tree()` lists an install's files and links, to prove nothing crossed over.

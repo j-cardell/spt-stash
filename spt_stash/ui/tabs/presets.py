@@ -3,7 +3,6 @@
 
 import html
 import json
-import re
 import time
 from pathlib import Path
 
@@ -27,8 +26,9 @@ from PySide6.QtWidgets import (
 from ... import paths
 from ...catalog.dependencies import check_dep_status
 from ...catalog.matching import find_best_catalog_match_global
+from ...config import presets_dir
 from ...manifest import generate_html_stash_manifest
-from ...paths import PRESETS_DIR
+from ...presetfiles import PresetError, is_plain_name, preset_filename, read_preset_file, spt_major
 from ...staging.links import create_relative_symlink
 from ...staging.metadata import load_mod_meta
 from ..dialogs import SavePresetDialog
@@ -60,7 +60,7 @@ def setup_presets_tab(self):
     btn_new_preset.clicked.connect(lambda: self.create_preset_from_stash())
     top_row.addWidget(btn_new_preset)
 
-    btn_import_p = QPushButton("Import File")
+    btn_import_p = QPushButton("Import…")
     btn_import_p.setProperty("role", "ghost")
     btn_import_p.setProperty("size", "sm")
     btn_import_p.clicked.connect(lambda: self.import_preset_file())
@@ -108,6 +108,14 @@ def setup_presets_tab(self):
     self.btn_apply_preset.setIconSize(QSize(14, 14))
     bot_p_layout.addWidget(self.btn_apply_preset)
 
+    self.btn_export_preset_file = QPushButton("Export…")
+    self.btn_export_preset_file.setProperty("role", "ghost")
+    self.btn_export_preset_file.setProperty("size", "lg")
+    self.btn_export_preset_file.setToolTip("Save this preset as a .json file to share or to import into another profile")
+    self.btn_export_preset_file.clicked.connect(self.export_preset_file)
+    self.btn_export_preset_file.setEnabled(False)
+    bot_p_layout.addWidget(self.btn_export_preset_file)
+
     self.btn_export_preset = QPushButton("Export HTML")
     self.btn_export_preset.setProperty("role", "ghost")
     self.btn_export_preset.setProperty("size", "lg")
@@ -137,6 +145,7 @@ def load_presets_list(self):
     self.list_presets.clear()
     self.btn_apply_preset.setEnabled(False)
     self.btn_export_preset.setEnabled(False)
+    self.btn_export_preset_file.setEnabled(False)
     self.btn_delete_preset.setEnabled(False)
     self.web_preset_detail.setHtml(
         f"<div style='color:{TEXT_MUTED}; text-align:center; margin-top:80px; font-size:14px;'>"
@@ -145,7 +154,7 @@ def load_presets_list(self):
     )
 
     presets = []
-    for p in PRESETS_DIR.glob("*.json"):
+    for p in presets_dir().glob("*.json"):
         try:
             with open(p, encoding="utf-8") as f:
                 data = json.load(f)
@@ -196,6 +205,7 @@ def on_preset_selected(self):
     if not items:
         self.btn_apply_preset.setEnabled(False)
         self.btn_export_preset.setEnabled(False)
+        self.btn_export_preset_file.setEnabled(False)
         self.btn_delete_preset.setEnabled(False)
         return
 
@@ -204,6 +214,7 @@ def on_preset_selected(self):
 
     self.btn_apply_preset.setEnabled(True)
     self.btn_export_preset.setEnabled(True)
+    self.btn_export_preset_file.setEnabled(True)
     self.btn_delete_preset.setEnabled(True)
 
     name = html.escape(preset.get("name", "Preset"))
@@ -361,9 +372,7 @@ def create_preset_from_stash(self):
     dialog = SavePresetDialog(len(active_mods), getattr(self, "installed_spt_ver", None), self)
     if dialog.exec() == QDialog.Accepted:
         preset_name, desc = dialog.get_data()
-        safe_name = re.sub(r'[\/*?:"<>|]', "", preset_name).strip()
-        if not safe_name:
-            safe_name = "Untitled_Preset"
+        safe_name = preset_filename(preset_name)
 
         preset_data = {
             "name": preset_name,
@@ -373,8 +382,9 @@ def create_preset_from_stash(self):
             "mods": active_mods,
         }
 
-        save_path = PRESETS_DIR / f"{safe_name}.json"
+        save_path = presets_dir() / f"{safe_name}.json"
         try:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
             with open(save_path, "w", encoding="utf-8") as f:
                 json.dump(preset_data, f, indent=2)
             self.load_presets_list()
@@ -477,6 +487,8 @@ def apply_selected_preset(self):
 
         # Legacy presets that stored raw folder names
         m_name = m.get("name", "")
+        if not is_plain_name(m_name):  # '../..' would be the SPT folder itself, and linking replaces what is at that path
+            continue
         if "server" in m.get("type", "Mod").lower():
             staged_p, live_p = paths.STAGED_SERVER / m_name, paths.SERVER_MODS_DIR / m_name
         else:
@@ -504,7 +516,7 @@ def export_selected_preset(self):
 
     preset = self.current_selected_preset
     name = preset.get("name", "Preset")
-    safe_name = re.sub(r'[\/*?:"<>|]', "", name).strip() or "Preset"
+    safe_name = preset_filename(name, "Preset")
 
     file_path, _ = QFileDialog.getSaveFileName(
         self, "Export Preset HTML Manifest", f"{safe_name}_manifest.html", "HTML Files (*.html);;All Files (*)"
@@ -525,45 +537,71 @@ def export_selected_preset(self):
         QMessageBox.critical(self, "Export Error", f"Failed exporting preset manifest: {e}")
 
 
-def import_preset_file(self):
-    file_path, _ = QFileDialog.getOpenFileName(
-        self, "Import Preset JSON File", "", "JSON Files (*.json *.html);;All Files (*)"
+def export_preset_file(self):
+    """Write the selected preset as a .json file that Import… (in any profile) reads back."""
+    preset = getattr(self, "current_selected_preset", None)
+    if not preset:
+        return
+    file_path, _ = QFileDialog.getSaveFileName(
+        self, "Export Preset", f"{preset_filename(preset.get('name'), 'Preset')}.json", "JSON Files (*.json);;All Files (*)"
     )
     if not file_path:
         return
+    try:
+        # file_path is bookkeeping for the Delete button, not part of a preset
+        data = {k: v for k, v in preset.items() if k != "file_path"}
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        self.toast.success(f"Exported preset to {Path(file_path).name}")
+    except Exception as e:
+        QMessageBox.critical(self, "Export Error", f"Failed exporting preset: {e}")
 
+
+def import_preset_file(self):
+    """Read a shared preset (.json, or an exported .html) into the active profile's presets."""
+    file_path, _ = QFileDialog.getOpenFileName(
+        self, "Import Preset File", "", "Preset Files (*.json *.html);;All Files (*)"
+    )
+    if not file_path:
+        return
     p = Path(file_path)
     try:
-        if p.suffix.lower() == ".html":
-            content = p.read_text(encoding="utf-8")
-            match = re.search(r'<script id="(?:stash-)?manifest-data" type="application/json">\s*(\{.*?\})\s*</script>', content, re.DOTALL)
-            if match:
-                data = json.loads(match.group(1))
-            else:
-                QMessageBox.critical(self, "Import Error", "Could not find valid manifest data inside the selected HTML file.")
-                return
-        else:
-            with open(p, encoding="utf-8") as f:
-                data = json.load(f)
-
-        if "name" not in data or "mods" not in data:
-            QMessageBox.critical(self, "Invalid Preset", "The selected file is not a valid SPT Stash preset JSON.")
+        data = read_preset_file(p)
+    except PresetError as e:
+        QMessageBox.critical(self, "Invalid Preset", f"{e}<br><br>Nothing was imported.")
+        return
+    name = data["name"]
+    theirs, mine = spt_major(data.get("spt_version")), spt_major(getattr(self, "installed_spt_ver", None))
+    if theirs is not None and mine is not None and theirs != mine:
+        reply = QMessageBox.question(
+            self,
+            "Different SPT Version",
+            f"<b>{html.escape(name)}</b> was made for {html.escape(data['spt_version'])}, and this profile has "
+            f"{html.escape(str(self.installed_spt_ver))}. Its mods may not work here.<br><br>Import it anyway?",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
             return
-
-        name = data.get("name", p.stem)
-        safe_name = re.sub(r'[\/*?:"<>|]', "", name).strip() or p.stem
-        target_path = PRESETS_DIR / f"{safe_name}.json"
-
+    target_path = presets_dir() / f"{preset_filename(name, p.stem)}.json"
+    if target_path.exists():
+        reply = QMessageBox.question(
+            self,
+            "Replace Preset",
+            f"This profile already has a preset file <b>{html.escape(target_path.name)}</b>. Replace it?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         with open(target_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-
-        self.load_presets_list()
-        if hasattr(self, "toast"):
-            self.toast.success(f"Imported preset '{name}'")
-        else:
-            QMessageBox.information(self, "Preset Imported", f"Preset <b>{name}</b> imported successfully!")
-    except Exception as e:
+    except OSError as e:
         QMessageBox.critical(self, "Import Error", f"Failed importing preset: {e}")
+        return
+    self.load_presets_list()
+    self.toast.success(f"Imported preset '{name}'")
 
 
 def delete_selected_preset(self):
