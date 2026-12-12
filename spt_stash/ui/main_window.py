@@ -12,10 +12,13 @@ from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -24,7 +27,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import paths
+from .. import config, paths
+from ..catalog import dependencies
 from ..catalog.updates import AppUpdateChecker
 from ..config import load_config
 from ..paths import apply_spt_root, ensure_dirs, find_app_icon, find_spt_root
@@ -50,7 +54,7 @@ from .tabs import performance as performance_tab
 from .tabs import presets as presets_tab
 from .theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE_2, TEXT, TEXT_MUTED, TOAST_BG, TOAST_BORDER, TOAST_TEXT
 from .toast import ToastManager
-from .widgets import _nav_pixmap
+from .widgets import ThemedComboBox, _nav_pixmap
 
 
 class SPTModManagerWindow(QMainWindow):
@@ -121,6 +125,32 @@ class SPTModManagerWindow(QMainWindow):
         brand_row.addWidget(lbl_name)
         brand_row.addStretch()
         sidebar_layout.addLayout(brand_row)
+
+        # Profile switcher: one named bundle of paths per SPT install
+        profile_row = QHBoxLayout()
+        profile_row.setContentsMargins(2, 0, 2, 0)
+        profile_row.setSpacing(4)
+        self.combo_profile = ThemedComboBox()
+        self.combo_profile.setToolTip("The SPT install SPT Stash is working on")
+        self.combo_profile.activated.connect(lambda _i: self.switch_profile(self.combo_profile.currentText()))
+        profile_row.addWidget(self.combo_profile, 1)
+        self.btn_profile_menu = QPushButton("Manage")
+        self.btn_profile_menu.setProperty("role", "ghost")
+        self.btn_profile_menu.setProperty("size", "sm")
+        self.btn_profile_menu.setToolTip("New, rename or delete a profile")
+        profile_menu = QMenu(self.btn_profile_menu)
+        self.act_profile_new = profile_menu.addAction("New profile\u2026")
+        self.act_profile_rename = profile_menu.addAction("Rename\u2026")
+        self.act_profile_delete = profile_menu.addAction("Delete\u2026")
+        self.act_profile_new.triggered.connect(lambda: self.new_profile())
+        self.act_profile_rename.triggered.connect(lambda: self.rename_profile())
+        self.act_profile_delete.triggered.connect(lambda: self.delete_profile())
+        self.btn_profile_menu.setMenu(profile_menu)
+        profile_row.addWidget(self.btn_profile_menu)
+        sidebar_layout.addLayout(profile_row)
+        self.lbl_profile_spt = QLabel("")
+        self.lbl_profile_spt.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; margin: 0 4px 10px 4px; background: transparent;")
+        sidebar_layout.addWidget(self.lbl_profile_spt)
 
         # Navigation list (replaces QTabWidget)
         self.nav_group = QButtonGroup(self)
@@ -267,6 +297,7 @@ class SPTModManagerWindow(QMainWindow):
         # Wire navigation buttons to switch stacked widget
         for idx, btn in enumerate(self.nav_buttons):
             btn.clicked.connect(lambda _checked, i=idx: self.tabs.setCurrentIndex(i))
+        self._refresh_profile_ui()
 
     # ------------------ Process & Server Controls ------------------
 
@@ -502,14 +533,184 @@ class SPTModManagerWindow(QMainWindow):
     def open_settings_dialog(self):
         dialog = SettingsDialog(self)
         if dialog.exec() == QDialog.Accepted:
-            cfg = load_config()
-            spt_root = Path(cfg["spt_path"]).resolve()
-            apply_spt_root(spt_root, cfg.get("staged_dir"))
-            ensure_dirs()
-
-            self.set_installed_spt_ver(detect_installed_spt_version(spt_root), refresh=False)  # the reload below redoes it
-            self.load_installed_mods()
+            self._apply_active_profile()
             self.toast.success("Settings saved and applied!")
+
+    # ------------------ Profiles ------------------
+
+    def _refresh_profile_ui(self):
+        names, active = config.profile_names(), config.active_profile_name()
+        self.combo_profile.blockSignals(True)
+        self.combo_profile.clear()
+        self.combo_profile.addItems(names)
+        self.combo_profile.setCurrentText(active)
+        self.combo_profile.blockSignals(False)
+        ver = getattr(self, "installed_spt_ver", None)
+        self.lbl_profile_spt.setText(ver or "SPT version unknown")
+
+    def _profile_switch_blocker(self):
+        """Why the SPT install cannot be changed right now, or None."""
+        if is_server_running():
+            return "The SPT server is running. Stop it before switching profiles."
+        apps = running_client_apps()
+        if apps:
+            return f"{' and '.join(apps)} is still open. Close it before switching profiles."
+        threads = ("installer_thread", "downloader_thread", "dep_downloader", "dep_installer")
+        if (
+            any(getattr(self, t, None) is not None and getattr(self, t).isRunning() for t in threads)
+            or getattr(self, "dep_queue", None)
+            or getattr(self, "target_mod_after_deps", None)
+            or getattr(self, "_launch_pending", False)
+        ):
+            return "A download or install is still running. Wait for it to finish before switching profiles."
+        return None
+
+    def _drop_forge_lookups(self):
+        """Forget every Forge question that was asked for the previous install: its answer must not land in the new one."""
+        for t in list(getattr(self, "forge_threads", ())):
+            try:
+                t.done.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            t.requestInterruption()  # the thread removes itself when it ends
+        self.forge_refining = False
+        self.forge_refine_again = False
+        self.install_lookup = None
+
+    def _apply_active_profile(self):
+        """Point everything at the active profile's install and redraw every tab that depends on it."""
+        cfg = load_config()
+        spt_root = Path(cfg["spt_path"]).resolve()
+        apply_spt_root(spt_root, cfg.get("staged_dir"))
+        ensure_dirs()
+        dependencies._index_cache = (0.0, {})  # the 'installed by Forge id' index belongs to the previous install
+        self._drop_forge_lookups()
+        self.dep_issues = {}
+        self.selected_mod_keys = set()  # ticked rows are matched by name: the other install's same-named mods must not look ticked
+        for thread, signal in (("dep_thread", "fetched"), ("fika_sync_thread", "updated")):
+            try:
+                getattr(getattr(self, thread, None), signal).disconnect()  # their answers are for the previous install
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+        self.current_selected_installed_mod = None
+        self.current_selected_preset = None
+        self._installed_detail_popup.hide()
+        self.clear_local_install()
+        self.set_installed_spt_ver(detect_installed_spt_version(spt_root), refresh=False)  # the reload below redoes it
+        self.load_installed_mods()
+        self.load_presets_list()
+        self._refresh_profile_ui()
+        self.check_server_status()
+
+    def switch_profile(self, name):
+        """Make `name` the active profile. Returns whether it is now active; says why if not."""
+        active = config.active_profile_name()
+        if name == active:
+            return True
+        reason = self._profile_switch_blocker()
+        target = config.profile_settings(name)
+        if not reason and target is None:
+            reason = f"There is no profile named '{name}'."
+        elif not reason and not Path(target["spt_path"]).expanduser().is_dir():
+            reason = (
+                f"The SPT folder of '{name}' was not found:\n\n{target['spt_path']}\n\n"
+                "Connect the drive or fix the path, or delete the profile."
+            )
+        if not reason:
+            try:
+                config.set_active_profile(name)
+            except config.ProfileError as e:
+                reason = str(e)
+        if not reason:
+            try:
+                self._apply_active_profile()
+            except Exception as e:  # e.g. its staging folder is on an unmounted drive: go back to the install that works
+                config.set_active_profile(active)
+                self._apply_active_profile()
+                reason = f"'{name}' could not be opened: {e}"
+        if reason:
+            self._refresh_profile_ui()  # puts the dropdown back on the profile that is still in use
+            QMessageBox.warning(self, "Cannot Switch Profile", reason)
+            return False
+        self.toast.success(f"Switched to profile '{name}'")
+        return True
+
+    def new_profile(self):
+        reason = self._profile_switch_blocker()  # creating a profile switches to it
+        if reason:
+            QMessageBox.warning(self, "Cannot Switch Profile", reason)
+            return
+        name, ok = QInputDialog.getText(self, "New Profile", "Name for the new profile:")
+        if not ok:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Select the SPT folder for this profile", str(Path.home()))
+        if not folder:
+            return
+        ver = detect_installed_spt_version(folder)
+        reply = QMessageBox.question(
+            self,
+            "New Profile",
+            f"Create profile <b>{html.escape(name.strip())}</b> for <code>{html.escape(folder)}</code>?<br><br>"
+            f"Detected: <b>{html.escape(ver or 'version unknown')}</b>.<br>"
+            "Its staging folder and scripts are set up next to that SPT folder, and SPT Stash switches to it.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            created = config.add_profile(name, folder)
+        except config.ProfileError as e:
+            QMessageBox.warning(self, "Cannot Create Profile", str(e))
+            return
+        self._refresh_profile_ui()
+        self.switch_profile(created)
+
+    def rename_profile(self):
+        old = config.active_profile_name()
+        new, ok = QInputDialog.getText(self, "Rename Profile", f"New name for '{old}':", text=old)
+        if not ok or new.strip() == old:
+            return
+        try:
+            config.rename_profile(old, new)
+        except config.ProfileError as e:
+            QMessageBox.warning(self, "Cannot Rename Profile", str(e))
+            return
+        self._refresh_profile_ui()
+        self.toast.success(f"Renamed to '{new.strip()}'")
+
+    def delete_profile(self):
+        active = config.active_profile_name()
+        others = [n for n in config.profile_names() if n != active]
+        if not others:
+            QMessageBox.warning(self, "Cannot Delete Profile", "The last profile cannot be deleted.")
+            return
+        name, ok = QInputDialog.getItem(self, "Delete Profile", "Profile to delete (the one in use cannot be):", others, 0, False)
+        if not ok:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Profile",
+            f"Delete profile <b>{html.escape(name)}</b>?<br><br>Only the profile is removed. Its mods, staging folder and "
+            "SPT install are not touched.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        also = QMessageBox.question(
+            self,
+            "Delete Profile",
+            "Also delete this profile's saved presets?<br><br>If you keep them, they stay in the presets folder.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) == QMessageBox.Yes
+        try:
+            config.delete_profile(name, delete_presets=also)
+        except config.ProfileError as e:
+            QMessageBox.warning(self, "Cannot Delete Profile", str(e))
+            return
+        self._refresh_profile_ui()
+        self.toast.success(f"Deleted profile '{name}'")
 
     def show_toast(
         self,
@@ -592,6 +793,7 @@ class SPTModManagerWindow(QMainWindow):
     create_preset_from_stash = presets_tab.create_preset_from_stash
     apply_selected_preset = presets_tab.apply_selected_preset
     export_selected_preset = presets_tab.export_selected_preset
+    export_preset_file = presets_tab.export_preset_file
     import_preset_file = presets_tab.import_preset_file
     delete_selected_preset = presets_tab.delete_selected_preset
 

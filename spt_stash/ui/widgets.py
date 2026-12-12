@@ -8,6 +8,7 @@ from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, 
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QComboBox,
     QGraphicsOpacityEffect,
     QLabel,
     QLineEdit,
@@ -168,6 +169,14 @@ class ToggleSwitch(QAbstractButton):
         painter.end()
 
 
+class ThemedComboBox(QComboBox):
+    """A dropdown whose list takes the stylesheet's item rules (hover highlight): Qt's default popup delegate ignores them."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setItemDelegate(QStyledItemDelegate(self))
+
+
 class SearchField(QWidget):
     """QLineEdit with a left-aligned search icon, matching V4 toolbar style."""
 
@@ -175,7 +184,10 @@ class SearchField(QWidget):
 
     def __init__(self, parent=None, width=320, placeholder="Search mods..."):
         super().__init__(parent)
-        self.setFixedWidth(width)
+        self._width = width
+        self.setMaximumWidth(width)  # it gives way before the buttons next to it do, instead of sitting under them
+        self.setMinimumWidth(min(width, 100))
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(32)
 
         self.line_edit = QLineEdit(self)
@@ -190,6 +202,13 @@ class SearchField(QWidget):
         icon_lbl.setStyleSheet("background: transparent;")
         icon_lbl.setFixedSize(14, 14)
         icon_lbl.move(10, (32 - 14) // 2)
+
+    def sizeHint(self):
+        return QSize(self._width, 32)
+
+    def resizeEvent(self, event):
+        self.line_edit.setGeometry(0, 0, self.width(), 32)
+        super().resizeEvent(event)
 
     def text(self):
         return self.line_edit.text()

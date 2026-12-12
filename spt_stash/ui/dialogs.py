@@ -13,7 +13,6 @@ from PySide6.QtCore import QSize, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -28,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..catalog.dependencies import is_dependency_installed
-from ..config import load_config, save_config
+from ..config import load_config, profile_using_spt, profile_using_staged_dir, save_config
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..staging.links import create_relative_symlink
 from ..system.hardware import find_umu_run, find_wine_prefix, get_available_proton_versions
@@ -46,7 +45,7 @@ from .theme import (
     TEXT,
     TEXT_MUTED,
 )
-from .widgets import _nav_pixmap
+from .widgets import ThemedComboBox, _nav_pixmap
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +71,12 @@ class SettingsDialog(QDialog):
         layout.setSpacing(12)
 
         self.cfg = load_config()
+        profile = self.cfg.get("active_profile", "Default")
+        self.setWindowTitle(f"Settings — SPT Stash ({profile})")
+        lbl_profile = QLabel(f"<small style='color: {TEXT_MUTED};'>The folders and scripts below belong to the profile "
+                             f"<b>{html.escape(profile)}</b>. Other settings apply to every profile.</small>")
+        lbl_profile.setWordWrap(True)
+        layout.addWidget(lbl_profile)
 
         def _row(label_text, help_text, line_edit, browse_handler):
             lbl = QLabel(f"<b>{label_text}</b>")
@@ -156,7 +161,7 @@ class SettingsDialog(QDialog):
             "Greed.exe (SVM) and Windows components.</small>"
         )
         help_proton.setWordWrap(True)
-        self.combo_proton = QComboBox()
+        self.combo_proton = ThemedComboBox()
 
         saved_proton = self.cfg.get("proton_runner", "auto")
         available_protons = get_available_proton_versions()
@@ -389,6 +394,25 @@ class SettingsDialog(QDialog):
                 "Missing Required Paths",
                 "<b>All path settings fields are required.</b><br><br>Please ensure no path "
                 "field is left blank before saving settings.",
+            )
+            return
+
+        other = profile_using_staged_dir(staged, exclude=self.cfg.get("active_profile"))
+        if other:
+            QMessageBox.warning(
+                self,
+                "Staging Folder Already Used",
+                f"The profile <b>{html.escape(other)}</b> already keeps its staged mods in that folder. "
+                "Two profiles sharing one stash would link each other's mods.",
+            )
+            return
+
+        other = profile_using_spt(spt, exclude=self.cfg.get("active_profile"))
+        if other:
+            QMessageBox.warning(
+                self,
+                "SPT Folder Already Used",
+                f"The profile <b>{html.escape(other)}</b> already uses that SPT folder. Two profiles cannot share one install.",
             )
             return
 

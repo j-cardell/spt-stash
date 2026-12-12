@@ -45,6 +45,18 @@ def server_mods_dir(spt_root: Path) -> Path:
     return Path(spt_root) / "SPT_Runtime" / "user" / "mods"
 
 
+def configured_spt_path(cfg) -> str | None:
+    """The spt_path in a parsed config.json: the active profile's, else a legacy flat one."""
+    try:
+        profiles = cfg.get("profiles")
+        if isinstance(profiles, dict) and profiles:
+            active = profiles.get(cfg.get("active_profile")) or next(iter(profiles.values()))
+            return active.get("spt_path") or None
+        return cfg.get("spt_path") or None
+    except Exception:
+        return None
+
+
 def find_spt_root() -> Path:
     """Locate the SPT installation root: env var → config file → common paths."""
     if "SPT_PATH" in os.environ and Path(os.environ["SPT_PATH"]).exists():
@@ -54,8 +66,9 @@ def find_spt_root() -> Path:
         try:
             with open(CONFIG_FILE) as f:
                 cfg = json.load(f)
-                if "spt_path" in cfg and Path(cfg["spt_path"]).exists():
-                    return Path(cfg["spt_path"]).resolve()
+                spt = configured_spt_path(cfg)
+                if spt and Path(spt).exists():
+                    return Path(spt).resolve()
         except Exception:
             pass
 

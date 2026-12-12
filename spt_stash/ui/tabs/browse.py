@@ -8,7 +8,6 @@ from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -38,7 +37,7 @@ from ...system.hardware import detect_installed_spt_version
 from ...version import spt_compatible
 from ..dialogs import StageInstallDialog
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, TEXT, TEXT_MUTED, WARNING
-from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, _nav_pixmap
+from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, ThemedComboBox, _nav_pixmap
 
 
 def setup_browse_tab(self):
@@ -53,12 +52,12 @@ def setup_browse_tab(self):
     self.browse_search.textChanged.connect(self.filter_remote_mods)
     filter_layout.addWidget(self.browse_search)
 
-    self.combo_category = QComboBox()
+    self.combo_category = ThemedComboBox()
     self.combo_category.addItem("All Categories")
     self.combo_category.currentTextChanged.connect(self.filter_remote_mods)
     filter_layout.addWidget(self.combo_category)
 
-    self.combo_sort = QComboBox()
+    self.combo_sort = ThemedComboBox()
     self.combo_sort.addItems(
         [
             "Sort: Newest",

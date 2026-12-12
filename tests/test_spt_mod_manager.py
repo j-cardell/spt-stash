@@ -209,11 +209,20 @@ class TestSPTModManagerCore(unittest.TestCase):
 
     def test_app_stylesheet(self):
         """Test global QSS stylesheet generation."""
-        from spt_stash.ui.styles import get_app_stylesheet
-        qss = get_app_stylesheet()
+        from PySide6.QtWidgets import QApplication
+
+        from spt_stash.ui import styles
+        self._app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(styles, "CACHE_DIR", Path(d)):
+            qss = styles.get_app_stylesheet()
+            self.assertTrue((Path(d) / "combo-arrow.png").is_file())  # the dropdown arrow is drawn into the cache
+            self.assertIn(f'image: url("{Path(d).as_posix()}/combo-arrow.png")', qss)  # quoted: a cache folder may hold spaces
         self.assertIn("#sidebar", qss)
         self.assertIn("QPushButton[role=\"primary\"]", qss)
         self.assertIn("QCheckBox", qss)
+        # dropdown lists and menus highlight the item under the mouse
+        self.assertIn("QComboBox QAbstractItemView::item:hover", qss)
+        self.assertIn("QMenu::item:selected", qss)
 
     def test_main_window_init(self):
         """Test MainWindow and toast manager initialization in headless Qt."""
@@ -787,7 +796,10 @@ class TestSPTModManagerCore(unittest.TestCase):
             try:
                 depissues.ignore_dep(fika)
                 depissues.ignore_dep(fika)  # twice: still one entry
-                self.assertEqual(json.load(open(config.CONFIG_FILE))["ignored_deps"], [fika["link"]])
+                self.assertEqual(config.load_config()["ignored_deps"], [fika["link"]])
+                on_disk = json.load(open(config.CONFIG_FILE))  # it is kept per profile, not as a global
+                self.assertNotIn("ignored_deps", on_disk)
+                self.assertEqual(on_disk["profiles"]["Default"]["ignored_deps"], [fika["link"]])
                 out = depissues.issues_by_mod(issues, depissues.ignored_deps())
             finally:
                 config.CONFIG_FILE = old
@@ -1271,6 +1283,375 @@ class TestSPTModManagerCore(unittest.TestCase):
             me = run(releases, **over)  # not newer / nothing fits / not answered yet / the user skipped it: stays hidden
             self.assertEqual((me.update_info, me.update_summary["needs_other_spt"]), ({}, ["H"]), (releases, over))
         F.clear_cache()
+
+
+class TestProfiles(unittest.TestCase):
+    """Profiles: config migration, flattening, rules, per-profile presets, and reading shared presets."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg_file = self.root / "cfg" / "config.json"
+        self.cfg_file.parent.mkdir()
+        self.presets = self.root / "cfg" / "presets"
+        for target, attr, val in ((config, "CONFIG_FILE", self.cfg_file), (paths, "CONFIG_FILE", self.cfg_file), (paths, "PRESETS_DIR", self.presets)):
+            p = mock.patch.object(target, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._tmp.cleanup)
+        self.a, self.b = self.root / "installA", self.root / "installB"
+        self.a.mkdir()
+        self.b.mkdir()
+        self.backup = self.cfg_file.with_name("config.json.pre-profiles")
+
+    def flat_config(self, **extra):
+        cfg = {"spt_path": str(self.a), "staged_dir": str(self.a / ".staged"), "server_script": str(self.a / "s.sh"),
+               "launcher_script": str(self.a / "l.sh"), "wine_prefix": "/pfx", "ignored_deps": ["x"], "enable_gamemode": True,
+               "proton_runner": "GE", **extra}
+        self.cfg_file.write_text(json.dumps(cfg))
+        return cfg
+
+    def disk(self):
+        return json.loads(self.cfg_file.read_text())
+
+    def test_flat_config_reads_as_default_profile_without_touching_the_file(self):
+        flat = self.flat_config()
+        before = self.cfg_file.read_bytes()
+        loaded = config.load_config()
+        self.assertEqual(config.profile_names(), ["Default"])
+        for k, v in flat.items():
+            self.assertEqual(loaded[k], v)
+        self.assertEqual(loaded["active_profile"], "Default")
+        self.assertEqual(self.cfg_file.read_bytes(), before)  # loading never rewrites
+        self.assertFalse(self.backup.exists())
+
+    def test_first_save_migrates_keeps_data_and_backs_up_once(self):
+        flat = self.flat_config()
+        original = self.cfg_file.read_text()
+        cfg = config.load_config()
+        cfg["enable_gamemode"] = False
+        config.save_config(cfg)
+        disk = self.disk()
+        self.assertEqual(disk["active_profile"], "Default")
+        prof = disk["profiles"]["Default"]
+        self.assertEqual({k: prof[k] for k in config.PROFILE_KEYS}, {k: flat[k] for k in config.PROFILE_KEYS})
+        self.assertEqual(prof["presets_slug"], "")  # the existing presets folder stays Default's
+        self.assertIs(disk["enable_gamemode"], False)
+        self.assertEqual(disk["proton_runner"], "GE")
+        for k in config.PROFILE_KEYS:
+            self.assertNotIn(k, disk)  # per-install keys are no longer global
+        self.assertEqual(self.backup.read_text(), original)
+        # saving again never replaces the backup
+        config.save_config(dict(config.load_config(), enable_gamemode=True))
+        self.assertEqual(self.backup.read_text(), original)
+        self.assertTrue(config.load_config()["enable_gamemode"])
+
+    def test_already_migrated_file_gets_no_backup_and_roundtrips(self):
+        self.flat_config()
+        config.save_config(config.load_config())
+        self.backup.unlink()
+        before = self.disk()
+        config.save_config(config.load_config())
+        self.assertEqual(self.disk(), before)
+        self.assertFalse(self.backup.exists())
+
+    def test_corrupt_file_behaves_as_before_and_is_not_overwritten_by_loading(self):
+        self.cfg_file.write_text("{ not json")
+        cfg = config.load_config()
+        self.assertEqual(cfg["active_profile"], "Default")
+        self.assertIn("spt_path", cfg)
+        self.assertEqual(self.cfg_file.read_text(), "{ not json")
+        for text in ("[1, 2]", '"x"', "null"):
+            self.cfg_file.write_text(text)
+            self.assertIn("staged_dir", config.load_config())
+            self.assertEqual(self.cfg_file.read_text(), text)
+        self.assertFalse(self.backup.exists())
+
+    def test_saving_over_a_corrupt_file_keeps_a_copy(self):
+        self.cfg_file.write_text("{ not json")
+        config.save_config(config.load_config())
+        self.assertEqual(self.backup.read_text(), "{ not json")
+        self.assertEqual(config.profile_names(), ["Default"])
+
+    def test_no_config_at_all_then_first_save(self):
+        self.assertFalse(self.cfg_file.exists())
+        self.assertEqual(config.profile_names(), ["Default"])
+        config.save_config(config.load_config())
+        self.assertTrue(self.cfg_file.exists())
+        self.assertFalse(self.backup.exists())  # nothing to back up
+
+    def test_save_writes_profile_keys_to_the_profile_and_the_rest_global(self):
+        self.flat_config()
+        config.save_config(config.load_config())
+        config.add_profile("Beta", self.b)
+        config.set_active_profile("Beta")
+        cfg = config.load_config()
+        self.assertEqual(cfg["spt_path"], str(self.b.resolve()))
+        self.assertEqual(cfg["enable_gamemode"], True)  # global, shared
+        self.assertNotIn("ignored_deps", cfg)  # Default's list is not Beta's
+        cfg["ignored_deps"] = ["beta-only"]
+        cfg["wine_prefix"] = "/beta-pfx"
+        cfg["enable_gamemode"] = False
+        config.save_config(cfg)
+        disk = self.disk()
+        self.assertEqual(disk["profiles"]["Beta"]["ignored_deps"], ["beta-only"])
+        self.assertEqual(disk["profiles"]["Default"]["ignored_deps"], ["x"])
+        self.assertEqual(disk["profiles"]["Default"]["wine_prefix"], "/pfx")
+        self.assertEqual(disk["profiles"]["Beta"]["wine_prefix"], "/beta-pfx")
+        self.assertIs(disk["enable_gamemode"], False)
+        config.set_active_profile("Default")
+        self.assertEqual(config.load_config()["ignored_deps"], ["x"])
+        self.assertEqual(config.load_config()["wine_prefix"], "/pfx")
+        self.assertIs(config.load_config()["enable_gamemode"], False)
+
+    def test_a_stale_flat_dict_saves_into_its_own_profile(self):
+        self.flat_config()
+        config.save_config(config.load_config())
+        config.add_profile("Beta", self.b)
+        stale = config.load_config()  # Default
+        config.set_active_profile("Beta")
+        stale["wine_prefix"] = "/changed"
+        config.save_config(stale)
+        self.assertEqual(self.disk()["profiles"]["Default"]["wine_prefix"], "/changed")
+        self.assertNotIn("wine_prefix", self.disk()["profiles"]["Beta"])
+        self.assertEqual(config.active_profile_name(), "Beta")
+
+    def test_find_spt_root_follows_the_active_profile(self):
+        self.flat_config()
+        config.save_config(config.load_config())
+        config.add_profile("Beta", self.b)
+        config.set_active_profile("Beta")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SPT_PATH", None)
+            self.assertEqual(paths.find_spt_root(), self.b.resolve())
+            config.set_active_profile("Default")
+            self.assertEqual(paths.find_spt_root(), self.a.resolve())
+
+    def test_new_profile_fills_defaults_from_its_spt_folder(self):
+        self.flat_config()
+        config.add_profile("  Beta  ", self.b)
+        self.assertEqual(config.profile_names(), ["Default", "Beta"])
+        s = config.profile_settings("Beta")
+        root = self.b.resolve()
+        self.assertEqual((s["spt_path"], s["staged_dir"], s["server_script"], s["launcher_script"]),
+                         (str(root), str(root / ".staged"), str(root / "server.sh"), str(root / "launcher.sh")))
+        self.assertEqual(config.active_profile_name(), "Default")  # creating does not switch; the window does
+
+    def test_name_rules(self):
+        self.flat_config()
+        for bad in ("", "   ", "x" * 41, "tab\there"):
+            with self.assertRaises(config.ProfileError, msg=repr(bad)):
+                config.add_profile(bad, self.b)
+        config.add_profile("x" * 40, self.b)  # exactly the limit is fine
+        c = self.root / "installC"
+        c.mkdir()
+        for dup in ("default", "DEFAULT", " Default ", "X" * 40):
+            with self.assertRaises(config.ProfileError, msg=dup):
+                config.add_profile(dup, c)
+        self.assertEqual(len(config.profile_names()), 2)
+
+    def test_two_profiles_cannot_share_an_spt_folder(self):
+        self.flat_config()
+        with self.assertRaises(config.ProfileError):
+            config.add_profile("Same", self.a)
+        with self.assertRaises(config.ProfileError):
+            config.add_profile("Same", self.root / "installA" / ".." / "installA")  # same folder, spelled differently
+        link = self.root / "link"
+        link.symlink_to(self.a)
+        with self.assertRaises(config.ProfileError):
+            config.add_profile("Same", link)
+        self.assertEqual(config.profile_using_spt(str(link)), "Default")
+        self.assertIsNone(config.profile_using_spt(str(self.a), exclude="Default"))
+        with self.assertRaises(config.ProfileError):
+            config.add_profile("Gone", self.root / "does-not-exist")
+        self.assertEqual(config.profile_names(), ["Default"])
+
+    def test_rename_rules_and_presets_follow(self):
+        self.flat_config()
+        config.add_profile("Beta", self.b)
+        slug_dir = config.presets_dir("Beta")
+        config.rename_profile("Beta", "Gamma")
+        self.assertEqual(config.profile_names(), ["Default", "Gamma"])
+        self.assertEqual(config.presets_dir("Gamma"), slug_dir)  # same folder: presets are not lost
+        self.assertEqual(config.profile_settings("Gamma")["spt_path"], str(self.b.resolve()))
+        config.rename_profile("Gamma", "GAMMA")  # only the case changes: allowed
+        self.assertEqual(config.profile_names(), ["Default", "GAMMA"])
+        for bad in ("default", "", "y" * 41):
+            with self.assertRaises(config.ProfileError):
+                config.rename_profile("GAMMA", bad)
+        with self.assertRaises(config.ProfileError):
+            config.rename_profile("nope", "Z")
+        config.rename_profile("Default", "Main")  # the legacy profile keeps the old presets folder
+        self.assertEqual(config.presets_dir("Main"), self.presets)
+        self.assertEqual(config.active_profile_name(), "Main")
+
+    def test_delete_rules(self):
+        self.flat_config()
+        config.add_profile("Beta", self.b)
+        staged = self.b / ".staged"
+        (staged / "client" / "M").mkdir(parents=True)
+        pdir = config.presets_dir("Beta")
+        pdir.mkdir(parents=True)
+        (pdir / "p.json").write_text("{}")
+        with self.assertRaises(config.ProfileError):
+            config.delete_profile("Default")  # the one in use
+        with self.assertRaises(config.ProfileError):
+            config.delete_profile("nope")
+        config.delete_profile("Beta")
+        self.assertEqual(config.profile_names(), ["Default"])
+        self.assertTrue((staged / "client" / "M").exists() and self.b.exists())  # never touches mods or installs
+        self.assertTrue((pdir / "p.json").exists())  # presets kept unless asked
+        config.set_active_profile("Default")
+        with self.assertRaises(config.ProfileError):
+            config.delete_profile("Default")  # the last one
+
+    def test_delete_can_also_delete_that_profiles_presets_only(self):
+        self.flat_config()
+        config.add_profile("Beta", self.b)
+        config.add_profile("Gamma", self.root)
+        for n in ("Beta", "Gamma"):
+            d = config.presets_dir(n)
+            d.mkdir(parents=True)
+            (d / "p.json").write_text("{}")
+        self.presets.mkdir(exist_ok=True)
+        (self.presets / "default.json").write_text("{}")
+        config.delete_profile("Beta", delete_presets=True)
+        self.assertFalse(config.presets_dir("Gamma").parent.joinpath("beta").exists())
+        self.assertTrue((config.presets_dir("Gamma") / "p.json").exists())
+        self.assertTrue((self.presets / "default.json").exists())
+        self.assertTrue(self.b.exists())
+
+    def test_a_profile_whose_folder_is_gone_can_still_be_deleted(self):
+        self.flat_config()
+        config.add_profile("Beta", self.b)
+        self.b.rmdir()
+        self.assertEqual(config.profile_settings("Beta")["spt_path"], str(self.b.resolve()))
+        config.delete_profile("Beta")
+        self.assertEqual(config.profile_names(), ["Default"])
+
+    def test_presets_dir_per_profile_and_slug_safety(self):
+        self.flat_config()
+        self.assertEqual(config.presets_dir(), self.presets)  # Default: the existing folder, nothing moved
+        tricky = ["../x", "..", "a/b\\c", "Ünï cödé", "日本語", "X", "x", "A B", "a_b"]
+        made = {}
+        for i, name in enumerate(tricky):
+            folder = self.root / f"inst{i}"
+            folder.mkdir()
+            try:
+                config.add_profile(name, folder)
+            except config.ProfileError:
+                self.assertIn(name.casefold(), [n.casefold() for n in config.profile_names()], name)  # only the case twin
+                continue
+            made[name] = config.presets_dir(name)
+        self.assertNotIn("x", made)  # 'x' collides with 'X' case-insensitively
+        base = (self.presets / "profiles").resolve()
+        for name, d in made.items():
+            self.assertEqual(d.resolve().parent, base, name)  # always directly inside presets/profiles/
+            self.assertNotIn("..", d.name)
+        self.assertEqual(len(set(made.values())), len(made))  # 'A B' and 'a_b' got different folders
+        self.assertGreaterEqual(len(made), 6)
+
+    def test_a_new_profile_never_inherits_a_deleted_profiles_kept_presets(self):
+        self.flat_config()
+        config.add_profile("Beta", self.b)
+        d = config.presets_dir("Beta")
+        d.mkdir(parents=True)
+        (d / "old.json").write_text("{}")
+        config.delete_profile("Beta")
+        config.add_profile("Beta", self.b)
+        self.assertNotEqual(config.presets_dir("Beta"), d)
+        self.assertEqual(list(config.presets_dir("Beta").glob("*.json")), [])
+
+    def test_set_active_unknown_profile_is_refused(self):
+        self.flat_config()
+        with self.assertRaises(config.ProfileError):
+            config.set_active_profile("nope")
+        self.assertEqual(config.active_profile_name(), "Default")
+
+    def test_unwritable_config_reports_and_does_not_raise(self):
+        self.flat_config()
+        with mock.patch.object(config, "CONFIG_FILE", self.root / "no-such-dir" / "deep" / "config.json"), \
+                mock.patch.object(Path, "mkdir", side_effect=OSError("read-only")):
+            self.assertFalse(config.save_config({"a": 1}))
+            with self.assertRaises(config.ProfileError):
+                config.add_profile("Beta", self.b)
+
+    def test_preset_filename_is_safe(self):
+        from spt_stash.presetfiles import preset_filename
+
+        self.assertEqual(preset_filename("../../etc/passwd"), "etcpasswd")
+        self.assertEqual(preset_filename("..."), "Untitled_Preset")
+        self.assertEqual(preset_filename(""), "Untitled_Preset")
+        self.assertEqual(preset_filename('a:b*c?"d'), "abcd")
+        self.assertEqual(preset_filename("x\x00y\ny"), "xyy")
+        self.assertLessEqual(len(preset_filename("z" * 500)), 100)
+        self.assertEqual(preset_filename(None, "F"), "F")
+
+    def test_a_preset_names_folders_not_paths(self):
+        from spt_stash.presetfiles import PresetError, is_plain_name, parse_preset_text, read_preset_file
+
+        for bad in ("../..", "..", ".", "", "  ", "a/b", "a\\b", "/etc", "x/../y", "a\x00b", None, 5):
+            self.assertFalse(is_plain_name(bad), repr(bad))
+        for good in ("SAIN", "Some Mod 1.2", "tarkin-HideoutCat", "Ünï cödé", "WTT-ServerCommonLib", "a..b", ".hidden"):
+            self.assertTrue(is_plain_name(good), good)
+        for bad in ("../..", "a/b", "a\\b", ".."):
+            with self.assertRaises(PresetError, msg=bad):
+                parse_preset_text(json.dumps({"name": "x", "mods": [{"name": "ok"}, {"name": bad, "type": "Client"}]}))
+        self.assertEqual(len(parse_preset_text(json.dumps({"name": "x", "mods": [{"name": "ok"}, {"name": "a..b"}]}))["mods"]), 2)
+        bom = self.root / "bom.json"
+        bom.write_bytes(b"\xef\xbb\xbf" + json.dumps({"name": "with bom", "mods": []}).encode())  # some editors add one
+        self.assertEqual(read_preset_file(bom)["name"], "with bom")
+
+    def test_a_profile_cannot_share_a_staging_folder_and_a_hand_edited_slug_stays_inside(self):
+        self.flat_config()
+        a, b = self.root / "instA", self.root / "instB"
+        a.mkdir()
+        b.mkdir()
+        config.add_profile("A", a)
+        staged_a = config.profile_settings("A")["staged_dir"]
+        self.assertEqual(config.profile_using_staged_dir(staged_a), "A")
+        self.assertEqual(config.profile_using_staged_dir(staged_a, exclude="A"), None)
+        self.assertEqual(config.profile_using_staged_dir(str(Path(staged_a) / ".." / ".staged")), "A")  # spelled differently
+        self.assertEqual(config.profile_using_staged_dir(str(b / ".staged")), None)
+        self.assertEqual(config.profile_using_staged_dir(""), None)
+        state = self.disk()
+        state["profiles"]["A"]["presets_slug"] = "../escape"  # a hand-edited config
+        self.cfg_file.write_text(json.dumps(state))
+        d = config.presets_dir("A").resolve()
+        self.assertEqual(d.parent, (self.presets / "profiles").resolve(), d)
+
+    def test_preset_import_validation(self):
+        from spt_stash.presetfiles import MAX_PRESET_BYTES, PresetError, parse_preset_text, read_preset_file, spt_major
+
+        good = {"name": " My Setup ", "description": "d", "spt_version": "SPT 4.1.6", "created_at": "t", "file_path": "/home/me/x",
+                "evil": 1, "mods": [{"name": "A", "title": "A mod", "type": "Client", "version": "1", "link": "l", "extra": {"x": 1}}]}
+        out = parse_preset_text(json.dumps(good))
+        self.assertEqual(out["name"], "My Setup")
+        self.assertEqual(out["mods"], [{"name": "A", "title": "A mod", "type": "Client", "version": "1", "link": "l"}])
+        self.assertNotIn("file_path", out)  # a path from someone else's machine never lands in our presets
+        self.assertNotIn("evil", out)
+        self.assertEqual(out["spt_version"], "SPT 4.1.6")
+        for bad in ("", "not json", "[]", "null", "42", '{"name": "x"}', '{"mods": []}', '{"name": "", "mods": []}',
+                    '{"name": 5, "mods": []}', '{"name": "x", "mods": "A"}', '{"name": "x", "mods": ["A"]}',
+                    '{"name": "x", "mods": [{"title": "no name"}]}', '{"name": "x", "mods": [{"name": 3}]}'):
+            with self.assertRaises(PresetError, msg=bad):
+                parse_preset_text(bad)
+        with self.assertRaises(PresetError):
+            parse_preset_text('{"name": "x", "mods": [], "pad": "' + "a" * (MAX_PRESET_BYTES + 1) + '"}')
+        self.assertEqual(parse_preset_text('{"name": "empty", "mods": []}')["mods"], [])
+        garbage = self.root / "g.json"
+        garbage.write_bytes(b"\xff\xfe\x00garbage")
+        with self.assertRaises(PresetError):
+            read_preset_file(garbage)
+        with self.assertRaises(PresetError):
+            read_preset_file(self.root / "missing.json")
+        html_file = self.root / "m.html"
+        html_file.write_text('<html><script id="stash-manifest-data" type="application/json">' + json.dumps(good) + "</script></html>")
+        self.assertEqual(read_preset_file(html_file)["name"], "My Setup")
+        html_file.write_text("<html>nothing</html>")
+        with self.assertRaises(PresetError):
+            read_preset_file(html_file)
+        self.assertEqual((spt_major("SPT 4.1.6"), spt_major("5.0.0"), spt_major(""), spt_major(None), spt_major("unknown")), (4, 5, None, None, None))
 
 
 if __name__ == "__main__":

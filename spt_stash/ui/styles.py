@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """SPT Stash — full QSS stylesheet generated from theme tokens."""
 
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap, QPolygonF
+
+from ..paths import CACHE_DIR
 from .theme import (
     ACCENT,
     ACCENT_DIM,
@@ -22,7 +26,28 @@ from .theme import (
 )
 
 
+def _combo_arrow() -> str:
+    """The small down arrow of a dropdown as a stylesheet `image:` value (a stylesheet can only point at a file)."""
+    path = CACHE_DIR / "combo-arrow.png"
+    if QGuiApplication.instance() is None:
+        return "none"  # a pixmap needs the application
+    try:
+        pm = QPixmap(10, 6)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(TEXT_MUTED))
+        p.drawPolygon(QPolygonF([QPointF(0.5, 0.5), QPointF(9.5, 0.5), QPointF(5, 5.5)]))
+        p.end()
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return f'url("{path.as_posix()}")' if pm.save(str(path)) else "none"
+    except OSError:
+        return "none"  # no arrow beats no window
+
+
 def get_app_stylesheet() -> str:
+    arrow = _combo_arrow()
     return f"""
 /* ── Base ─────────────────────────────────────────────────────────────── */
 QMainWindow, QWidget {{
@@ -128,13 +153,23 @@ QLineEdit, QComboBox {{
 }}
 QLineEdit:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox::down-arrow {{ image: {arrow}; width: 10px; height: 6px; margin-right: 8px; }}
 QComboBox QAbstractItemView {{
     background-color: {SURFACE};
     border: 1px solid {BORDER};
     color: {TEXT};
     selection-background-color: {SURFACE_2};
     selection-color: {ACCENT};
+    outline: none;
 }}
+QComboBox QAbstractItemView::item {{ padding: 6px 12px; min-height: 20px; }}
+QComboBox QAbstractItemView::item:hover, QComboBox QAbstractItemView::item:selected {{
+    background-color: {SURFACE_3};
+    color: {ACCENT};
+}}
+QMenu {{ background-color: {SURFACE}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 8px; padding: 6px; }}
+QMenu::item {{ padding: 8px 24px; border-radius: 4px; font-weight: 500; }}
+QMenu::item:selected {{ background-color: {SURFACE_3}; color: {ACCENT}; }}
 
 /* ── Filter chips ───────────────────────────────────────────────────────── */
 QPushButton[chip="true"] {{
