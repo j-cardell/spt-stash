@@ -24,7 +24,14 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync
-from ...catalog.workers import DependencyFetcherThread, RSSFetcherThread
+from ...catalog.forgecompat import (
+    compatible_mod_ids,
+    compatible_releases,
+    forge_version,
+    last_releases,
+    mod_id_from_link,
+)
+from ...catalog.workers import DependencyFetcherThread, ForgeQueryThread, RSSFetcherThread
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
@@ -162,11 +169,36 @@ def set_installed_spt_ver(self, ver, refresh=True):
     The Installed tab's update badges follow it; pass refresh=False when the caller reloads that tab right after."""
     self.installed_spt_ver = ver
     self.chk_installed_version.setText(f"Filter for Installed ({ver})" if ver else "Filter for Installed")
-    self.chk_installed_version.setToolTip("Hides mods that are not listed for your SPT version")
+    self.chk_installed_version.setToolTip("Hides mods the Forge does not list as compatible with your SPT version")
+    self.forge_ids = None  # the Forge's exact list for this version; until it arrives the badge rule filters
+    if ver:
+        run_forge(self, lambda stop: compatible_mod_ids(ver, stop=stop), lambda ids: _got_forge_ids(self, ver, ids))
     if hasattr(self, "remote_mods"):
         self.filter_remote_mods()
     if refresh and getattr(self, "all_installed_mods", None) and hasattr(self, "refresh_update_badges"):
         self.refresh_update_badges()  # which updates fit depends on the version
+
+
+def run_forge(self, fn, on_done):
+    """Run fn(stop) on a worker thread and call on_done(result) here on the UI thread (result None = Forge unknown)."""
+    t = ForgeQueryThread(fn, self)
+    self.__dict__.setdefault("forge_threads", set()).add(t)
+
+    def gone():
+        self.forge_threads.discard(t)
+        t.deleteLater()
+
+    t.done.connect(on_done)
+    t.finished.connect(gone)  # also runs for a stopped lookup, which never emits done
+    t.start()
+
+
+def _got_forge_ids(self, ver, ids):
+    if ids is None or ver != getattr(self, "installed_spt_ver", None):
+        return  # unknown, or the version changed while asking
+    self.forge_ids = ids
+    if hasattr(self, "remote_mods") and self.chk_installed_version.isChecked():
+        self.filter_remote_mods()
 
 
 def fetch_remote_mods(self, force_refresh=False):
@@ -224,17 +256,23 @@ def on_remote_mods_fetched(self, items):
 
 
 def filter_remote_mods(self):
+    self.install_lookup = None  # the list is rebuilt and the selection cleared
     query = self.browse_search.text().lower().strip()
     cat = self.combo_category.currentText()
     sort_mode = self.combo_sort.currentText() if hasattr(self, "combo_sort") else "Sort: Newest"
     only_compatible = self.chk_installed_version.isChecked() if hasattr(self, "chk_installed_version") else False
     installed_ver = getattr(self, "installed_spt_ver", None)
+    forge_ids = getattr(self, "forge_ids", None)
 
     filtered = []
     for mod in self.remote_mods:
-        mod_spt = mod.get("spt_version", "")
-        if only_compatible and not spt_compatible(installed_ver, mod_spt):
-            continue
+        if only_compatible:
+            mod_id = mod_id_from_link(mod.get("link"))
+            if forge_ids is not None and mod_id is not None:
+                if mod_id not in forge_ids:
+                    continue
+            elif not spt_compatible(installed_ver, mod.get("spt_version", "")):
+                continue
         if cat != "All Categories" and mod["category"] != cat:
             continue
         if query and query not in mod["title"].lower() and query not in mod["creator"].lower():
@@ -265,6 +303,29 @@ def filter_remote_mods(self):
             <div>{line}</div>
         </div>
     """)
+
+
+def _your_release_row(self, mod):
+    """A card row naming the release you would get when it is not the one this page shows (the page shows the newest)."""
+    rel = last_releases(mod_id_from_link(mod.get("link")), getattr(self, "installed_spt_ver", None))
+    if not rel or str(rel[0]["version"]) == str(mod.get("version")):
+        return ""
+    text = f"v{html.escape(str(rel[0]['version']))} is the newest release for SPT {html.escape(str(forge_version(self.installed_spt_ver)))} (v{html.escape(str(mod.get('version', '')))} is listed for {html.escape(str(mod.get('spt_version', '')))})"
+    return f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>For your SPT:</b></td><td><span style='color:{ACCENT}; font-weight:bold;'>{text}</span></td></tr>"
+
+
+def _look_up_your_release(self, mod):
+    """Ask the Forge, once, which release fits when this mod's page badge is not your SPT version, then redraw the card."""
+    ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(mod.get("link"))
+    badge = forge_version(mod.get("spt_version", ""))
+    if not ver or mod_id is None or not badge or badge == forge_version(ver) or last_releases(mod_id, ver) is not None:
+        return  # a release badged for exactly your SPT fits, and an answer we already hold needs no request
+
+    def show(rel):
+        if rel and (getattr(self, "current_selected_remote_mod", None) or {}).get("link") == mod.get("link"):  # still the selected one
+            self.web_detail.setHtml(self.render_mod_detail_html(mod))
+
+    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), show)
 
 
 def render_mod_detail_html(self, mod):
@@ -325,6 +386,7 @@ def render_mod_detail_html(self, mod):
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0; width:130px;'><b>Author:</b></td><td><b style='color:{ACCENT};'>{creator}</b></td></tr>
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Version:</b></td><td><span style='color:{TEXT}; font-weight:bold;'>v{ver}</span></td></tr>
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Target SPT:</b></td><td><span style='color:{SUCCESS}; font-weight:bold;'>{spt_ver}</span></td></tr>
+            {_your_release_row(self, mod)}
             <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Category:</b></td><td><span style='background-color:rgba(124,140,255,0.12); color:{ACCENT}; padding:2px 8px; border-radius:4px;'>{cat}</span></td></tr>
             {guid_html}
             {license_html}
@@ -357,6 +419,7 @@ def render_mod_detail_html(self, mod):
 
 
 def on_remote_mod_selected(self):
+    self.install_lookup = None  # an Install click still waiting for the Forge belongs to the old selection
     items = self.list_remote.selectedItems()
     if not items:
         self.btn_open_web.setEnabled(False)
@@ -392,6 +455,7 @@ def on_remote_mod_selected(self):
     self.btn_download_mod.setStyleSheet(self.btn_download_mod.styleSheet())
 
     self.web_detail.setHtml(self.render_mod_detail_html(mod))
+    _look_up_your_release(self, mod)
 
     # Fetch dependencies in background thread
     self.dep_thread = DependencyFetcherThread(mod, self)
@@ -448,14 +512,36 @@ def start_mod_download(self):
         QMessageBox.information(self, "Mod Enabled", f"<b>{mod['title']}</b> is now enabled in your game!")
         return
 
-    consented = not spt_compatible(getattr(self, "installed_spt_ver", None), mod.get("spt_version"))
+    ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(mod.get("link"))
+    if not ver or mod_id is None:
+        return _continue_install(self, mod, None)
+    self.btn_download_mod.setEnabled(False)
+    self.btn_download_mod.setText("Checking compatibility...")
+    token = self.install_lookup = object()  # only the newest click's answer counts
+    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), lambda rel: _continue_install(self, mod, rel, token))
+
+
+def _continue_install(self, mod, releases, token=None):
+    """The rest of an Install click, once the Forge has said which releases fit (None = unknown, [] = none)."""
+    if token is not None:
+        if getattr(self, "install_lookup", None) is not token:
+            return  # reselected, the list was rebuilt, or clicked again meanwhile: nothing to prompt for, button not ours
+        self.install_lookup = None
+    if getattr(self, "current_selected_remote_mod", None) is not mod:
+        return  # the user moved on while the Forge was asked
+    self.btn_download_mod.setEnabled(True)
+    self.btn_download_mod.setText("Install")
+    no_release = releases == []
+    if releases:  # install the newest release that works with this SPT, not the catalog's latest
+        mod = dict(mod, download_url=releases[0]["link"], version=releases[0]["version"])
+    consented = no_release or (releases is None and not spt_compatible(getattr(self, "installed_spt_ver", None), mod.get("spt_version")))
     deps_now = [d["title"] for d in mod.get("dependencies") or [] if d.get("status") != "ENABLED" and not d.get("installed")]
     also = (
         "<br><br>Its dependencies will not be checked against your SPT version either"
         + (f" ({html.escape(', '.join(deps_now))})" if deps_now else "")
         + "."
     )
-    if consented and not _ask_other_spt(self, mod["title"], mod.get("spt_version"), "Install anyway?" + also):
+    if consented and not _ask_other_spt(self, mod["title"], None if no_release else mod.get("spt_version"), "Install anyway?" + also):
         return  # the answer covers this mod's dependencies too
 
     if "dependencies" not in mod or mod["dependencies"] is None or not mod["dependencies"]:
@@ -511,16 +597,20 @@ def start_mod_download(self):
             self.btn_download_mod.setText("Install")
             return
         if reply == QMessageBox.Yes:
+            asked = set()  # dependencies the user already agreed to, so the queue does not ask about them again
             if not consented:  # a dependency not listed for this SPT: ask, instead of leaving the mod half-working
                 for d in missing_deps:
                     want = _spt_mismatch(self, d)
-                    if want and not _ask_other_spt(self, d["title"], want, "Install it anyway?"):
+                    if want and _ask_other_spt(self, d["title"], want, "Install it anyway?"):
+                        asked.update(k for k in (d["title"], d.get("link")) if k)
+                    elif want:
                         self.btn_download_mod.setEnabled(True)
                         self.btn_download_mod.setText("Install")
                         QMessageBox.information(
                             self, "Not Installed", f"Nothing was installed: you did not want {d['title']}, which {mod['title']} needs."
                         )
                         return
+            self.deps_consented, self.deps_asked = consented, asked
             self.start_dependency_queue_download(missing_deps, mod)
             return
 
@@ -555,7 +645,7 @@ def start_dependency_queue_download(self, missing_deps, target_mod):
             None,
         )
         if matched:
-            self.dep_queue.append(matched)
+            self.dep_queue.append({**matched, **dep} if dep.get("resolved") else matched)  # a resolved update keeps the release the Forge picked
         else:
             self.dep_queue.append(
                 {
@@ -599,11 +689,45 @@ def process_next_dependency_in_queue(self):
         return
 
     dep_mod = self.dep_queue.pop(0)
-    want = None if getattr(self, "target_mod_after_deps", None) else _spt_mismatch(self, dep_mod)  # a manual install asked already
+    asked = getattr(self, "target_mod_after_deps", None) or dep_mod.get("resolved")  # a manual install asked already; a resolved update was picked by the Forge for this SPT
+    want = None if asked else _spt_mismatch(self, dep_mod)
     if want:
         self.hide_download_progress()
         _queue_item_failed(self, dep_mod, f"listed for {want}, you have {self.installed_spt_ver}")
         return
+    ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(dep_mod.get("link"))
+    if not ver or mod_id is None or dep_mod.get("resolved"):
+        return _download_queue_item(self, dep_mod, None)
+
+    def looked_up(releases):
+        # No answer from the Forge: the mod being in its list only said some release fits, and the catalog's newest may
+        # not be it, so judge by the badge alone, as if the Forge's list were unknown.
+        want = None if releases is not None or asked else _spt_mismatch(self, dep_mod, use_forge_ids=False)
+        if want:
+            self.hide_download_progress()
+            _queue_item_failed(self, dep_mod, f"listed for {want}, you have {self.installed_spt_ver}")
+            return
+        _download_queue_item(self, dep_mod, releases)
+
+    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), looked_up)
+
+
+def _download_queue_item(self, dep_mod, releases):
+    """Download one queued item: the newest release the Forge says fits this SPT, else the catalog's (None = unknown)."""
+    if releases == []:
+        if _queue_item_failed(self, dep_mod, f"no release compatible with {self.installed_spt_ver}"):
+            self.hide_download_progress()
+            return
+        agreed = getattr(self, "deps_consented", False) or any(k and k in getattr(self, "deps_asked", ()) for k in (dep_mod["title"], dep_mod.get("link")))
+        if not agreed and not _ask_other_spt(self, dep_mod["title"], None, "Install it anyway?"):
+            self.dep_queue, self.target_mod_after_deps, self.deps_asked = [], None, set()  # a manual install's dependency: stop, like 'Not Installed'
+            self.hide_download_progress()
+            self.btn_download_mod.setEnabled(True)
+            self.btn_download_mod.setText("Install")
+            QMessageBox.information(self, "Not Installed", f"Nothing more was installed: you did not want {dep_mod['title']}.")
+            return
+    if releases:
+        dep_mod = dict(dep_mod, download_url=releases[0]["link"], version=releases[0]["version"])
     dl_url = dep_mod.get("download_url") or dep_mod.get("link")
 
     self.btn_download_mod.setEnabled(False)
@@ -618,7 +742,7 @@ def process_next_dependency_in_queue(self):
     self.dep_downloader.start()
 
 
-def _spt_mismatch(self, item):
+def _spt_mismatch(self, item, use_forge_ids=True):
     """The SPT version a queued item is listed for when that does not fit the installed one, or None when it fits."""
     by_link = [m for m in self.remote_mods if item.get("link") and m.get("link") == item["link"]]
     # An item with a link is that mod, so a different mod that shares its title is never used; without a link the
@@ -627,17 +751,21 @@ def _spt_mismatch(self, item):
     found = by_link[:1] or by_title
     if len(found) > 1:
         return None
-    want = (found[0] if found else item).get("spt_version")
-    return None if spt_compatible(getattr(self, "installed_spt_ver", None), want) else want
+    mod = found[0] if found else item
+    want, installed = mod.get("spt_version"), getattr(self, "installed_spt_ver", None)
+    ids, mod_id = getattr(self, "forge_ids", None), mod_id_from_link(mod.get("link") or item.get("link"))
+    if use_forge_ids and ids is not None and mod_id in ids:  # the Forge lists a release that fits (maybe an older one than the badge's)
+        return None
+    return None if spt_compatible(installed, want) else want
 
 
 def _ask_other_spt(self, title, want, question):
     """'<mod> is listed for SPT X, you have SPT Y. <question>' (default No). True when the user says Yes."""
+    listed = f"is listed for {html.escape(str(want))}, you have" if want else "has no release the Forge lists as compatible with"
     reply = QMessageBox.question(
         self,
         "Different SPT Version",
-        f"<b>{html.escape(title)}</b> is listed for {html.escape(str(want))}, "
-        f"you have {html.escape(str(self.installed_spt_ver))}.<br><br>{question}",
+        f"<b>{html.escape(title)}</b> {listed} {html.escape(str(self.installed_spt_ver))}.<br><br>{question}",
         QMessageBox.Yes | QMessageBox.No,
         QMessageBox.No,
     )

@@ -882,12 +882,395 @@ class TestSPTModManagerCore(unittest.TestCase):
                 # 4.1.6 installed: a badge at or above it is a maybe (offered); one below it, or for another major, is not
                 self.assertEqual(sorted(r["updates"]), ["Fits Mod", "Newer Mod", "Plain Mod"])
                 self.assertEqual(sorted(r["needs_other_spt"]), ["Five Mod", "Old Mod", "Stale Mod"])
+                # the hidden ones keep their details, so the Forge can be asked for an older release that fits
+                self.assertEqual(sorted(r["hidden"]), ["Five Mod", "Old Mod", "Stale Mod"])
+                self.assertTrue(all(i["link"] and i["latest"] and i["compare_current"] == "1.0.0" for i in r["hidden"].values()), r["hidden"])
                 # a 4.1.3 install is still offered the release badged 4.1.6 (and the 4.1.3 one)
                 self.assertEqual(sorted(find_mod_updates(mods, "SPT 4.1.3")["updates"]), ["Fits Mod", "Newer Mod", "Plain Mod", "Stale Mod"])
                 r = find_mod_updates(mods, None)  # unknown installed version: nothing is blocked
                 self.assertEqual((len(r["updates"]), r["needs_other_spt"]), (6, []))
                 r = find_mod_updates(mods, "SPT 5.0.0")
                 self.assertEqual(sorted(r["updates"]), ["Five Mod", "Plain Mod"])  # 5.0.0 install
+
+    def test_forgecompat(self):
+        """The Forge's exact compatibility answers: paging, caches, failures, newest first, id parsing. No network."""
+        from spt_stash.catalog import forgecompat as F
+
+        self.assertEqual(F.forge_version("SPT 4.1.6"), "4.1.6")
+        self.assertIsNone(F.forge_version("SPT 4.1"))
+        self.assertIsNone(F.forge_version(None))
+        self.assertEqual(F.mod_id_from_link("https://sp-mod.com/mod/2530/vertical-hideout"), 2530)
+        self.assertEqual(F.mod_id_from_link("https://sp-mod.com/mod/download/2530/vertical-hideout/1.1.1"), 2530)
+        self.assertIsNone(F.mod_id_from_link("https://sp-mod.com/mods?page=2"))
+        self.assertIsNone(F.mod_id_from_link(""))
+
+        calls = []
+
+        def fake(pages):
+            def get(url, timeout=8, tries=4, on_wait=None, stop=None):
+                calls.append(url)
+                if isinstance(pages, Exception):
+                    raise pages
+                n = int(re.search(r"[?&]page=(\d+)", url).group(1))
+                body = pages[n - 1]
+                return mock.Mock(read=lambda: body if isinstance(body, bytes) else json.dumps(body).encode())
+
+            return get
+
+        def page(data, last):
+            return {"success": True, "data": data, "meta": {"last_page": last}}
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CACHE_DIR", Path(d)):
+            F.clear_cache()
+            two = [page([{"id": 1}, {"id": 2}], 2), page([{"id": 3}], 2)]
+            with mock.patch.object(F, "urlopen_retry", fake(two)):
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {1, 2, 3})  # pages followed to last_page
+            self.assertEqual(len(calls), 2)
+            self.assertIn("filter[spt_version]=4.1.6", calls[0])
+            with mock.patch.object(F, "urlopen_retry", fake(OSError("offline"))):
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {1, 2, 3})  # memory cache hit, no request
+                F.clear_cache()
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {1, 2, 3})  # disk cache hit
+                self.assertIsNone(F.compatible_mod_ids("SPT 4.1.3"))  # nothing cached, Forge down: None, no raise
+            self.assertEqual(len(calls), 3)
+            self.assertFalse(list(Path(d).glob("*.tmp")))
+            # expiry: an old disk file is not trusted
+            F.clear_cache()
+            f = Path(d) / "forge_compat_4.1.6.json"
+            old = json.loads(f.read_text())
+            f.write_text(json.dumps(dict(old, time=time.time() - F.IDS_TTL - 5)))
+            with mock.patch.object(F, "urlopen_retry", fake([page([{"id": 9}], 1)])):
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {9})
+            # a corrupt cache file is ignored, and so are malformed answers
+            F.clear_cache()
+            f.write_text("{not json")
+            with mock.patch.object(F, "urlopen_retry", fake([page([{"id": 7}], 1)])):
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {7})
+            for bad in (b"<html>", {"success": False}, {"success": True, "data": "x"}, page([{"nope": 1}], 1)):
+                F.clear_cache()
+                f.unlink(missing_ok=True)
+                with mock.patch.object(F, "urlopen_retry", fake([bad])):
+                    self.assertIsNone(F.compatible_mod_ids("SPT 4.1.6"))
+            self.assertIsNone(F.compatible_mod_ids(None))  # unknown installed version: no request at all
+
+            # releases: newest first whatever the order, bad rows and foreign links dropped, cached, [] is an answer
+            F.clear_cache()
+            rel = lambda v, link=None: {"version": v, "link": link or f"https://sp-mod.com/mod/download/5/x/{v}"}  # noqa: E731
+            rows = [page([rel("1.9.0"), rel("1.10.0"), rel("2.0.0", "https://evil.example/x"), {"version": "", "link": "https://sp-mod.com/a"}], 2),
+                    page([rel("1.2.0")], 2)]
+            del calls[:]
+            with mock.patch.object(F, "urlopen_retry", fake(rows)):
+                got = F.compatible_releases(5, "SPT 4.1.6")
+                self.assertEqual([r["version"] for r in got], ["1.10.0", "1.9.0", "1.2.0"])
+                self.assertEqual(got[0]["link"], "https://sp-mod.com/mod/download/5/x/1.10.0")
+                self.assertEqual(F.compatible_releases(5, "SPT 4.1.6"), got)
+                self.assertEqual(F.cached_releases(5, "SPT 4.1.6"), got)
+                self.assertIsNone(F.cached_releases(5, "SPT 4.1.3"))
+            self.assertEqual(len(calls), 2)  # two pages once, then the cache
+            with mock.patch.object(F, "urlopen_retry", fake([page([], 1)])):
+                self.assertEqual(F.compatible_releases(6, "SPT 5.0.0"), [])
+                self.assertEqual(F.cached_releases(6, "SPT 5.0.0"), [])
+            with mock.patch.object(F, "urlopen_retry", fake(OSError("offline"))):
+                self.assertIsNone(F.compatible_releases(7, "SPT 4.1.6"))
+                self.assertIsNone(F.cached_releases(7, "SPT 4.1.6"))  # a failure is never remembered as an answer
+                self.assertIsNone(F.compatible_releases(None, "SPT 4.1.6"))
+            with mock.patch.object(F, "urlopen_retry", fake(InterruptedError("stop"))):
+                self.assertIsNone(F.compatible_releases(8, "SPT 4.1.6"))
+            real = F.time.time
+            with mock.patch.object(F.time, "time", lambda: real() + F.RELEASES_TTL + 1):
+                self.assertIsNone(F.cached_releases(5, "SPT 4.1.6"))  # expired
+            F.clear_cache()
+
+    def test_forgecompat_hardening(self):
+        """Stop checks, empty/future/corrupt cache handling, one fetch for concurrent callers, ordering, ASCII digits."""
+        import threading
+
+        from spt_stash.catalog import forgecompat as F
+
+        self.assertIsNone(F.forge_version("SPT \u0664.\u0661.\u0666"))  # non-ASCII digits are not a version
+        calls = []
+
+        def get(body, delay=0):
+            def fn(url, timeout=8, tries=4, on_wait=None, stop=None):
+                calls.append(url)
+                time.sleep(delay)
+                return mock.Mock(read=lambda: json.dumps(body(url)).encode())
+
+            return fn
+
+        def paged(url):
+            n = int(re.search(r"[?&]page=(\d+)", url).group(1))
+            return {"success": True, "data": [{"id": n, "version": f"{n}.0.0", "link": f"https://sp-mod.com/{n}"}], "meta": {"last_page": 5}}
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CACHE_DIR", Path(d)):
+            F.clear_cache()
+            # stop is checked before every page: asked after page 2, no page 3 is requested
+            ask = iter([False, False, True, True, True])
+            with mock.patch.object(F, "urlopen_retry", get(paged)):
+                self.assertIsNone(F.compatible_mod_ids("SPT 4.1.6", stop=lambda: next(ask)))
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(F.compatible_releases(1, "SPT 4.1.6", stop=lambda: True))
+            # an empty answer is not trusted and not cached anywhere
+            empty = get(lambda url: {"success": True, "data": [], "meta": {"last_page": 1}})
+            with mock.patch.object(F, "urlopen_retry", empty):
+                self.assertIsNone(F.compatible_mod_ids("SPT 5.0.0"))
+            self.assertFalse(list(Path(d).glob("forge_compat_*")))
+            F.clear_cache()
+            (Path(d) / "forge_compat_5.0.0.json").write_text(json.dumps({"version": "5.0.0", "time": time.time(), "ids": []}))
+            with mock.patch.object(F, "urlopen_retry", get(paged)):
+                self.assertEqual(F.compatible_mod_ids("SPT 5.0.0"), {1, 2, 3, 4, 5})  # an empty cache file is not an answer either
+            # a truncated list is never taken for the whole one
+            def shaped(meta, data=None):
+                body = {"success": True, "data": data if data is not None else [{"id": 1}, {"id": 2}]}
+                if meta is not None:
+                    body["meta"] = meta
+                return get(lambda url: body)
+
+            for meta in (None, {}, {"last_page": None}, {"last_page": "3"}, {"last_page": 0}, {"last_page": True}, {"last_page": 1, "total": "2"},
+                         {"last_page": 1, "total": 3}, {"last_page": 3, "total": 7}):
+                F.clear_cache()
+                with mock.patch.object(F, "urlopen_retry", shaped(meta)):
+                    self.assertIsNone(F.compatible_mod_ids("SPT 4.1.6"), meta)
+                    self.assertIsNone(F.compatible_releases(4, "SPT 4.1.6"), meta)
+                self.assertFalse(list(Path(d).glob("forge_compat_4.1.6*")), meta)
+            F.clear_cache()
+            with mock.patch.object(F, "urlopen_retry", shaped({"last_page": 1, "total": 2})):
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {1, 2})  # a matching total is fine
+            (Path(d) / "forge_compat_4.1.6.json").unlink(missing_ok=True)
+            # a timestamp in the future is stale
+            F.clear_cache()
+            (Path(d) / "forge_compat_4.1.6.json").write_text(json.dumps({"version": "4.1.6", "time": time.time() + 9999, "ids": [42]}))
+            with mock.patch.object(F, "urlopen_retry", get(paged)):
+                self.assertEqual(F.compatible_mod_ids("SPT 4.1.6"), {1, 2, 3, 4, 5})
+            # concurrent callers for one version fetch once
+            F.clear_cache()
+            (Path(d) / "forge_compat_4.1.6.json").unlink()
+            del calls[:]
+            out = []
+            with mock.patch.object(F, "urlopen_retry", get(paged, delay=0.05)):
+                ts = [threading.Thread(target=lambda: out.append(F.compatible_mod_ids("SPT 4.1.6"))) for _ in range(4)]
+                [t.start() for t in ts]
+                [t.join() for t in ts]
+            self.assertEqual((len(calls), out), (5, [{1, 2, 3, 4, 5}] * 4))
+            self.assertFalse(list(Path(d).glob("*.tmp")))
+            # an expired release answer is still readable (shown while it refreshes) but no longer fresh
+            F.clear_cache()
+            with mock.patch.object(F, "urlopen_retry", get(paged)):
+                got = F.compatible_releases(3, "SPT 4.1.6")
+            self.assertTrue(got)
+            with mock.patch.object(F, "RELEASES_TTL", -1):
+                self.assertIsNone(F.cached_releases(3, "SPT 4.1.6"))
+                self.assertEqual(F.last_releases(3, "SPT 4.1.6"), got)
+            self.assertIsNone(F.last_releases(4, "SPT 4.1.6"))
+            # a pre-release sorts below its release, ties keep the Forge's order
+            F.clear_cache()
+            vers = ["1.0.0-rc2", "2.0-beta", "2.0.0", "1.0.0", "1.10", "v1.9", "2.0"]
+            body = {"success": True, "data": [{"version": v, "link": f"https://sp-mod.com/{i}"} for i, v in enumerate(vers)], "meta": {"last_page": 1}}
+            with mock.patch.object(F, "urlopen_retry", get(lambda url: body)):
+                order = [r["version"] for r in F.compatible_releases(9, "SPT 4.1.6")]
+            self.assertEqual(order, ["2.0.0", "2.0", "2.0-beta", "1.10", "v1.9", "1.0.0", "1.0.0-rc2"])
+            F.clear_cache()
+
+    def test_find_mod_updates_skip_is_judged_on_the_final_target(self):
+        from spt_stash.staging.modupdates import find_mod_updates
+
+        cat = [{"title": "M", "link": "https://sp-mod.com/mod/1/m", "version": "3.0.0", "download_url": "https://x/1", "spt_version": "SPT 4.1.6"}]
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps(cat))
+            p = Path(d) / "M"
+            p.mkdir()
+            mods = [{"name": "M", "staged_path": p}]
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.0.0", "skip_version": "3.0.0"})
+                r = find_mod_updates(mods, "SPT 4.1.6")  # the offline latest is skipped: held back, not dropped
+                self.assertEqual((list(r["updates"]), list(r["skipped"])), ([], ["M"]))
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.0.0", "skip_version": "2.0.0", "skip_latest": "3.0.0"})
+                r = find_mod_updates(mods, "SPT 4.1.6")  # a refined version was skipped: the same catalog state stays skipped
+                self.assertEqual((list(r["updates"]), list(r["skipped"])), ([], ["M"]))
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.0.0", "skip_version": "2.0.0", "skip_latest": "2.5.0"})
+                self.assertEqual(list(find_mod_updates(mods, "SPT 4.1.6")["updates"]), ["M"])  # the catalog moved on: offered again
+                # the same for a mod whose catalog release does not fit this SPT: still held back (so the Forge's release that
+                # fits can be judged against the skip), not dropped and not named as 'not listed for your SPT'
+                cat[0]["spt_version"] = "SPT 4.1.5"
+                cache.write_text(json.dumps(cat))
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.0.0", "skip_version": "2.0.0", "skip_latest": "3.0.0"})
+                r = find_mod_updates(mods, "SPT 4.1.6")
+                self.assertEqual((list(r["skipped"]), list(r["hidden"]), r["needs_other_spt"]), (["M"], [], []))
+
+    def test_is_version_newer_prerelease_aware_and_unchanged_for_plain_versions(self):
+        """Pre-releases are older than their release and '+build' is ignored; every other comparison is as before."""
+        import itertools
+
+        def old_newer(latest, current):  # the implementation before pre-release awareness, verbatim
+            def trim(t):
+                while len(t) > 1 and t[-1] == 0:
+                    t = t[:-1]
+                return t
+
+            return trim(version.parse_version_tuple(latest)) > trim(version.parse_version_tuple(current))
+
+        plain = ["", None, "0", "0.0.0", "1", "1.0", "1.0.0", "1.0.0.0", "v1.8.0", "V1.8.0", "1.8", "1.8.1", "1.8.0.1", "1.10", "1.9",
+                 "2.2.3", "10.0.0", "1.2.3.4.5", "1.2.3.5.1", "latest", "invalid_text", "1.0 build 5", "version 2", " 3.1.4 ", "3.1.04", "00.1",
+                 "1..2", "1.x", "Release 1.2", "1.2.3 (hotfix)", "2024.01.05", "4.1.6", 7, 1.5]
+        self.assertGreater(len(plain), 30)
+        for a, b in itertools.product(plain, repeat=2):
+            self.assertEqual(version.is_version_newer(a, b), old_newer(a, b), (a, b))
+        # real Forge strings: pre-releases below their release, higher pre-releases above lower ones, build metadata ignored
+        n = version.is_version_newer
+        self.assertTrue(n("2.0.0", "2.0.0-rc.1"))
+        self.assertFalse(n("2.0.0-rc.1", "2.0.0"))
+        self.assertTrue(n("2.0.0-rc.1", "1.9.9"))
+        self.assertTrue(n("2.0.0-alpha.2", "2.0.0-alpha.1"))
+        self.assertTrue(n("2.0.0-beta", "2.0.0-alpha.9"))
+        self.assertTrue(n("4.0.0-beta.2", "4.0.0-beta.1"))
+        self.assertTrue(n("1.36.0", "1.36.0-beta"))
+        self.assertFalse(n("1.36.0-beta", "1.36.0"))
+        self.assertFalse(n("0.13.1+pre1", "0.13.1"))
+        self.assertFalse(n("0.13.1", "0.13.1+pre1"))
+        self.assertTrue(n("1.22.1", "1.22.0+preview.7"))
+        self.assertFalse(n("1.22.0+preview.7", "1.22.0+preview.8"))
+        self.assertTrue(n("2.0.0", "2.0.0-alpha.1"))
+        self.assertFalse(n("v2.2.3-beta", "2.2.3"))
+
+    def test_versions_never_raise_on_garbage_and_detected_versions_compare_on_their_numeric_core(self):
+        from spt_stash.staging import modupdates
+        from spt_stash.staging.modupdates import find_mod_updates
+
+        for junk in ("9" * 5000, "1." + "9" * 5000, "1.0.0-" + "9" * 5000, "1.0.0-a." + "9" * 5000, "\u00b2", "1.0.0-\u00b2", "\u0663.\u0661", "v" + "0" * 9000):
+            for other in ("1.0.0", junk):
+                self.assertIsInstance(version.is_version_newer(junk, other), bool)
+                self.assertIsInstance(version.is_version_newer(other, junk), bool)
+            self.assertIsInstance(version.parse_version_tuple(junk), tuple)
+        self.assertTrue(version.is_version_newer("2.0.0", "1." + "9" * 5000))
+        self.assertEqual(version.parse_version_tuple("20240105123456"), (20240105123456,))  # up to 18 digits as before
+
+        cat = [{"title": "M", "link": "https://sp-mod.com/mod/1/m", "version": "1.4.0", "download_url": "https://x/1", "spt_version": "SPT 4.1.6"}]
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "catalog.json"
+            cache.write_text(json.dumps(cat))
+            p = Path(d) / "M"
+            p.mkdir()
+            mods = [{"name": "M", "staged_path": p}]
+            with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
+                # a version read out of a file ('1.4.0-3f2a1b', '1.4.0-dev', '1.4.0+7') is the same release as the Forge's 1.4.0
+                for detected, offered in (("1.4.0-3f2a1b", False), ("1.4.0-dev", False), ("1.4.0+7", False), ("1.3.9-dev", True), ("1.4.0", False),
+                                      ("r-12", False), ("2024-05-01", False)):  # not version-shaped: compared as written, never collapsed to a bare "r" or "2024"
+                    with mock.patch.object(modupdates, "detect_version", lambda *a, v=detected: v):
+                        self.assertEqual(bool(find_mod_updates(mods, "SPT 4.1.6")["updates"]), offered, detected)
+                # a version recorded from the Forge is exact: its pre-release is older than the release
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.4.0-rc.1"})
+                self.assertEqual(list(find_mod_updates(mods, "SPT 4.1.6")["updates"]), ["M"])
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.4.0"})
+                self.assertEqual(list(find_mod_updates(mods, "SPT 4.1.6")["updates"]), [])
+
+    def test_stale_release_answers_stop_after_a_day(self):
+        from spt_stash.catalog import forgecompat as F
+
+        F.clear_cache()
+        now = [1000.0]
+        body = {"success": True, "data": [{"version": "1.0.0", "link": "https://sp-mod.com/a"}], "meta": {"last_page": 1}}
+        with mock.patch.object(F.time, "time", lambda: now[0]), \
+                mock.patch.object(F, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: json.dumps(body).encode())):
+            got = F.compatible_releases(5, "SPT 4.1.6")
+            now[0] += F.RELEASES_TTL + 1
+            self.assertIsNone(F.cached_releases(5, "SPT 4.1.6"))
+            self.assertEqual(F.last_releases(5, "SPT 4.1.6"), got)  # expired but still shown
+            now[0] += F.STALE_TTL
+            self.assertIsNone(F.last_releases(5, "SPT 4.1.6"))  # a day later: the offline result is better
+        F.clear_cache()
+
+    def test_refined_update_compares_a_detected_version_on_its_numeric_core(self):
+        import types
+
+        from spt_stash.catalog import forgecompat as F
+        from spt_stash.ui.tabs import installed as installed_tab
+
+        F.clear_cache()
+        body = {"success": True, "data": [{"version": "1.4.0", "link": "https://sp-mod.com/mod/download/9/m/1.4.0"}], "meta": {"last_page": 1}}
+        info = {"current": "1.4.0-dev", "compare_current": "1.4.0", "latest": "1.5.0", "title": "M", "download_url": "u", "link": "https://sp-mod.com/mod/9/m"}
+        me = types.SimpleNamespace(offline_updates={"M": info}, offline_skipped={}, offline_hidden={}, installed_spt_ver="SPT 4.1.6", update_summary={}, update_info={})
+        with mock.patch.object(F, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: json.dumps(body).encode())):
+            F.compatible_releases(9, "SPT 4.1.6")
+        installed_tab._apply_forge_releases(me)
+        self.assertEqual(me.update_info, {})  # the Forge's 1.4.0 is not newer than the installed 1.4.0-dev
+        me.offline_updates = {"M": dict(info, compare_current="1.3.0", current="1.3.0")}
+        installed_tab._apply_forge_releases(me)
+        self.assertEqual(me.update_info["M"]["latest"], "1.4.0")
+        F.clear_cache()
+
+    def test_spt_mismatch_follows_the_forge_list_when_it_is_known(self):
+        import types
+
+        from spt_stash.ui.tabs import browse as browse_tab
+
+        item = {"title": "H", "link": "https://sp-mod.com/mod/9/h", "spt_version": "SPT 4.1.3"}  # its newest release is badged for 4.1.3
+        fits = dict(item, spt_version="SPT 4.1.6")
+
+        def mismatch(it, ids, remote=()):
+            me = types.SimpleNamespace(remote_mods=list(remote), installed_spt_ver="SPT 4.1.6", forge_ids=ids)
+            return browse_tab._spt_mismatch(me, it)
+
+        self.assertEqual(mismatch(item, None), "SPT 4.1.3")  # the Forge has not answered: the badge rule
+        self.assertIsNone(mismatch(item, {9}))  # the Forge lists a release for 4.1.6 (an older one): it fits
+        self.assertIsNone(mismatch(item, {9}, remote=[item]))
+        self.assertEqual(mismatch(item, {5}), "SPT 4.1.3")  # the Forge has none
+        self.assertIsNone(mismatch(fits, {5}))  # badged fine: the release lookup decides (it says so if none fits)
+        self.assertEqual(mismatch({"title": "H", "spt_version": "SPT 4.1.3"}, {9}), "SPT 4.1.3")  # no link: no id to look up, the badge rule
+
+    def test_a_renamed_mod_is_one_catalog_entry(self):
+        from spt_stash import paths
+        from spt_stash.catalog import workers as W
+
+        def e(i, slug, title, ver="1.0.0"):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{slug}", "version": ver, "spt_version": "SPT 4.1.6", "download_url": "u"}
+
+        old, new = e(3310, "world-mail-16", "World Mail -> 16 Translations"), e(3310, "world-mail-add-16", "World Mail -> Add 16 Translations")
+        merged, n_new, n_changed = W.merge_catalog([old, e(1, "a", "A")], [new])  # the Forge renamed the page: same mod id
+        self.assertEqual((n_new, n_changed), (0, 1))
+        self.assertEqual([m["title"] for m in merged], ["World Mail -> Add 16 Translations", "A"])  # replaced in place
+        self.assertEqual(W.merge_catalog(merged, [new])[1:], (0, 0))  # nothing left to do the second time
+        # a catalog saved before renames were told apart already holds both: the newest version stays, the earlier entry on a tie
+        a, b = e(7, "x-old", "X", "2.0.1"), e(7, "x-new", "X (new page)", "1.12.1")
+        self.assertEqual(W.dedupe_catalog([b, e(8, "y", "Y"), a]), [e(8, "y", "Y"), a])
+        self.assertEqual(W.dedupe_catalog([e(9, "p", "P"), e(9, "q", "Q")]), [e(9, "p", "P")])
+        self.assertEqual(W.dedupe_catalog([e(1, "a", "A"), e(2, "b", "B")]), [e(1, "a", "A"), e(2, "b", "B")])
+        # loading such a catalog cleans it, in what is shown and in the file
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
+            paths.CATALOG_CACHE_FILE.write_text(json.dumps([old, new, e(1, "a", "A")]))
+            t, shown = W.RSSFetcherThread(), []
+            t.fetched.connect(shown.append)
+            with mock.patch.object(W.RSSFetcherThread, "_sync", lambda self, cache: (cache, False)), mock.patch.object(W.RSSFetcherThread, "_full_refresh_due", lambda self: False):
+                t.run()
+            self.assertEqual([m["link"].split("/")[-2] for m in shown[0]], ["3310", "1"])
+            self.assertEqual(len(json.loads(paths.CATALOG_CACHE_FILE.read_text())), 2)
+
+    def test_hidden_mod_is_offered_only_when_the_forge_has_a_newer_compatible_release(self):
+        import types
+
+        from spt_stash.catalog import forgecompat as F
+        from spt_stash.ui.tabs import installed as installed_tab
+
+        hidden = {"current": "1.0.0", "compare_current": "1.0.0", "latest": "3.0.0", "title": "H", "download_url": "u", "link": "https://sp-mod.com/mod/9/h", "skip_version": None}
+
+        def run(releases, **over):
+            F.clear_cache()
+            if releases is not None:
+                body = {"success": True, "data": [{"version": v, "link": f"https://sp-mod.com/mod/download/9/h/{v}"} for v in releases], "meta": {"last_page": 1}}
+                with mock.patch.object(F, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: json.dumps(body).encode())):
+                    F.compatible_releases(9, "SPT 4.1.6")
+            me = types.SimpleNamespace(offline_updates={}, offline_skipped={}, offline_hidden={"H": dict(hidden, **over)}, installed_spt_ver="SPT 4.1.6", update_summary={}, update_info={})
+            installed_tab._apply_forge_releases(me)
+            return me
+
+        me = run(["2.0.0", "1.0.0"])
+        self.assertEqual(me.update_info["H"]["latest"], "2.0.0")  # newer than installed, and not the catalog's 3.0.0
+        self.assertTrue(me.update_info["H"]["download_url"].endswith("/h/2.0.0") and me.update_info["H"]["resolved"])
+        self.assertEqual(me.update_summary["needs_other_spt"], [])
+        for releases, over in ((["1.0.0"], {}), ([], {}), (None, {}), (["2.0.0"], {"skip_version": "2.0.0"})):
+            me = run(releases, **over)  # not newer / nothing fits / not answered yet / the user skipped it: stays hidden
+            self.assertEqual((me.update_info, me.update_summary["needs_other_spt"]), ({}, ["H"]), (releases, over))
+        F.clear_cache()
 
 
 if __name__ == "__main__":

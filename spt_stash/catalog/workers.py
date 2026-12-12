@@ -9,7 +9,9 @@ import time
 from PySide6.QtCore import QThread, Signal
 
 from .. import paths
+from ..version import is_version_newer
 from .dependencies import fetch_mod_dependencies_sync
+from .forgecompat import mod_id_from_link
 from .http import urlopen_retry, urlopen_with_certs
 
 LISTING_URL = "https://sp-mod.com/mods?perPage=50&page={page}"
@@ -76,18 +78,36 @@ def parse_listing(raw_html):
     return entries
 
 
+def _mod_key(link):
+    """What makes two catalog entries the same mod: the Forge's mod id (the slug after it changes when a mod is renamed)."""
+    return mod_id_from_link(link) or link
+
+
+def dedupe_catalog(mods):
+    """One entry per mod id. A rename leaves the old entry beside the new one in a catalog keyed by link; keep the one
+    with the newest version, and the earlier one in the list on a tie (new entries are put first)."""
+    best = {}
+    for i, m in enumerate(mods):
+        k = _mod_key(m["link"])
+        if k not in best or is_version_newer(m.get("version", ""), mods[best[k]].get("version", "")):
+            best[k] = i
+    keep = set(best.values())
+    return [m for i, m in enumerate(mods) if i in keep]
+
+
 def merge_catalog(cache, fresh):
-    """Merge fresh listing entries into the cache: new mods go first, changed versions replace in place.
+    """Merge fresh listing entries into the cache: new mods go first, changed ones (version, SPT, or a renamed page)
+    replace in place.
 
     Returns (merged_list, number_new, number_changed).
     """
-    index = {m["link"]: i for i, m in enumerate(cache)}
+    index = {_mod_key(m["link"]): i for i, m in enumerate(cache)}
     merged, new, changed = list(cache), [], 0
     for entry in fresh:
-        i = index.get(entry["link"])
+        i = index.get(_mod_key(entry["link"]))
         if i is None:
             new.append(entry)
-        elif merged[i].get("version") != entry["version"] or merged[i].get("spt_version") != entry["spt_version"]:
+        elif any(merged[i].get(f) != entry.get(f) for f in ("version", "spt_version", "link", "title")):
             merged[i] = entry
             changed += 1
     return new + merged, len(new), changed
@@ -138,7 +158,7 @@ class RSSFetcherThread(QThread):
         walk ?order=updated until two clean pages in a row (a page of description-only edits can precede a bump).
         Returns None only if the site's ordering looks wrong, so we never silently miss mods.
         """
-        known = {m["link"] for m in cache}
+        known = {_mod_key(m["link"]) for m in cache}
         merged, changed_any = list(cache), False
         for page in range(1, SYNC_SAFETY_PAGES + 1):
             if self.isInterruptionRequested():
@@ -151,7 +171,7 @@ class RSSFetcherThread(QThread):
                 return None
             merged, n_new, n_changed = merge_catalog(merged, entries)
             changed_any |= bool(n_new or n_changed)
-            if any(e["link"] in known for e in entries):
+            if any(_mod_key(e["link"]) in known for e in entries):
                 break  # reached mods we already have; everything older is cached
             time.sleep(PAGE_DELAY)
         clean = 0
@@ -179,6 +199,9 @@ class RSSFetcherThread(QThread):
             if not self.force_refresh and paths.CATALOG_CACHE_FILE.exists():
                 with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
                     cache = json.load(f)
+                if cache and len(dedupe_catalog(cache)) != len(cache):  # a catalog saved before renames were told apart
+                    cache = dedupe_catalog(cache)
+                    self._save(cache)
 
             if cache:
                 self.progress.emit("Catalog loaded from cache, checking for new mods...")
@@ -211,6 +234,24 @@ class RSSFetcherThread(QThread):
     def _save(self, mods):
         with open(paths.CATALOG_CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(mods, f, indent=2)
+
+
+class ForgeQueryThread(QThread):
+    """Run `fn(stop)` (a forgecompat call) off the UI thread and emit its result; None if it failed or was stopped."""
+
+    done = Signal(object)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+
+    def run(self):
+        try:
+            result = self.fn(self.isInterruptionRequested)
+        except Exception:
+            result = None
+        if not self.isInterruptionRequested():  # the window is closing: nobody is listening
+            self.done.emit(result)
 
 
 class DependencyFetcherThread(QThread):

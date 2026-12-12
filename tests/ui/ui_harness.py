@@ -230,6 +230,14 @@ from spt_stash.ui import main_window as mw  # noqa: E402
 from spt_stash.ui.tabs import installed as installed_tab  # noqa: E402
 
 installed_tab.QMenu = FakeMenu
+from spt_stash.catalog import forgecompat as _fc  # noqa: E402
+
+
+def _forge_offline(*a, **k):
+    raise OSError("the Forge API is not reachable here")  # sections before 20 never touch the network, not even to fail
+
+
+_fc.urlopen_retry = _forge_offline
 w = mw.SPTModManagerWindow()
 w.resize(1274, 760)
 w.show()
@@ -1100,6 +1108,10 @@ T10 = PLUGINS[9]  # "Test Plugin 10": catalog says 2.0.0
 SERVER_DEP = FIKAS
 
 
+FORGE_MODS = {7301: ("ForgeAlpha", "Forge Alpha"), 7302: ("ForgeBeta", "Forge Beta"), 7303: ("ForgeGamma", "Forge Gamma"),
+              7304: ("ForgeDelta", "Forge Delta"), 7321: ("ForgeInstall", "Forge Install"), 7322: ("ForgeNone", "Forge None"),
+              7323: ("ForgeNoneTwo", "Forge None Two"), 7324: ("ForgeStale", "Forge Stale"), 7325: ("ForgeDepFive", "Forge Dep Five"),
+              7311: ("HiddenAlpha", "Hidden Alpha"), 7312: ("HiddenBeta", "Hidden Beta"), 7313: ("HiddenGamma", "Hidden Gamma"), 7314: ("HiddenDelta", "Hidden Delta")}
 BREAK = {}  # url fragment -> "raise" (the download fails) or "corrupt" (it arrives, but is not a zip)
 
 
@@ -1121,6 +1133,10 @@ def archive_for(url):
         elif "/9012/" in url:  # a single bare .exe with no version inside it at all
             ver = url.rstrip("/").rsplit("/", 1)[-1]
             zf.writestr("BepInEx/plugins/TestTool12.exe", b"MZ tool " + ver.encode())
+        elif (fm := re.search(r"/(73\d\d)/", url)):  # section 20: one folder-style plugin per mod id, version from the link
+            folder, title = FORGE_MODS[int(fm.group(1))]
+            ver = url.rstrip("/").rsplit("/", 1)[-1]
+            zf.writestr(f"BepInEx/plugins/{folder}/{folder}.dll", plugin_dll(f"com.test.{folder.lower()}", title, ver))
         elif "/7102/" in url:
             zf.writestr("BepInEx/plugins/FitsUpdateMod/FitsUpdateMod.dll", plugin_dll("com.test.fitsupdatemod", "Fits Update Mod", "2.0.0"))
         elif "/7101/" in url:
@@ -1358,7 +1374,7 @@ w.open_settings_dialog()
 pump(0.5)
 w.refresh_update_badges = _orig_refresh
 check("Settings applied: the installed tab is not refreshed twice (the reload does it)", w.all_installed_mods and not _refreshes, (len(w.all_installed_mods), _refreshes))
-check("Settings applied: the installed version and the Browse label follow the game folder", w.installed_spt_ver == "SPT 4.1.6" and w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)" and "not listed for your SPT" in w.chk_installed_version.toolTip(), (w.installed_spt_ver, w.chk_installed_version.text()))
+check("Settings applied: the installed version and the Browse label follow the game folder", w.installed_spt_ver == "SPT 4.1.6" and w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)" and "compatible with your SPT version" in w.chk_installed_version.toolTip(), (w.installed_spt_ver, w.chk_installed_version.text()))
 core_dll.write_bytes(b"5.0.0-RELEASE+abcdef1.2027\x00")
 w.open_settings_dialog()
 pump(0.5)
@@ -1475,6 +1491,9 @@ check("answering Yes installs the dependency and then the mod", any("/7001/" in 
 pump(2)
 reset_sandbox()  # the dependency above really installed; start clean
 paths.ensure_dirs()
+from spt_stash.catalog import dependencies as _deps  # noqa: E402
+
+_deps._index_cache = (0.0, {})  # the "installed by Forge id" index is cached for a few seconds: forget what was just wiped
 w.load_installed_mods()
 FETCHED.clear()
 DIALOGS.clear()
@@ -1573,6 +1592,513 @@ check("when none fit it does not claim any download", not any("Initiated" in d["
 ANSWER["question"] = None
 
 # ================================================================================================
+section("20. The Forge's exact answer (fake API): Browse filter, update target, installs, failures, no request loops")
+from PySide6.QtGui import QCloseEvent  # noqa: E402
+
+from spt_stash.catalog import forgecompat as FC  # noqa: E402
+from spt_stash.staging.metadata import save_mod_meta as save_meta  # noqa: E402
+
+FORGE = {"ids": {}, "rel": {}, "mode": "ok", "hold": False}  # ids: {"4.1.6": [mod ids]}, rel: {(mod id, "4.1.6"): [versions]}
+REQS = []
+
+
+class FakeApi:
+    def __init__(self, body):
+        self._b = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def read(self):
+        return self._b
+
+
+def fake_forge(url, timeout=8, tries=1, on_wait=None, stop=None):
+    REQS.append(url)
+    time.sleep(FORGE.get("delay", 0))  # a slow socket: it does not look at `stop`
+    while FORGE["hold"] and not (stop and stop()):  # a request that is still in flight
+        time.sleep(0.05)
+    if FORGE["hold"] and stop and stop():  # (a delayed request is a blocked socket: it never looks at `stop`)
+        raise InterruptedError("stopped")
+    if FORGE["mode"] == "down":
+        raise OSError("Forge unreachable")
+    if FORGE["mode"] == "garbage":
+        return FakeApi(b"<html>maintenance</html>")
+    page = int(re.search(r"[?&]page=(\d+)", url).group(1))
+    m = re.search(r"/api/v0/mods\?filter\[spt_version\]=([\d.]+)&per_page=100", url)
+    if m:
+        ids, per = FORGE["ids"].get(m.group(1), []), 2  # two mods a page, so paging is really exercised
+        last = max(1, -(-len(ids) // per))
+        return FakeApi({"success": True, "data": [{"id": i, "name": f"m{i}"} for i in ids[(page - 1) * per:page * per]], "meta": {"last_page": last}})
+    m = re.search(r"/api/v0/mod/(\d+)/versions\?filter\[spt_version\]=([\d.]+)", url)
+    vers = FORGE["rel"].get((int(m.group(1)), m.group(2)), [])
+    rows_ = [{"id": 1, "version": v, "link": f"https://sp-mod.com/mod/download/{m.group(1)}/slug/{v}"} for v in vers]
+    return FakeApi({"success": True, "data": rows_[(page - 1) * 3:page * 3], "meta": {"last_page": max(1, -(-len(rows_) // 3))}})
+
+
+FC.urlopen_retry = fake_forge
+
+
+def forge_fresh(mode="ok"):
+    FC.clear_cache()
+    for f_ in (HOME / ".cache/spt-mod-manager").glob("forge_compat_*.json"):
+        f_.unlink()
+    FORGE["mode"], FORGE["hold"] = mode, False
+    REQS.clear()
+
+
+def idle():
+    return wait_for(lambda: not getattr(w, "forge_threads", None), 20)
+
+
+def n_version_reqs():
+    return len([u for u in REQS if "/versions" in u])
+
+
+def stage_mod(e_, version, folder=None):
+    folder = folder or FORGE_MODS[int(re.search(r"/mod/(\d+)/", e_["link"]).group(1))][0]
+    d_ = SPT / ".staged/client" / folder
+    d_.mkdir(parents=True, exist_ok=True)
+    (d_ / f"{folder}.dll").write_bytes(plugin_dll(f"com.test.{folder.lower()}", e_["title"], version))
+    save_meta(d_, {"title": e_["title"], "version": version, "link": e_["link"], "track_updates": True})
+    if not (SPT / "BepInEx/plugins" / folder).is_symlink():
+        (SPT / "BepInEx/plugins" / folder).symlink_to(d_)
+
+
+FA = entry(7301, "forge-alpha", "Forge Alpha", "3.0.0")  # catalog latest 3.0.0; the Forge's newest for 4.1.6 is 2.0.0
+FB = entry(7302, "forge-beta", "Forge Beta", "2.0.0")  # the Forge has no release for 4.1.6
+FG = entry(7303, "forge-gamma", "Forge Gamma", "3.0.0")  # newest compatible release is the one installed
+FD = entry(7304, "forge-delta", "Forge Delta", "2.0.0")  # an ordinary update
+FORGE["rel"] = {(7301, "4.1.6"): ["1.5.0", "2.0.0", "1.0.0", "0.9.0"], (7302, "4.1.6"): [], (7303, "4.1.6"): ["2.0.0", "1.0.0"],
+                (7304, "4.1.6"): ["1.0.0", "2.0.0"]}
+UPD = [FA, FB, FG, FD]
+
+
+def setup_updates(mode, extra=0):
+    reset_sandbox()
+    paths.ensure_dirs()
+    core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+    forge_fresh(mode)
+    w.remote_mods = UPD + list(CATALOG)
+    json.dump(UPD + CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+    for e_, v in zip(UPD, ("1.0.0", "1.0.0", "2.0.0", "1.0.0")):
+        stage_mod(e_, v)
+    for i in range(extra):  # filler installed mods (up to date), so the table scrolls
+        stage_mod(FILLER[i], "1.0.0", folder=f"Filler{i}")
+    w.installed_spt_ver = "SPT 4.1.6"  # as detected; no version-change refresh, the load below does the work
+    DIALOGS.clear()
+    w.load_installed_mods()
+
+
+# --- A: the Forge answers
+FORGE["ids"] = {"4.1.6": [1, 2, 3]}
+setup_updates("ok")
+check("offline result is shown at once (before the Forge answers): all four are offered", set(w.update_info) == {"Forge Alpha", "Forge Beta", "Forge Gamma", "Forge Delta"}, list(w.update_info))
+check("...with the catalog's latest as the target", w.update_info["Forge Alpha"]["latest"] == "3.0.0", w.update_info["Forge Alpha"])
+check("the background lookup finishes", idle())
+check("an older compatible release is the target (not the catalog latest) and its link is that release's", w.update_info.get("Forge Alpha", {}).get("latest") == "2.0.0" and w.update_info["Forge Alpha"]["download_url"] == "https://sp-mod.com/mod/download/7301/slug/2.0.0", w.update_info.get("Forge Alpha"))
+check("a normal update targets the newest compatible release", w.update_info.get("Forge Delta", {}).get("latest") == "2.0.0" and w.update_info["Forge Delta"]["download_url"].endswith("/7304/slug/2.0.0"), w.update_info.get("Forge Delta"))
+check("no compatible release: not offered, and named as not compatible", "Forge Beta" not in w.update_info and w.update_summary["no_compatible"] == ["Forge Beta"] and "not compatible with your SPT version: Forge Beta" in w.chip_updates.toolTip(), (list(w.update_info), w.update_summary.get("no_compatible"), w.chip_updates.toolTip()))
+check("newest compatible release is not newer than the installed one: not offered, not blamed on SPT either", "Forge Gamma" not in w.update_info and "Forge Gamma" not in w.chip_updates.toolTip(), (list(w.update_info), w.chip_updates.toolTip()))
+check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 2" and w.btn_update_all.text() == "Update All (2)", (w.chip_updates.text(), w.btn_update_all.text()))
+check("one versions request per candidate mod (4), the paged 4-release answer took 2 pages: 5 in all", n_version_reqs() == 5, REQS)
+before, starts, _run_forge = len(REQS), [], w.run_forge
+w.run_forge = lambda *a, **k: (starts.append(1), _run_forge(*a, **k))[1]
+for _ in range(3):
+    w.refresh_update_badges()
+    w.filter_installed_mods("")
+    pump(0.3)
+w.__dict__.pop("run_forge")
+check("repeated redraws and refreshes ask the Forge nothing more, and start no lookup", len(REQS) == before and not starts, (len(REQS) - before, starts))
+check("and the refined result is still there after them", w.update_info["Forge Alpha"]["latest"] == "2.0.0", w.update_info.get("Forge Alpha"))
+toasts = []
+w.toast.info = lambda m, *a, **k: toasts.append(m)
+w.check_installed_mod_updates()
+check("Check Updates names the not-compatible mod", toasts and "not compatible with your SPT version: Forge Beta" in toasts[-1] and "2 update(s)" in toasts[-1], toasts)
+# Skip this version skips the release that was offered (2.0.0), not the catalog's 3.0.0
+alpha = mod_named("Forge Alpha")
+installed_tab.skip_update_version(w, alpha)
+pump(0.3)
+check("Skip this version records the offered release and stops offering it", meta_of("client", "ForgeAlpha").get("skip_version") == "2.0.0" and "Forge Alpha" not in w.update_info, (meta_of("client", "ForgeAlpha").get("skip_version"), list(w.update_info)))
+m_ = meta_of("client", "ForgeAlpha")
+check("the skip also remembers the catalog's latest it was made against", m_.get("skip_latest") == "3.0.0", m_)
+m_.pop("skip_version")
+m_.pop("skip_latest")
+save_meta(paths.STAGED_CLIENT / "ForgeAlpha", m_)
+w.refresh_update_badges()
+# the per-mod menu says which release, and installs that one
+FETCHED.clear()
+MENU_PICK[:] = ["Update to v2.0.0"]
+installed_tab.show_update_menu(w, mod_named("Forge Alpha"), w.btn_update_all)
+wait_for(lambda: any("/7301/" in u for u in FETCHED), 30)
+check("the per-mod menu offers v2.0.0 and downloads that release", any(u.endswith("/7301/forge-alpha/2.0.0") or u.endswith("/7301/slug/2.0.0") for u in FETCHED) and not any("3.0.0" in u for u in FETCHED), FETCHED)
+pump(4)
+check("the update installed the compatible release (2.0.0) and its badge is gone", "Forge Alpha" not in w.update_info and meta_of("client", "ForgeAlpha").get("version") == "2.0.0", (list(w.update_info), meta_of("client", "ForgeAlpha").get("version")))
+FETCHED.clear()
+n0 = len(REQS)
+w.update_all_mods()
+wait_for(lambda: any("/7304/" in u for u in FETCHED), 30)
+pump(3)
+check("Update All downloads only the chosen release links (Delta 2.0.0), never Beta/Gamma, never a 3.0.0", any(u.endswith("/7304/slug/2.0.0") for u in FETCHED) and not any(("/7302/" in u or "/7303/" in u or "3.0.0" in u) for u in FETCHED), FETCHED)
+check("a refined update needs no further Forge request to download", len(REQS) == n0, REQS[n0:])
+
+# --- B: the Forge is down / answers rubbish: today's behaviour, quietly
+for mode in ("down", "garbage"):
+    FORGE["ids"] = {"4.1.6": [1, 2, 3]}
+    setup_updates(mode)
+    check(f"[{mode}] the lookup ends", idle())
+    check(f"[{mode}] the offline updates stay as they were (all four, catalog targets)", set(w.update_info) == {"Forge Alpha", "Forge Beta", "Forge Gamma", "Forge Delta"} and w.update_info["Forge Alpha"]["latest"] == "3.0.0", list(w.update_info))
+    check(f"[{mode}] nothing is claimed incompatible, no dialog", w.update_summary["no_compatible"] == [] and not DIALOGS, (w.update_summary["no_compatible"], DIALOGS))
+FETCHED.clear()
+installed_tab.update_mods(w, [mod_named("Forge Alpha")])
+wait_for(lambda: any("/7301/" in u for u in FETCHED), 30)
+check("with the Forge unavailable an update falls back to the catalog's release link", any(u.endswith("/7301/forge-alpha/3.0.0") for u in FETCHED), FETCHED)
+pump(4)
+forge_fresh("ok")
+w.check_installed_mod_updates()  # a retry once the Forge is back
+idle()
+check("Check Updates asks again after a failure and then refines", w.update_info.get("Forge Delta", {}).get("latest") == "2.0.0" and "Forge Beta" not in w.update_info, list(w.update_info))
+
+# --- C: Browse 'Filter for Installed'
+BY = entry(7311, "browse-yes", "Browse Yes", "1.0.0")
+BX = entry(7312, "browse-excluded", "Browse Excluded", "1.0.0")  # the badge allows it, the Forge says no
+B5 = entry(7313, "browse-five", "Browse Five", "1.0.0", "SPT 5.0.0")  # the badge says no, the Forge says yes
+BZ = entry(7314, "browse-zzz", "Browse Zzz", "1.0.0")
+BROW = [BY, BX, B5, BZ]
+
+
+def shown():
+    return sorted(w.list_remote.item(i).data(Qt.UserRole)["title"] for i in range(w.list_remote.count()))
+
+
+def browse_case(mode, ver="SPT 4.1.6"):
+    forge_fresh(mode)
+    go(2)
+    w.remote_mods = BROW
+    w.chk_installed_version.setChecked(True)
+    w.installed_spt_ver = None
+    w.set_installed_spt_ver(ver, refresh=False)
+
+
+FORGE["ids"] = {"4.1.6": [7311, 7313, 7314], "4.1.3": [7312]}
+browse_case("ok")
+check("before the Forge answers the badge rule filters", shown() == ["Browse Excluded", "Browse Yes", "Browse Zzz"], shown())
+wait_for(lambda: getattr(w, "forge_ids", None) is not None, 20)
+idle()
+check("the Forge's set decides: the excluded mod is hidden, the one the badge rejects is shown", shown() == ["Browse Five", "Browse Yes", "Browse Zzz"], shown())
+check("the 3-id set came in over 2 pages, one fetch", len([u for u in REQS if "/mods?" in u]) == 2, REQS)
+w.chk_installed_version.setChecked(False)
+check("unticked: everything", len(shown()) == 4, shown())
+w.chk_installed_version.setChecked(True)
+n0 = len(REQS)
+for _ in range(3):
+    w.filter_remote_mods()
+check("re-filtering never asks the Forge again", len(REQS) == n0 and shown() == ["Browse Five", "Browse Yes", "Browse Zzz"], (REQS[n0:], shown()))
+w.set_installed_spt_ver("SPT 4.1.3", refresh=False)
+check("changing the installed version drops the old set at once", w.forge_ids is None and shown() == ["Browse Excluded", "Browse Yes", "Browse Zzz"], shown())
+wait_for(lambda: getattr(w, "forge_ids", None) is not None, 20)
+idle()
+check("and the new version's set takes over", shown() == ["Browse Excluded"] and any("filter[spt_version]=4.1.3" in u for u in REQS), shown())
+idle()
+browse_tab._got_forge_ids(w, "SPT 4.1.6", {7311})  # an answer for a version that is no longer the installed one
+check("a late answer for an older version is ignored", w.forge_ids == {7312}, w.forge_ids)
+for mode in ("down", "garbage"):
+    DIALOGS.clear()
+    browse_case(mode)
+    idle()
+    check(f"[{mode}] Browse falls back to the badge rule, not an empty list, no dialog", w.forge_ids is None and shown() == ["Browse Excluded", "Browse Yes", "Browse Zzz"] and not DIALOGS, (shown(), DIALOGS))
+w.set_installed_spt_ver(None, refresh=False)
+n0 = len(REQS)
+idle()
+check("unknown installed version: no request, nothing filtered", len(REQS) == n0 and len(shown()) == 4, (REQS[n0:], shown()))
+
+# --- D: installs take the newest compatible release
+FI = entry(7321, "forge-install", "Forge Install", "3.0.0")
+FN = entry(7322, "forge-none", "Forge None", "3.0.0")
+FORGE["rel"].update({(7321, "4.1.6"): ["1.0.0", "2.0.0"], (7322, "4.1.6"): []})
+reset_sandbox()
+paths.ensure_dirs()
+forge_fresh("ok")
+w.remote_mods = [FI, FN] + list(CATALOG)
+w.set_installed_spt_ver("SPT 4.1.6", refresh=False)
+idle()
+w.load_installed_mods()
+go(2)
+ANSWER["question"], ANSWER["seq"] = QMessageBox.Yes, []
+w.current_selected_remote_mod = dict(FI)
+FETCHED.clear()
+DIALOGS.clear()
+w.start_mod_download()
+check("while it asks, the Install button is parked, not clickable twice", not w.btn_download_mod.isEnabled(), w.btn_download_mod.text())
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 30)
+pump(1)
+check("Browse install downloads the newest compatible release (2.0.0), not the catalog's 3.0.0", [u for u in FETCHED if "/7321/" in u] == ["https://sp-mod.com/mod/download/7321/slug/2.0.0"], FETCHED)
+check("and without any SPT question", not any("Different SPT" in d["title"] for d in DIALOGS) and w.btn_download_mod.text() == "Install" and w.btn_download_mod.isEnabled(), ([d["title"] for d in DIALOGS], w.btn_download_mod.text()))
+FETCHED.clear()
+DIALOGS.clear()
+w.current_selected_remote_mod = dict(FN)
+ANSWER["question"] = QMessageBox.No
+w.start_mod_download()
+idle()
+pump(0.5)
+ask = next((d for d in DIALOGS if "Different SPT" in d["title"]), None)
+check("no compatible release: it asks 'Install anyway?' in honest words (default No)", ask and "Forge None" in ask["text"] and "no release the Forge lists as compatible with SPT 4.1.6" in ask["text"] and "Install anyway?" in ask["text"], ask)
+check("No downloads nothing and gives the button back", not FETCHED and w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install", (FETCHED, w.btn_download_mod.text()))
+ANSWER["question"] = QMessageBox.Yes
+w.start_mod_download()
+wait_for(lambda: any("/7322/" in u for u in FETCHED), 30)
+check("Yes installs the latest release, as before", [u for u in FETCHED if "/7322/" in u] == ["https://sp-mod.com/mod/download/7322/forge-none/3.0.0"], FETCHED)
+pump(1)
+# the shared queue (dependencies, presets, updates)
+FETCHED.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([FN, FI], None)
+summary = wait_for(lambda: any("did not install" in d["title"] for d in DIALOGS), 40)
+txt = next((d["text"] for d in DIALOGS if "did not install" in d["title"]), "")
+check("queue: compatible release downloaded, the one with none is skipped and reported", summary and any(u.endswith("/7321/slug/2.0.0") for u in FETCHED) and not any("/7322/" in u for u in FETCHED) and "Forge None: no release compatible with SPT 4.1.6" in txt, (FETCHED, txt))
+pump(2)
+# Forge down: the catalog's link, as before
+forge_fresh("down")
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+FETCHED.clear()
+DIALOGS.clear()
+w.current_selected_remote_mod = dict(FI)
+w.start_mod_download()
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 30)
+check("Forge down: manual install uses the catalog's link, silently", [u for u in FETCHED if "/7321/" in u] == ["https://sp-mod.com/mod/download/7321/forge-install/3.0.0"] and not DIALOGS, (FETCHED, [d["title"] for d in DIALOGS]))
+pump(1)
+FETCHED.clear()
+w.start_dependency_queue_download([FI], None)
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 30)
+check("Forge down: the queue uses the catalog's link too", any(u.endswith("/7321/forge-install/3.0.0") for u in FETCHED), FETCHED)
+pump(3)
+ANSWER["question"], ANSWER["seq"] = None, []
+w.set_installed_spt_ver("SPT 4.1.6", refresh=False)
+idle()
+w.remote_mods = list(CATALOG)
+
+# ================================================================================================
+section("20c. Review fixes: stale badge, dependency without a release, late lookups, expiry, skips, scroll")
+FN2 = entry(7323, "forge-none-two", "Forge None Two", "3.0.0")
+FS = entry(7324, "forge-stale", "Forge Stale", "3.0.0", "SPT 4.1.3")  # the badge is below the install; the Forge has a 2.0.0 for 4.1.6
+FD5 = entry(7325, "forge-dep-five", "Forge Dep Five", "3.0.0", "SPT 5.0.0")  # badge for another SPT, and the Forge has nothing either
+FORGE["rel"].update({(7323, "4.1.6"): [], (7324, "4.1.6"): ["2.0.0"], (7325, "4.1.6"): []})
+
+
+def install_ctx():
+    _deps._index_cache = (0.0, {})  # the "installed by Forge id" index lives a couple of seconds: forget what was just wiped
+    reset_sandbox()
+    paths.ensure_dirs()
+    forge_fresh("ok")
+    w.remote_mods = [FI, FN, FN2, FS, FD5] + list(CATALOG)
+    w.installed_spt_ver = "SPT 4.1.6"
+    w.load_installed_mods()
+    go(2)
+    DIALOGS.clear()
+    FETCHED.clear()
+    ANSWER["question"], ANSWER["seq"] = QMessageBox.Yes, []
+
+
+class _StageYes:
+    def __init__(self, *a, **k):
+        pass
+
+    def exec(self):
+        return QDialog.Accepted
+
+
+install_ctx()
+browse_tab.StageInstallDialog = _StageYes  # really install this one
+w.current_selected_remote_mod = dict(FS)
+w.start_mod_download()
+wait_for(lambda: (SPT / ".staged/client/ForgeStale").is_dir() and load_mod_meta(SPT / ".staged/client/ForgeStale"), 40)
+pump(1)
+browse_tab.StageInstallDialog = _StageNo
+check("badge 4.1.3 but the Forge has a release for 4.1.6: no 'Install anyway?', the compatible release is downloaded", [u for u in FETCHED if "/7324/" in u] == ["https://sp-mod.com/mod/download/7324/slug/2.0.0"] and not any("Different SPT" in d["title"] for d in DIALOGS), (FETCHED, [d["title"] for d in DIALOGS]))
+check("and the installed version recorded is that release's (2.0.0, not the catalog's 3.0.0)", meta_of("client", "ForgeStale").get("version") == "2.0.0", meta_of("client", "ForgeStale"))
+
+dep_none = {"title": FN["title"], "link": FN["link"], "status": "MISSING", "installed": False}
+install_ctx()
+w.current_selected_remote_mod = dict(FI, dependencies=[dict(dep_none)])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.No]  # install the dependencies; install the one with no compatible release anyway? No
+w.start_mod_download()
+wait_for(lambda: asked("Install it anyway?"), 30)
+pump(2)
+q = asked("Install it anyway?")
+check("a manual install's dependency with no compatible release asks first, in honest words", len(q) == 1 and "Forge None" in q[0]["text"] and "no release the Forge lists as compatible with SPT 4.1.6" in q[0]["text"], [d["text"][:90] for d in DIALOGS])
+check("No downloads nothing, empties the queue and gives the button back", not any(("/7322/" in u or "/7321/" in u) for u in FETCHED) and not w.dep_queue and not w.target_mod_after_deps and w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install" and asked("Nothing more was installed"), (FETCHED, w.btn_download_mod.text(), [d["text"][:60] for d in DIALOGS]))
+install_ctx()
+w.current_selected_remote_mod = dict(FI, dependencies=[dict(dep_none)])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]
+w.start_mod_download()
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 40)
+check("Yes installs that dependency's latest release and then the mod's compatible one", any(u.endswith("/7322/forge-none/3.0.0") for u in FETCHED) and any(u.endswith("/7321/slug/2.0.0") for u in FETCHED), FETCHED)
+pump(2)
+install_ctx()
+w.current_selected_remote_mod = dict(FN, dependencies=[{"title": FN2["title"], "link": FN2["link"], "status": "MISSING", "installed": False}])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]  # install anyway (the mod itself has none); install its dependencies
+w.start_mod_download()
+wait_for(lambda: any("/7322/" in u for u in FETCHED), 40)
+check("having agreed to 'Install anyway?' for the mod, its dependencies are not asked again", not asked("Install it anyway?") and any("/7323/" in u for u in FETCHED) and any("/7322/" in u for u in FETCHED), (FETCHED, [d["text"][:80] for d in DIALOGS]))
+pump(2)
+
+# a lookup that finishes after the user selected another mod does nothing
+install_ctx()
+FORGE["hold"] = True
+w.current_selected_remote_mod = dict(FI)
+w.start_mod_download()
+wait_for(lambda: REQS, 10)
+w.current_selected_remote_mod = dict(FN)
+w.btn_download_mod.setText("Marker")
+FORGE["hold"] = False
+idle()
+pump(0.5)
+check("a late answer for a mod the user left: no prompt, no download, button label untouched", not FETCHED and not DIALOGS and w.btn_download_mod.text() == "Marker", (FETCHED, [d["title"] for d in DIALOGS], w.btn_download_mod.text()))
+w.btn_download_mod.setText("Install")
+w.btn_download_mod.setEnabled(True)
+
+
+def pick(title):
+    """Select a mod in the Browse list like a click does (the list is rebuilt from w.remote_mods first)."""
+    w.filter_remote_mods()
+    item = next(w.list_remote.item(i) for i in range(w.list_remote.count()) if w.list_remote.item(i).data(Qt.UserRole)["title"] == title)
+    item.setSelected(True)
+    pump(0.2)
+    return item
+
+
+# a rebuilt list (clearing the selection) cancels a pending Install click
+install_ctx()
+pick("Forge Install")
+FORGE["hold"] = True
+w.start_mod_download()
+wait_for(lambda: REQS, 10)
+w.filter_remote_mods()  # e.g. the Forge's set arrived, or a filter was toggled
+FORGE["hold"] = False
+idle()
+pump(0.5)
+check("rebuilt list while asking: no prompt, no download, the button stays off", not FETCHED and not DIALOGS and not w.btn_download_mod.isEnabled(), (FETCHED, [d["title"] for d in DIALOGS], w.btn_download_mod.isEnabled()))
+# re-selecting the same mod and clicking Install again: only the newest click goes ahead
+install_ctx()
+item = pick("Forge Install")
+FORGE["hold"] = True
+w.start_mod_download()
+wait_for(lambda: REQS, 10)
+w.list_remote.clearSelection()
+item.setSelected(True)
+pump(0.2)
+w.start_mod_download()
+pump(0.3)
+FORGE["hold"] = False
+idle()
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 30)
+pump(1.5)
+check("two Install clicks while asking: one download, one answer", len([u for u in FETCHED if "/7321/" in u]) == 1 and not DIALOGS, (FETCHED, [d["title"] for d in DIALOGS]))
+check("...and the button is back", w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install", w.btn_download_mod.text())
+
+# one dependency, incompatible badge and no Forge release: asked once, not twice
+dep5 = {"title": FD5["title"], "link": FD5["link"], "status": "MISSING", "installed": False}
+install_ctx()
+w.current_selected_remote_mod = dict(FI, dependencies=[dict(dep5)])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.Yes]  # install the dependencies; install the 5.0.0 one anyway
+w.start_mod_download()
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 40)
+check("a dependency with a wrong badge and no Forge release is asked about exactly once", len(asked("Install it anyway?")) == 1 and any("/7325/" in u for u in FETCHED), ([d["text"][:70] for d in DIALOGS], FETCHED))
+pump(2)
+install_ctx()
+w.current_selected_remote_mod = dict(FI, dependencies=[dict(dep5)])
+ANSWER["seq"] = [QMessageBox.Yes, QMessageBox.No]
+w.start_mod_download()
+pump(2)
+check("...and No still stops cleanly after that one question", len(asked("Install it anyway?")) == 1 and not FETCHED and w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install" and not getattr(w, "dep_queue", None), (FETCHED, [d["text"][:70] for d in DIALOGS]))
+
+# lookup threads are removed and deleted when they end, also a stopped one that never emitted its answer
+import shiboken6  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent  # noqa: E402
+
+forge_fresh("ok")
+FORGE["hold"] = True
+w.installed_spt_ver = None
+w.set_installed_spt_ver("SPT 4.1.6", refresh=False)
+wait_for(lambda: REQS, 10)
+t0 = next(iter(w.forge_threads))
+t0.requestInterruption()
+check("a stopped lookup leaves the thread list", wait_for(lambda: not w.forge_threads, 10), w.forge_threads)
+QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+pump(0.2)
+check("and the thread object is deleted, not leaked", not shiboken6.isValid(t0))
+FORGE["hold"] = False
+
+# Browse: an empty answer from the Forge is not trusted and not cached
+FORGE["ids"]["4.1.6"] = []
+browse_case("ok")
+wait_for(lambda: REQS, 10)
+idle()
+check("an empty set is no answer: badge rule stays, nothing hidden, nothing cached", w.forge_ids is None and shown() == ["Browse Excluded", "Browse Yes", "Browse Zzz"] and not list((HOME / ".cache/spt-mod-manager").glob("forge_compat_*")), (w.forge_ids, shown()))
+FORGE["ids"]["4.1.6"] = [7311, 7313, 7314]
+
+# expired answers keep showing while they refresh, and when the refresh fails
+setup_updates("ok")
+idle()
+n0 = len(REQS)
+FC.RELEASES_TTL = -1  # everything has expired
+w.refresh_update_badges()
+check("expired answers still drive the badges at once (no flash back to the catalog latest)", w.update_info["Forge Alpha"]["latest"] == "2.0.0" and "Forge Beta" not in w.update_info and w.chip_updates.text().strip() == "Updates 2", (w.update_info.get("Forge Alpha"), w.chip_updates.text()))
+idle()
+check("one refresh round, no storm (5 requests for the four mods)", len(REQS) - n0 == 5, REQS[n0:])
+FC.RELEASES_TTL = 15 * 60
+n0 = len(REQS)
+w.refresh_update_badges()
+idle()
+check("fresh again: no more requests", len(REQS) == n0 and w.update_info["Forge Alpha"]["latest"] == "2.0.0", REQS[n0:])
+FC.RELEASES_TTL = -1
+FORGE["mode"] = "down"
+w.refresh_update_badges()
+idle()
+check("expired and the refresh fails: the last answer stays", w.update_info.get("Forge Alpha", {}).get("latest") == "2.0.0" and "Forge Beta" not in w.update_info and w.update_summary["no_compatible"] == ["Forge Beta"], (list(w.update_info), w.update_summary["no_compatible"]))
+FC.RELEASES_TTL = 15 * 60
+FORGE["mode"] = "ok"
+
+# skip is judged on the final target
+setup_updates("down")
+idle()
+alpha_meta = meta_of("client", "ForgeAlpha")
+alpha_meta["skip_version"] = "3.0.0"  # the offline latest was skipped earlier
+save_meta(paths.STAGED_CLIENT / "ForgeAlpha", alpha_meta)
+w.refresh_update_badges()
+idle()
+check("offline, the skipped latest is not offered", "Forge Alpha" not in w.update_info, list(w.update_info))
+forge_fresh("ok")
+w.check_installed_mod_updates()
+idle()
+check("once the Forge names an older compatible release, it is offered (the skip was for 3.0.0)", w.update_info.get("Forge Alpha", {}).get("latest") == "2.0.0", list(w.update_info))
+setup_updates("ok")
+idle()
+installed_tab.skip_update_version(w, mod_named("Forge Alpha"))
+forge_fresh("down")  # as after a restart with the Forge unreachable
+w.refresh_update_badges()
+idle()
+check("a skipped refined version stays skipped when the Forge fails later", "Forge Alpha" not in w.update_info and "Forge Delta" in w.update_info, list(w.update_info))
+forge_fresh("ok")
+w.refresh_update_badges()
+idle()
+check("...and when it answers again", "Forge Alpha" not in w.update_info, list(w.update_info))
+
+# the refresh result redraws the table without losing the scroll position
+FORGE["delay"] = 0.4  # slow answers: the refine finishes after we have scrolled
+setup_updates("ok", extra=25)
+go(0)
+pump(0.3)
+bar = w.table_mods.verticalScrollBar()
+bar.setValue(bar.maximum() // 2)
+pos = bar.value()
+check("there is something to scroll", pos > 0, (bar.maximum(), w.table_mods.rowCount()))
+before_ = set(w.update_info)
+idle()
+check("the refine changed the badges", set(w.update_info) != before_, (before_, set(w.update_info)))
+FORGE["delay"] = 0
+check("the scroll position survives the redraw", bar.value() == pos, (bar.value(), pos))
+
+# ================================================================================================
 if LIVE:
     section("17. LIVE: catalog sync and a real download from the Forge")
     import urllib.request  # noqa: E402,F401
@@ -1613,6 +2139,261 @@ if LIVE:
     check("LIVE: it is enabled (linked into the game)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
     check("LIVE: no error dialog", not any("Error" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:100]) for d in DIALOGS])
     print("LIVE staged files:", [str(p.relative_to(SPT)) for p in files], flush=True)
+
+# ================================================================================================
+section("20d. A mod whose newest release is badged for an older SPT still gets its newest compatible release")
+HA = entry(7311, "hidden-alpha", "Hidden Alpha", "3.0.0", "SPT 4.1.3")  # the Forge has 2.0.0 for 4.1.6: newer than the installed 1.0.0
+HB = entry(7312, "hidden-beta", "Hidden Beta", "3.0.0", "SPT 4.1.3")  # the Forge's newest for 4.1.6 is the installed 1.0.0
+HC = entry(7313, "hidden-gamma", "Hidden Gamma", "3.0.0", "SPT 4.1.3")  # the Forge has nothing for 4.1.6
+HD = entry(7314, "hidden-delta", "Hidden Delta", "3.0.0", "SPT 4.1.3")  # like Alpha, but the user already skipped 2.0.0
+FORGE["rel"].update({(7311, "4.1.6"): ["2.0.0", "1.0.0"], (7312, "4.1.6"): ["1.0.0"], (7313, "4.1.6"): [], (7314, "4.1.6"): ["2.0.0", "1.0.0"]})
+HID = [HA, HB, HC, HD]
+
+
+def setup_hidden(mode):
+    reset_sandbox()
+    paths.ensure_dirs()
+    core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+    forge_fresh(mode)
+    w.remote_mods = HID + list(CATALOG)
+    json.dump(HID + CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+    for e_ in HID:
+        stage_mod(e_, "1.0.0", folder=e_["title"].replace(" ", ""))
+    save_meta(SPT / ".staged/client/HiddenDelta", {"title": "Hidden Delta", "version": "1.0.0", "link": HD["link"], "track_updates": True, "skip_version": "2.0.0"})
+    w.installed_spt_ver = "SPT 4.1.6"
+    w.forge_ids = {7311, 7312, 7314}  # what the app holds once the Forge has answered for this version
+    DIALOGS.clear()
+    w.load_installed_mods()
+
+
+FORGE["ids"] = {"4.1.6": [7311, 7312, 7314]}  # the mods with a release that fits 4.1.6 (Gamma has none)
+setup_hidden("ok")
+check("before the Forge answers nothing is offered (they are hidden, not guessed)", w.update_info == {}, list(w.update_info))
+check("...and the tooltip names them as not listed for this SPT", all(n in w.chip_updates.toolTip() for n in ("Hidden Alpha", "Hidden Beta", "Hidden Gamma")), w.chip_updates.toolTip())
+check("the background lookup finishes", idle())
+check("Alpha is now offered, at the Forge's newest compatible release (not the catalog's 3.0.0), with that release's link",
+      w.update_info.get("Hidden Alpha", {}).get("latest") == "2.0.0" and w.update_info["Hidden Alpha"]["download_url"].endswith("/7311/slug/2.0.0"), w.update_info.get("Hidden Alpha"))
+check("Beta (newest compatible is the installed one), Gamma (none) and Delta (user skipped it) are not offered", set(w.update_info) == {"Hidden Alpha"}, list(w.update_info))
+check("the tooltip no longer blames Alpha on SPT but still names the others", "Hidden Alpha" not in w.chip_updates.toolTip() and all(n in w.chip_updates.toolTip() for n in ("Hidden Beta", "Hidden Gamma")), w.chip_updates.toolTip())
+check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 1" and w.btn_update_all.text() == "Update All (1)", (w.chip_updates.text(), w.btn_update_all.text()))
+check("one request per mod with a newer catalog release (4): Alpha, Delta need none more than that", n_version_reqs() == 4, REQS)
+GOT = []
+real_queue = w.start_dependency_queue_download
+w.start_dependency_queue_download = lambda queue, target: GOT.append(queue)
+w.update_all_mods()
+check("Update All queues the 2.0.0 release of Alpha and nothing else", len(GOT) == 1 and [(q["title"], q["version"]) for q in GOT[0]] == [("Hidden Alpha", "2.0.0")] and GOT[0][0]["download_url"].endswith("/7311/slug/2.0.0"), GOT)
+w.start_dependency_queue_download = real_queue
+w.load_installed_mods()
+check("a reload offers Alpha at once from the Forge's cached answer (no second round of requests)", set(w.update_info) == {"Hidden Alpha"} and n_version_reqs() == 4, (list(w.update_info), n_version_reqs()))
+alpha = next(m for m in w.all_installed_mods if m["name"] == "Hidden Alpha")
+from spt_stash.ui.tabs import installed as installed_tab  # noqa: E402
+
+installed_tab.skip_update_version(w, alpha)
+metas_ = [load_mod_meta(i[0]) for i in alpha.get("client_items", [])]
+check("skipping Alpha's offer works for a mod the offline rule hid, and remembers both releases",
+      metas_ and metas_[0].get("skip_version") == "2.0.0" and metas_[0].get("skip_latest") == "3.0.0", metas_)
+check("...and it is no longer offered", "Hidden Alpha" not in w.update_info, list(w.update_info))
+setup_hidden("down")
+idle()
+check("with the Forge unreachable the hidden mods stay hidden and nothing breaks", w.update_info == {} and "Hidden Alpha" in w.chip_updates.toolTip(), (list(w.update_info), w.chip_updates.toolTip()))
+
+
+def run_queue(do):
+    FETCHED.clear()
+    DIALOGS.clear()
+    do()
+    wait_for(lambda: any("/7311/" in u for u in FETCHED), 30)
+    pump(4)
+    return meta_of("client", "HiddenAlpha").get("version"), [d["text"][:90] for d in DIALOGS if "did not install" in d["title"] or "Different SPT" in d["title"]]
+
+
+setup_hidden("ok")
+idle()
+got = run_queue(w.update_all_mods)
+check("Update All really installs the compatible release of a mod the offline rule hid (it is not refused as 'listed for SPT 4.1.3')", got == ("2.0.0", []) and any(u.endswith("/7311/slug/2.0.0") for u in FETCHED), (got, FETCHED))
+setup_hidden("ok")
+idle()
+w.forge_ids = None  # the Forge's mod list is not there (any more): the release the Forge picked is still honoured
+got = run_queue(w.update_all_mods)
+check("...also when the Forge's mod list is unknown (a resolved update is never re-judged by the badge)", got == ("2.0.0", []), got)
+setup_hidden("ok")
+idle()
+got = run_queue(lambda: w.start_dependency_queue_download([{"title": "Hidden Alpha", "download_url": HA["download_url"], "link": HA["link"]}], None))
+check("a queued mod (preset or dependency) the Forge lists for 4.1.6 is not refused by its newest release's badge, and gets the compatible release", got == ("2.0.0", []) and any(u.endswith("/7311/slug/2.0.0") for u in FETCHED), (got, FETCHED))
+setup_hidden("down")  # the Forge's mod list says Alpha has a release that fits, but the lookup of which one fails
+idle()
+FETCHED.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([{"title": "Hidden Alpha", "download_url": HA["download_url"], "link": HA["link"]}], None)
+pump(5)
+check("a queued mod whose release lookup fails is not downloaded at the catalog's newest release (the badge says it is for an older SPT)",
+      not any("/7311/" in u for u in FETCHED) and meta_of("client", "HiddenAlpha").get("version") == "1.0.0", (FETCHED, meta_of("client", "HiddenAlpha").get("version")))
+check("...and it is reported with the badge's reason", any("listed for" in d["text"] for d in DIALOGS), [d["title"] + ": " + d["text"][:100] for d in DIALOGS])
+FORGE["mode"] = "ok"
+
+# ================================================================================================
+section("20e. The Browse card says which release you would get when it is not the one the page shows")
+CA = entry(7331, "card-alpha", "Card Alpha", "3.0.0", "SPT 4.1.5")  # newest is badged 4.1.5; the Forge's newest for 4.1.6 is 2.0.0
+CB = entry(7332, "card-beta", "Card Beta", "3.0.0", "SPT 4.1.6")  # badged for exactly the installed SPT: it fits, nothing to ask
+CC = entry(7333, "card-gamma", "Card Gamma", "3.0.0", "SPT 4.1.5")  # the Forge's newest for 4.1.6 is the shown 3.0.0
+FORGE["rel"].update({(7331, "4.1.6"): ["2.0.0", "1.0.0"], (7333, "4.1.6"): ["3.0.0"]})
+FORGE["ids"] = {"4.1.6": [7331, 7332, 7333]}
+
+
+def card_case(mode):
+    forge_fresh(mode)
+    go(2)
+    w.remote_mods = [CA, CB, CC] + list(CATALOG)
+    w.installed_spt_ver = "SPT 4.1.6"
+    w.chk_installed_version.setChecked(False)
+    w.browse_search.setText("")  # so the next pick is a new selection (picking the same mod again redraws nothing)
+    w.list_remote.clearSelection()
+    pump(0.3)
+    DIALOGS.clear()
+
+
+def pick(title):
+    w.browse_search.setText(title)
+    pump(0.4)
+    w.list_remote.setCurrentRow(0)
+    pump(0.3)
+
+
+def card():
+    return plain(w.web_detail.toPlainText())
+
+
+card_case("ok")
+pick("Card Alpha")
+check("the card is drawn at once, with the newest release", "v3.0.0" in card() and "SPT 4.1.5" in card(), card()[:160])
+check("the lookup finishes", idle())
+pump(0.5)
+check("then it names the release you would get, and why", "For your SPT" in card() and "v2.0.0 is the newest release for SPT 4.1.6" in card() and "v3.0.0 is listed for SPT 4.1.5" in card(), card()[:400])
+n = n_version_reqs()
+pick("Card Beta")
+idle()
+check("a mod badged for exactly your SPT needs no lookup and no note", n_version_reqs() == n and "For your SPT" not in card(), (n_version_reqs(), n))
+pick("Card Gamma")
+idle()
+pump(0.4)
+check("when the newest release is the one that fits there is no note", n_version_reqs() == n + 1 and "For your SPT" not in card() and "Card Gamma" in card(), (n_version_reqs(), n, card()[:200]))
+pick("Card Alpha")
+pump(0.4)
+check("selecting it again uses the answer already held (no second request)", n_version_reqs() == n + 1 and "For your SPT" in card(), (n_version_reqs(), n))
+card_case("down")
+pick("Card Alpha")
+idle()
+pump(0.4)
+check("with the Forge down the card stays as it was, quietly", "For your SPT" not in card() and not DIALOGS and "Card Alpha" in card(), (card()[:200], DIALOGS))
+card_case("ok")
+FORGE["hold"] = True  # the answer for the first mod is still on its way when the user picks another
+pick("Card Alpha")
+pick("Card Beta")
+FORGE["hold"] = False
+idle()
+pump(0.5)
+check("a late answer for a mod you moved away from does not redraw the new page", "Card Beta" in card() and "For your SPT" not in card(), card()[:200])
+w.browse_search.setText("")
+FORGE["mode"] = "ok"
+
+# ================================================================================================
+section("20f. Check Updates reads the Forge's newest listing first (the catalog only knows what it last synced)")
+from PySide6.QtCore import QThread, Signal  # noqa: E402
+
+from spt_stash.ui.tabs import browse as browse_tab  # noqa: E402
+
+SYNC = {"mode": "new", "hold": False, "created": []}
+SS_OLD = entry(7341, "sync-seen", "Sync Seen", "1.0.0")  # what the catalog knew
+SS_NEW = entry(7341, "sync-seen", "Sync Seen", "1.1.0")  # what the Forge has since
+
+
+class FakeSync(QThread):
+    fetched = Signal(list)
+    progress = Signal(str)
+    error = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.force_refresh = False
+        SYNC["created"].append(self)
+
+    def run(self):
+        while SYNC["hold"]:
+            time.sleep(0.05)
+        time.sleep(0.15)
+        if SYNC["mode"] == "down":
+            self.error.emit("Forge unreachable")
+            return
+        json.dump([SS_NEW] + CATALOG, open(paths.CATALOG_CACHE_FILE, "w"))  # the sync saves, then shows
+        self.fetched.emit([SS_NEW] + CATALOG)
+
+
+real_sync = browse_tab.RSSFetcherThread
+browse_tab.RSSFetcherThread = FakeSync
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+forge_fresh("down")  # no Forge lookups here: the offline result is what is being tested
+json.dump([SS_OLD] + CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+w.remote_mods = [SS_OLD] + list(CATALOG)
+stage_mod(SS_OLD, "1.0.0", folder="SyncSeen")
+w.installed_spt_ver = "SPT 4.1.6"
+w.load_installed_mods()
+pump(0.5)
+TOASTS = []
+w.toast.info = lambda m, *a, **k: TOASTS.append(m)
+w.rss_thread = None
+w.check_installed_mod_updates()
+check("an ordinary re-check is instant and offline: nothing new, no sync", TOASTS[-1] == "All mods with a known version are up to date" and not SYNC["created"], (TOASTS, len(SYNC["created"])))
+btn_ = next(b for b in w.findChildren(QPushButton) if b.text() == "Check Updates")
+btn_.click()
+check("the Check Updates button starts a catalog sync and says so", len(SYNC["created"]) == 1 and TOASTS[-1] == "Checking the Forge for new releases...", (len(SYNC["created"]), TOASTS))
+check("the sync finishes", wait_for(lambda: not SYNC["created"][0].isRunning(), 20))
+pump(0.8)
+check("the release the catalog had not seen is now offered, and it says so", list(w.update_info) == ["Sync Seen"] and TOASTS[-1] == "1 update(s) available", (list(w.update_info), TOASTS[-1]))
+check("and the saved catalog has it", any(m["version"] == "1.1.0" for m in json.load(open(paths.CATALOG_CACHE_FILE)) if m["title"] == "Sync Seen"))
+# a sync already running: no second thread (it would be destroyed while running), and the user is told
+SYNC["hold"] = True
+w.fetch_remote_mods()
+n_ = len(SYNC["created"])
+btn_.click()
+check("while the catalog is still loading no second sync starts", len(SYNC["created"]) == n_ and "still loading" in TOASTS[-1], (n_, len(SYNC["created"]), TOASTS[-1]))
+SYNC["hold"] = False
+wait_for(lambda: not w.rss_thread.isRunning(), 20)
+pump(0.5)
+# the Forge is unreachable: say so, keep what the catalog knew
+SYNC["mode"] = "down"
+btn_.click()
+wait_for(lambda: not w.rss_thread.isRunning(), 20)
+pump(0.8)
+check("with the Forge unreachable it says so and still reports what the catalog knew", TOASTS[-1].startswith("Couldn't reach the Forge, so this is what the catalog already knew. ") and "1 update(s) available" in TOASTS[-1], TOASTS[-1])
+browse_tab.RSSFetcherThread = real_sync
+SYNC["mode"] = "new"
+
+# ================================================================================================
+section("20b. Closing the window with Forge requests in flight does not hang or abort")
+forge_fresh("ok")
+FORGE["ids"]["4.1.6"] = list(range(1, 101))  # 50 pages
+FORGE["delay"] = 0.5  # every request takes half a second and ignores `stop`, like a slow socket
+w.installed_spt_ver = None
+w.set_installed_spt_ver("SPT 4.1.6", refresh=False)
+wait_for(lambda: REQS, 10)
+check("a slow multi-page lookup is in flight", bool(REQS) and bool(w.forge_threads), (REQS, w.forge_threads))
+t_ = time.time()
+w.closeEvent(QCloseEvent())
+took = time.time() - t_
+check("closing stops it between pages (after the request in progress): quick, thread finished on its own, no walk through 50 pages", took < 1.5 and not any(t.isRunning() for t in list(w.forge_threads)) and len(REQS) <= 2, (took, len(REQS)))
+forge_fresh("ok")
+FORGE["delay"] = 6  # one request stuck far beyond the closing budget
+w.installed_spt_ver = None
+w.set_installed_spt_ver("SPT 4.1.6", refresh=False)
+wait_for(lambda: REQS, 10)
+t_ = time.time()
+w.closeEvent(QCloseEvent())
+took = time.time() - t_
+check("a stuck request is cut off after the short budget instead of destroying a running thread", took < 4 and not any(t.isRunning() for t in list(w.forge_threads)), took)
+FORGE["delay"] = 0
+FORGE["hold"] = False
 
 # ================================================================================================
 section("Summary")

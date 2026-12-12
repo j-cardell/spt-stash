@@ -12,17 +12,36 @@ def parse_version_tuple(ver_str):
         return (0, 0, 0)
     clean = re.sub(r"^[vV]", "", str(ver_str).strip())
     parts = re.findall(r"\d+", clean)
-    return tuple(int(p) for p in parts[:4]) if parts else (0, 0, 0)
+    return tuple(int(p[:18]) for p in parts[:4]) if parts else (0, 0, 0)  # [:18]: int() refuses 4300+ digits
+
+
+_SEMVER = re.compile(r"[vV]?([0-9]+(?:\.[0-9]+)*)(?:(-)([0-9A-Za-z.\-]*))?(?:\+[0-9A-Za-z.\-+]*)?$")
+
+
+def version_key(ver_str):
+    """Sort key for a release version: (numbers without trailing zeros, is final, pre-release identifiers).
+
+    '1.8.0.0' equals '1.8.0'. A '-suffix' ('2.0.0-rc.1', '1.36.0-beta') makes a pre-release, older than the same
+    version without it; '+build' metadata ('0.13.1+pre1') is ignored. Anything that is not 'numbers[-pre][+build]'
+    is read as before (every number in it, see parse_version_tuple) and counts as final."""
+    m = _SEMVER.match(str(ver_str or "").strip())
+    if m:
+        nums = tuple(int(n[:18]) for n in m.group(1).split("."))[:4]  # [:18]: int() refuses 4300+ digits
+        pre = (
+            tuple((0, int(i[:18]), "") if i.isdigit() else (1, 0, i) for i in re.split(r"[.\-]", m.group(3)) if i)
+            if m.group(2)
+            else None
+        )
+    else:
+        nums, pre = parse_version_tuple(ver_str), None
+    while len(nums) > 1 and nums[-1] == 0:  # 1.8.0.0 and 1.8.0 are the same version
+        nums = nums[:-1]
+    return nums, pre is None, pre or ()
 
 
 def is_version_newer(latest_ver, current_ver):
-    """True iff latest_ver > current_ver (semver tuple compare)."""
-    def trim(t):  # 1.8.0.0 and 1.8.0 are the same version
-        while len(t) > 1 and t[-1] == 0:
-            t = t[:-1]
-        return t
-
-    return trim(parse_version_tuple(latest_ver)) > trim(parse_version_tuple(current_ver))
+    """True iff latest_ver > current_ver (see version_key)."""
+    return version_key(latest_ver) > version_key(current_ver)
 
 
 def _listed(text):

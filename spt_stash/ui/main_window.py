@@ -4,6 +4,7 @@
 import html
 import os
 import subprocess
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl
@@ -541,6 +542,16 @@ class SPTModManagerWindow(QMainWindow):
         if fika_thread and fika_thread.isRunning():
             fika_thread.requestInterruption()  # it checks between mods and its requests time out in 3s
             fika_thread.wait(5000)
+        lookups = list(getattr(self, "forge_threads", ()))  # Forge compatibility lookups
+        for t in lookups:
+            t.requestInterruption()  # they check between pages and requests
+        end = time.monotonic() + 2  # one budget for all of them; a Qt thread must never be destroyed while running
+        for t in lookups:
+            t.wait(max(1, int((end - time.monotonic()) * 1000)))
+        for t in lookups:
+            if t.isRunning():  # stuck in a socket call: we are quitting anyway, only these are cut off
+                t.terminate()
+                t.wait(500)
         event.accept()
 
     # installed_tab bindings
@@ -585,6 +596,7 @@ class SPTModManagerWindow(QMainWindow):
     delete_selected_preset = presets_tab.delete_selected_preset
 
     # browse_tab bindings
+    run_forge = browse_tab.run_forge
     fetch_remote_mods = browse_tab.fetch_remote_mods
     on_remote_mods_fetched = browse_tab.on_remote_mods_fetched
     filter_remote_mods = browse_tab.filter_remote_mods

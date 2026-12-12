@@ -19,7 +19,8 @@
 - **Per-mod update switch**: tick or untick "Check the Forge for updates" when you install from a file, or right-click any installed mod. An unticked mod is marked **Pinned**: it is never looked up on the Forge or offered updates, so you can keep an exact version.
 - **Bundled mods**: when an archive ships another mod inside it (Epic's All in One includes Project Refresh), that part gets its own identity and a **Bundled** chip. Click the chip to see what it came with. Bundled parts update with their bundle.
 - **Dependency audit**: finds missing or disabled dependencies and marks each affected mod with a **Needs N** pill. Click it to install (or enable), open on the Forge, or **Ignore** each dependency on its own, so nothing is all-or-nothing. An ignored dependency (Fika, say) is remembered in `config.json` under `ignored_deps` and is not flagged again; it stays listed in the same popup, dimmed, with **Stop ignoring** to undo it.
-- **Forge browser**: search and filter the catalog (five sort modes, target SPT version), then install with automatic dependency handling. The catalog is cached and topped up with a couple of requests at startup, so new mods and version bumps show up without a full re-download. Downloads and installs show progress in a bar at the bottom of the window, and rate limits from the site are retried automatically.
+- **Forge browser**: search and filter the catalog (five sort modes, and a filter for your SPT version), then install with automatic dependency handling. The catalog is cached and topped up with a couple of requests at startup, so new mods and version bumps show up without a full re-download. Downloads and installs show progress in a bar at the bottom of the window, and rate limits from the site are retried automatically.
+- **Matches your SPT version**: the app reads the installed SPT version from the server files (any major, and it says "unknown" instead of guessing) and asks the Forge which mods and releases are compatible with it. **Filter for Installed** in Browse shows only compatible mods, an update is only offered when the newest release that fits your SPT is newer than yours (and that release is the one downloaded), and installing a mod picks the newest compatible release. If the Forge can't be reached, a mod's listed SPT version is used instead: it hides what is certainly too old or for a different major version. Installing something that doesn't fit is still possible by hand; it asks first.
 - **Presets**: save the set of enabled mods as a preset, apply it later (missing mods are downloaded for you), and export or import presets as HTML manifests.
 - **Local archive installer**: install a `.zip` or `.7z` you already have, by dropping it on the page or with **Choose file...**. Windows-style paths are handled.
 - **Server control**: start and stop the server from the sidebar, with a live status badge read from `http.json`. If the launcher or game is still open when you stop the server, you get a warning first. **Launch SPT** also starts the server for you and stops it again a few seconds after the launcher and game close (a setting, on by default; see [Settings](#settings)).
@@ -64,6 +65,18 @@ Drop in or choose a `.zip` or `.7z`. Client and server components are detected a
 GPU and CPU are detected automatically. Pick the tweaks you want, then save. They take effect the next time you start the server or launch SPT.
 
 ![Linux Performance & Launch Tuning](docs/screenshots/linux_performance.png)
+
+---
+
+## Which version of a mod you get
+
+SPT Stash only offers and installs a release the Forge lists as compatible with the SPT version you have installed. A mod's page shows its newest release at the top, but the **Versions** tab lists every release and the SPT versions each one works with.
+
+Sometimes an author publishes a newer release that only targets an older SPT. In the example below, Headshot Damage Redirection 1.9.0 is for SPT 4.1.5 only, while 1.8.0 covers 4.1.6 and six more. On SPT 4.1.6, SPT Stash installs 1.8.0 (the Browse card has a "For your SPT" line saying so) and does not offer 1.9.0 as an update.
+
+<img src="docs/screenshots/forge_versions.png" width="640" alt="The Versions tab of a Forge mod page: 1.9.0 is listed for SPT 4.1.5 only, 1.8.0 for SPT 4.1.6 and six more">
+
+There is nothing SPT Stash can do about that. If the author's newest release isn't marked compatible with your SPT, it can't be offered, and a mod with no compatible release gets no update at all. Ask the author for a release for your version, or wait for one. If you want a release anyway, untick **Filter for Installed** in Browse: it asks before installing anything that isn't listed for your SPT, and a mod that wasn't built for your version may not work.
 
 ---
 

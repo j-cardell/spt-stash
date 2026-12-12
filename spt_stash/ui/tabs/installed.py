@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog.dependencies import fetch_mod_dependencies_sync
+from ...catalog.forgecompat import cached_releases, compatible_releases, forge_version, last_releases, mod_id_from_link
 from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
 from ...catalog.workers import ModDetailFetcherThread
 from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
@@ -96,8 +97,8 @@ def setup_installed_tab(self):
     btn_updates = QPushButton("Check Updates")
     btn_updates.setProperty("size", "sm")
     btn_updates.setProperty("role", "ghost")
-    btn_updates.setToolTip("Re-check installed mods against the catalog. Updates also show up on their own.")
-    btn_updates.clicked.connect(lambda: self.check_installed_mod_updates())
+    btn_updates.setToolTip("Look for new releases on the Forge and compare your mods against them. Updates also show up on their own.")
+    btn_updates.clicked.connect(lambda: self.check_installed_mod_updates(sync=True))
     top_row.addWidget(btn_updates)
 
     btn_audit = QPushButton("Audit Dependencies")
@@ -1058,7 +1059,7 @@ def show_installed_table_context_menu(self, pos):
     elif action == act_toggle:
         self.toggle_mod(mod)
     elif action == act_check_upd:
-        self.check_installed_mod_updates()
+        self.check_installed_mod_updates(sync=True)
     elif action == act_track:
         set_update_tracking(self, mod, not tracked)
     elif action == act_copy_path:
@@ -1115,10 +1116,44 @@ def show_bundle_info(self, mod):
 
 
 def _compute_updates(self):
-    """Find which installed mods have a newer release (offline) and update the chip and the Update All button."""
+    """Find which installed mods have a newer release (offline), show that, then narrow it down with the Forge."""
     result = find_mod_updates(getattr(self, "all_installed_mods", []), getattr(self, "installed_spt_ver", None))
-    self.update_info, self.update_summary = result["updates"], result
-    n = len(self.update_info)
+    self.offline_updates, self.update_summary = result["updates"], result
+    self.offline_skipped, self.offline_hidden = result["skipped"], result["hidden"]
+    _apply_forge_releases(self)
+    _start_forge_refine(self)
+
+
+def _forge_releases(self, info):
+    """The Forge's compatible releases (newest first) for an update candidate if it ever answered, else None.
+
+    An expired answer is still used: it keeps showing until the refresh that replaces it finishes (or fails)."""
+    return last_releases(mod_id_from_link(info["link"]), getattr(self, "installed_spt_ver", None))
+
+
+def _apply_forge_releases(self):
+    """update_info = the offline updates, retargeted to the newest compatible release wherever the Forge has answered.
+
+    A mod whose newest release the offline rule hid (its badge is below your SPT) is offered too when the Forge has an
+    older release that fits and is newer than the installed one. Reads only what is already cached, so redrawing never
+    asks the Forge anything."""
+    updates, no_compat = {}, []
+    for name, info in {**self.offline_skipped, **self.offline_hidden, **self.offline_updates}.items():
+        releases = _forge_releases(self, info)
+        if releases is None:  # not answered (yet, or it failed): keep the offline result (a skipped or hidden one stays so)
+            if name in self.offline_updates:
+                updates[name] = info
+            continue
+        best = releases[0] if releases else None
+        if best is None:
+            if name in self.offline_updates:
+                no_compat.append(name)
+        elif is_version_newer(best["version"], info.get("compare_current", info["current"])) and info.get("skip_version") != best["version"]:
+            updates[name] = dict(info, latest=best["version"], download_url=best["link"], resolved=True)
+    self.update_info = updates
+    self.update_summary["no_compatible"] = no_compat
+    self.update_summary["needs_other_spt"] = [n for n in self.offline_hidden if n not in updates]
+    result, n = self.update_summary, len(updates)
     if hasattr(self, "chip_updates"):
         self.chip_updates.setText(f"Updates {n}" if n else "Updates")
         notes = []
@@ -1130,16 +1165,52 @@ def _compute_updates(self):
             notes.append(f"{result['bundled']} bundled mod(s) update with their bundle.")
         if result["needs_other_spt"]:
             notes.append(_other_spt_note(result["needs_other_spt"]))
+        if result["no_compatible"]:
+            notes.append(_other_spt_note(result["no_compatible"], "not compatible with your SPT version"))
         self.chip_updates.setToolTip("\n".join(notes) or "Mods with a newer release on the Forge")
     if hasattr(self, "btn_update_all"):
         self.btn_update_all.setText(f"Update All ({n})" if n else "Update All")
         self.btn_update_all.setEnabled(n > 0)
 
 
-def _other_spt_note(names):
+def _start_forge_refine(self):
+    """Ask the Forge, in the background, for the compatible releases of the mods with a newer release (offered, skipped or hidden by the offline rule)."""
+    spt = forge_version(getattr(self, "installed_spt_ver", None))
+    pending = sorted({i for i in (mod_id_from_link(u["link"]) for u in (*self.offline_updates.values(), *self.offline_skipped.values(), *self.offline_hidden.values()))
+                      if i is not None and cached_releases(i, spt) is None}) if spt else []
+    if not pending:
+        return
+    if getattr(self, "forge_refining", False):
+        self.forge_refine_again = True  # something changed while asking: look again when it is done
+        return
+    self.forge_refining = True
+
+    def ask(stop):
+        for mod_id in pending:
+            if stop():
+                break
+            compatible_releases(mod_id, spt, stop=stop)
+
+    def done(_):
+        self.forge_refining = False
+        before = dict(self.update_info)
+        _apply_forge_releases(self)
+        if self.update_info != before:  # redrawing rebuilds the table: keep the scroll position
+            bar = self.table_mods.verticalScrollBar()
+            pos = bar.value()
+            self.filter_installed_mods(self.installed_search.text())
+            self.table_mods.doItemsLayout()  # so the scroll range is back before the position is
+            bar.setValue(pos)
+        if self.__dict__.pop("forge_refine_again", False):
+            _start_forge_refine(self)
+
+    self.run_forge(ask, done)
+
+
+def _other_spt_note(names, why="not listed for your SPT version"):
     shown = ", ".join(names[:5]) + (f" +{len(names) - 5} more" if len(names) > 5 else "")
     return (
-        f"Not offered, not listed for your SPT version: {shown}. "
+        f"Not offered, {why}: {shown}. "
         'To install one by hand, untick "Filter for Installed" in Browse; it asks first.'
     )
 
@@ -1150,16 +1221,38 @@ def refresh_update_badges(self):
     self.filter_installed_mods(self.installed_search.text())
 
 
-def check_installed_mod_updates(self, *args):
-    if not getattr(self, "all_installed_mods", None):
-        self.load_installed_mods()
-    else:
-        refresh_update_badges(self)
+def _updates_message(self):
     n = len(self.update_info)
     msg = f"{n} update(s) available" if n else "All mods with a known version are up to date"
     if self.update_summary["needs_other_spt"]:
         msg += ". " + _other_spt_note(self.update_summary["needs_other_spt"])
-    self.toast.info(msg)
+    if self.update_summary["no_compatible"]:
+        msg += ". " + _other_spt_note(self.update_summary["no_compatible"], "not compatible with your SPT version")
+    return msg
+
+
+def check_installed_mod_updates(self, *args, sync=False):
+    """Say which updates are available. When the user asked for it (sync), first read the Forge's newest listing pages:
+    the catalog only knows the releases it last synced, and updates are judged against it."""
+    thread = getattr(self, "rss_thread", None)
+    if sync and thread is not None and thread.isRunning():
+        self.toast.info("The catalog is still loading from the Forge. Updates are re-checked when it arrives")
+        return
+    if not getattr(self, "all_installed_mods", None):
+        self.load_installed_mods()
+    else:
+        refresh_update_badges(self)
+    if not sync:
+        self.toast.info(_updates_message(self))
+        return
+    self.toast.info("Checking the Forge for new releases...")
+    failed = []
+    self.fetch_remote_mods()
+    self.rss_thread.error.connect(failed.append)
+    # `fetched` (which redraws the badges) is delivered before `finished`
+    self.rss_thread.finished.connect(
+        lambda: self.toast.info(("Couldn't reach the Forge, so this is what the catalog already knew. " if failed else "") + _updates_message(self))
+    )
 
 
 def update_mods(self, mods):
@@ -1168,7 +1261,8 @@ def update_mods(self, mods):
     for m in mods:
         info = self.update_info.get(m["name"])
         if info and info["download_url"]:
-            queue.append({"title": info["title"], "download_url": info["download_url"], "link": info["link"], "version": info["latest"]})
+            queue.append({"title": info["title"], "download_url": info["download_url"], "link": info["link"],
+                          "version": info["latest"], "resolved": info.get("resolved", False)})
     if not queue:
         self.toast.info("No updates to install")
         return
@@ -1191,6 +1285,7 @@ def skip_update_version(self, mod):
     for item in mod.get("client_items", []) + mod.get("server_items", []):
         meta = load_mod_meta(item[0]) or {}
         meta["skip_version"] = info["latest"]
+        meta["skip_latest"] = {**self.offline_skipped, **self.offline_hidden, **self.offline_updates}[mod["name"]]["latest"]  # what the catalog said, if the Forge can't be asked
         save_mod_meta(item[0], meta)
     self.toast.info(f"Skipped v{info['latest']} of {mod['name']}")
     refresh_update_badges(self)
