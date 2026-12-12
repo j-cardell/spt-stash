@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Retake the README screenshots of the Installed and Install tabs (made-up mods, Debian 13 container, offscreen Qt).
+# Retake the README screenshots (all five tabs) (made-up mods, Debian 13 container, offscreen Qt).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
