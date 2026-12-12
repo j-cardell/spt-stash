@@ -68,6 +68,18 @@ GPU and CPU are detected automatically. Pick the tweaks you want, then save. The
 
 ---
 
+## Which version of a mod you get
+
+SPT Stash only offers and installs a release the Forge lists as compatible with the SPT version you have installed. A mod's page shows its newest release at the top, but the **Versions** tab lists every release and the SPT versions each one works with.
+
+Sometimes an author publishes a newer release that only targets an older SPT. In the example below, Headshot Damage Redirection 1.9.0 is for SPT 4.1.5 only, while 1.8.0 covers 4.1.6 and six more. On SPT 4.1.6, SPT Stash installs 1.8.0 (the Browse card has a "For your SPT" line saying so) and does not offer 1.9.0 as an update.
+
+<img src="docs/screenshots/forge_versions.png" width="640" alt="The Versions tab of a Forge mod page: 1.9.0 is listed for SPT 4.1.5 only, 1.8.0 for SPT 4.1.6 and six more">
+
+There is nothing SPT Stash can do about that. If the author's newest release isn't marked compatible with your SPT, it can't be offered, and a mod with no compatible release gets no update at all. Ask the author for a release for your version, or wait for one. If you want a release anyway, untick **Filter for Installed** in Browse: it asks before installing anything that isn't listed for your SPT, and a mod that wasn't built for your version may not work.
+
+---
+
 ## Requirements
 
 - Python 3.10+ and PySide6 if you run from source (the AppImage and binary bundle both).
