@@ -2288,6 +2288,80 @@ w.browse_search.setText("")
 FORGE["mode"] = "ok"
 
 # ================================================================================================
+section("20f. Check Updates reads the Forge's newest listing first (the catalog only knows what it last synced)")
+from PySide6.QtCore import QThread, Signal  # noqa: E402
+
+from spt_stash.ui.tabs import browse as browse_tab  # noqa: E402
+
+SYNC = {"mode": "new", "hold": False, "created": []}
+SS_OLD = entry(7341, "sync-seen", "Sync Seen", "1.0.0")  # what the catalog knew
+SS_NEW = entry(7341, "sync-seen", "Sync Seen", "1.1.0")  # what the Forge has since
+
+
+class FakeSync(QThread):
+    fetched = Signal(list)
+    progress = Signal(str)
+    error = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.force_refresh = False
+        SYNC["created"].append(self)
+
+    def run(self):
+        while SYNC["hold"]:
+            time.sleep(0.05)
+        time.sleep(0.15)
+        if SYNC["mode"] == "down":
+            self.error.emit("Forge unreachable")
+            return
+        json.dump([SS_NEW] + CATALOG, open(paths.CATALOG_CACHE_FILE, "w"))  # the sync saves, then shows
+        self.fetched.emit([SS_NEW] + CATALOG)
+
+
+real_sync = browse_tab.RSSFetcherThread
+browse_tab.RSSFetcherThread = FakeSync
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+forge_fresh("down")  # no Forge lookups here: the offline result is what is being tested
+json.dump([SS_OLD] + CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+w.remote_mods = [SS_OLD] + list(CATALOG)
+stage_mod(SS_OLD, "1.0.0", folder="SyncSeen")
+w.installed_spt_ver = "SPT 4.1.6"
+w.load_installed_mods()
+pump(0.5)
+TOASTS = []
+w.toast.info = lambda m, *a, **k: TOASTS.append(m)
+w.rss_thread = None
+w.check_installed_mod_updates()
+check("an ordinary re-check is instant and offline: nothing new, no sync", TOASTS[-1] == "All mods with a known version are up to date" and not SYNC["created"], (TOASTS, len(SYNC["created"])))
+btn_ = next(b for b in w.findChildren(QPushButton) if b.text() == "Check Updates")
+btn_.click()
+check("the Check Updates button starts a catalog sync and says so", len(SYNC["created"]) == 1 and TOASTS[-1] == "Checking the Forge for new releases...", (len(SYNC["created"]), TOASTS))
+check("the sync finishes", wait_for(lambda: not SYNC["created"][0].isRunning(), 20))
+pump(0.8)
+check("the release the catalog had not seen is now offered, and it says so", list(w.update_info) == ["Sync Seen"] and TOASTS[-1] == "1 update(s) available", (list(w.update_info), TOASTS[-1]))
+check("and the saved catalog has it", any(m["version"] == "1.1.0" for m in json.load(open(paths.CATALOG_CACHE_FILE)) if m["title"] == "Sync Seen"))
+# a sync already running: no second thread (it would be destroyed while running), and the user is told
+SYNC["hold"] = True
+w.fetch_remote_mods()
+n_ = len(SYNC["created"])
+btn_.click()
+check("while the catalog is still loading no second sync starts", len(SYNC["created"]) == n_ and "still loading" in TOASTS[-1], (n_, len(SYNC["created"]), TOASTS[-1]))
+SYNC["hold"] = False
+wait_for(lambda: not w.rss_thread.isRunning(), 20)
+pump(0.5)
+# the Forge is unreachable: say so, keep what the catalog knew
+SYNC["mode"] = "down"
+btn_.click()
+wait_for(lambda: not w.rss_thread.isRunning(), 20)
+pump(0.8)
+check("with the Forge unreachable it says so and still reports what the catalog knew", TOASTS[-1].startswith("Couldn't reach the Forge, so this is what the catalog already knew. ") and "1 update(s) available" in TOASTS[-1], TOASTS[-1])
+browse_tab.RSSFetcherThread = real_sync
+SYNC["mode"] = "new"
+
+# ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")
 forge_fresh("ok")
 FORGE["ids"]["4.1.6"] = list(range(1, 101))  # 50 pages

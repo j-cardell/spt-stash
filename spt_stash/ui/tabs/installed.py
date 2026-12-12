@@ -97,8 +97,8 @@ def setup_installed_tab(self):
     btn_updates = QPushButton("Check Updates")
     btn_updates.setProperty("size", "sm")
     btn_updates.setProperty("role", "ghost")
-    btn_updates.setToolTip("Re-check installed mods against the catalog. Updates also show up on their own.")
-    btn_updates.clicked.connect(lambda: self.check_installed_mod_updates())
+    btn_updates.setToolTip("Look for new releases on the Forge and compare your mods against them. Updates also show up on their own.")
+    btn_updates.clicked.connect(lambda: self.check_installed_mod_updates(sync=True))
     top_row.addWidget(btn_updates)
 
     btn_audit = QPushButton("Audit Dependencies")
@@ -1059,7 +1059,7 @@ def show_installed_table_context_menu(self, pos):
     elif action == act_toggle:
         self.toggle_mod(mod)
     elif action == act_check_upd:
-        self.check_installed_mod_updates()
+        self.check_installed_mod_updates(sync=True)
     elif action == act_track:
         set_update_tracking(self, mod, not tracked)
     elif action == act_copy_path:
@@ -1221,18 +1221,38 @@ def refresh_update_badges(self):
     self.filter_installed_mods(self.installed_search.text())
 
 
-def check_installed_mod_updates(self, *args):
-    if not getattr(self, "all_installed_mods", None):
-        self.load_installed_mods()
-    else:
-        refresh_update_badges(self)
+def _updates_message(self):
     n = len(self.update_info)
     msg = f"{n} update(s) available" if n else "All mods with a known version are up to date"
     if self.update_summary["needs_other_spt"]:
         msg += ". " + _other_spt_note(self.update_summary["needs_other_spt"])
     if self.update_summary["no_compatible"]:
         msg += ". " + _other_spt_note(self.update_summary["no_compatible"], "not compatible with your SPT version")
-    self.toast.info(msg)
+    return msg
+
+
+def check_installed_mod_updates(self, *args, sync=False):
+    """Say which updates are available. When the user asked for it (sync), first read the Forge's newest listing pages:
+    the catalog only knows the releases it last synced, and updates are judged against it."""
+    thread = getattr(self, "rss_thread", None)
+    if sync and thread is not None and thread.isRunning():
+        self.toast.info("The catalog is still loading from the Forge. Updates are re-checked when it arrives")
+        return
+    if not getattr(self, "all_installed_mods", None):
+        self.load_installed_mods()
+    else:
+        refresh_update_badges(self)
+    if not sync:
+        self.toast.info(_updates_message(self))
+        return
+    self.toast.info("Checking the Forge for new releases...")
+    failed = []
+    self.fetch_remote_mods()
+    self.rss_thread.error.connect(failed.append)
+    # `fetched` (which redraws the badges) is delivered before `finished`
+    self.rss_thread.finished.connect(
+        lambda: self.toast.info(("Couldn't reach the Forge, so this is what the catalog already knew. " if failed else "") + _updates_message(self))
+    )
 
 
 def update_mods(self, mods):
