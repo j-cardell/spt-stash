@@ -882,6 +882,9 @@ class TestSPTModManagerCore(unittest.TestCase):
                 # 4.1.6 installed: a badge at or above it is a maybe (offered); one below it, or for another major, is not
                 self.assertEqual(sorted(r["updates"]), ["Fits Mod", "Newer Mod", "Plain Mod"])
                 self.assertEqual(sorted(r["needs_other_spt"]), ["Five Mod", "Old Mod", "Stale Mod"])
+                # the hidden ones keep their details, so the Forge can be asked for an older release that fits
+                self.assertEqual(sorted(r["hidden"]), ["Five Mod", "Old Mod", "Stale Mod"])
+                self.assertTrue(all(i["link"] and i["latest"] and i["compare_current"] == "1.0.0" for i in r["hidden"].values()), r["hidden"])
                 # a 4.1.3 install is still offered the release badged 4.1.6 (and the 4.1.3 one)
                 self.assertEqual(sorted(find_mod_updates(mods, "SPT 4.1.3")["updates"]), ["Fits Mod", "Newer Mod", "Plain Mod", "Stale Mod"])
                 r = find_mod_updates(mods, None)  # unknown installed version: nothing is blocked
@@ -1179,7 +1182,7 @@ class TestSPTModManagerCore(unittest.TestCase):
         F.clear_cache()
         body = {"success": True, "data": [{"version": "1.4.0", "link": "https://sp-mod.com/mod/download/9/m/1.4.0"}], "meta": {"last_page": 1}}
         info = {"current": "1.4.0-dev", "compare_current": "1.4.0", "latest": "1.5.0", "title": "M", "download_url": "u", "link": "https://sp-mod.com/mod/9/m"}
-        me = types.SimpleNamespace(offline_updates={"M": info}, offline_skipped={}, installed_spt_ver="SPT 4.1.6", update_summary={}, update_info={})
+        me = types.SimpleNamespace(offline_updates={"M": info}, offline_skipped={}, offline_hidden={}, installed_spt_ver="SPT 4.1.6", update_summary={}, update_info={})
         with mock.patch.object(F, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: json.dumps(body).encode())):
             F.compatible_releases(9, "SPT 4.1.6")
         installed_tab._apply_forge_releases(me)
@@ -1187,6 +1190,52 @@ class TestSPTModManagerCore(unittest.TestCase):
         me.offline_updates = {"M": dict(info, compare_current="1.3.0", current="1.3.0")}
         installed_tab._apply_forge_releases(me)
         self.assertEqual(me.update_info["M"]["latest"], "1.4.0")
+        F.clear_cache()
+
+    def test_spt_mismatch_follows_the_forge_list_when_it_is_known(self):
+        import types
+
+        from spt_stash.ui.tabs import browse as browse_tab
+
+        item = {"title": "H", "link": "https://sp-mod.com/mod/9/h", "spt_version": "SPT 4.1.3"}  # its newest release is badged for 4.1.3
+        fits = dict(item, spt_version="SPT 4.1.6")
+
+        def mismatch(it, ids, remote=()):
+            me = types.SimpleNamespace(remote_mods=list(remote), installed_spt_ver="SPT 4.1.6", forge_ids=ids)
+            return browse_tab._spt_mismatch(me, it)
+
+        self.assertEqual(mismatch(item, None), "SPT 4.1.3")  # the Forge has not answered: the badge rule
+        self.assertIsNone(mismatch(item, {9}))  # the Forge lists a release for 4.1.6 (an older one): it fits
+        self.assertIsNone(mismatch(item, {9}, remote=[item]))
+        self.assertEqual(mismatch(item, {5}), "SPT 4.1.3")  # the Forge has none
+        self.assertIsNone(mismatch(fits, {5}))  # badged fine: the release lookup decides (it says so if none fits)
+        self.assertEqual(mismatch({"title": "H", "spt_version": "SPT 4.1.3"}, {9}), "SPT 4.1.3")  # no link: no id to look up, the badge rule
+
+    def test_hidden_mod_is_offered_only_when_the_forge_has_a_newer_compatible_release(self):
+        import types
+
+        from spt_stash.catalog import forgecompat as F
+        from spt_stash.ui.tabs import installed as installed_tab
+
+        hidden = {"current": "1.0.0", "compare_current": "1.0.0", "latest": "3.0.0", "title": "H", "download_url": "u", "link": "https://sp-mod.com/mod/9/h", "skip_version": None}
+
+        def run(releases, **over):
+            F.clear_cache()
+            if releases is not None:
+                body = {"success": True, "data": [{"version": v, "link": f"https://sp-mod.com/mod/download/9/h/{v}"} for v in releases], "meta": {"last_page": 1}}
+                with mock.patch.object(F, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: json.dumps(body).encode())):
+                    F.compatible_releases(9, "SPT 4.1.6")
+            me = types.SimpleNamespace(offline_updates={}, offline_skipped={}, offline_hidden={"H": dict(hidden, **over)}, installed_spt_ver="SPT 4.1.6", update_summary={}, update_info={})
+            installed_tab._apply_forge_releases(me)
+            return me
+
+        me = run(["2.0.0", "1.0.0"])
+        self.assertEqual(me.update_info["H"]["latest"], "2.0.0")  # newer than installed, and not the catalog's 3.0.0
+        self.assertTrue(me.update_info["H"]["download_url"].endswith("/h/2.0.0") and me.update_info["H"]["resolved"])
+        self.assertEqual(me.update_summary["needs_other_spt"], [])
+        for releases, over in ((["1.0.0"], {}), ([], {}), (None, {}), (["2.0.0"], {"skip_version": "2.0.0"})):
+            me = run(releases, **over)  # not newer / nothing fits / not answered yet / the user skipped it: stays hidden
+            self.assertEqual((me.update_info, me.update_summary["needs_other_spt"]), ({}, ["H"]), (releases, over))
         F.clear_cache()
 
 

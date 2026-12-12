@@ -614,7 +614,7 @@ def start_dependency_queue_download(self, missing_deps, target_mod):
             None,
         )
         if matched:
-            self.dep_queue.append(matched)
+            self.dep_queue.append({**matched, **dep} if dep.get("resolved") else matched)  # a resolved update keeps the release the Forge picked
         else:
             self.dep_queue.append(
                 {
@@ -658,7 +658,8 @@ def process_next_dependency_in_queue(self):
         return
 
     dep_mod = self.dep_queue.pop(0)
-    want = None if getattr(self, "target_mod_after_deps", None) else _spt_mismatch(self, dep_mod)  # a manual install asked already
+    asked = getattr(self, "target_mod_after_deps", None) or dep_mod.get("resolved")  # a manual install asked already; a resolved update was picked by the Forge for this SPT
+    want = None if asked else _spt_mismatch(self, dep_mod)
     if want:
         self.hide_download_progress()
         _queue_item_failed(self, dep_mod, f"listed for {want}, you have {self.installed_spt_ver}")
@@ -708,8 +709,12 @@ def _spt_mismatch(self, item):
     found = by_link[:1] or by_title
     if len(found) > 1:
         return None
-    want = (found[0] if found else item).get("spt_version")
-    return None if spt_compatible(getattr(self, "installed_spt_ver", None), want) else want
+    mod = found[0] if found else item
+    want, installed = mod.get("spt_version"), getattr(self, "installed_spt_ver", None)
+    ids, mod_id = getattr(self, "forge_ids", None), mod_id_from_link(mod.get("link") or item.get("link"))
+    if ids is not None and mod_id in ids:  # the Forge lists a release that fits (maybe an older one than the badge's)
+        return None
+    return None if spt_compatible(installed, want) else want
 
 
 def _ask_other_spt(self, title, want, question):

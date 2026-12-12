@@ -1119,7 +1119,7 @@ def _compute_updates(self):
     """Find which installed mods have a newer release (offline), show that, then narrow it down with the Forge."""
     result = find_mod_updates(getattr(self, "all_installed_mods", []), getattr(self, "installed_spt_ver", None))
     self.offline_updates, self.update_summary = result["updates"], result
-    self.offline_skipped = result["skipped"]
+    self.offline_skipped, self.offline_hidden = result["skipped"], result["hidden"]
     _apply_forge_releases(self)
     _start_forge_refine(self)
 
@@ -1134,11 +1134,13 @@ def _forge_releases(self, info):
 def _apply_forge_releases(self):
     """update_info = the offline updates, retargeted to the newest compatible release wherever the Forge has answered.
 
-    Reads only what is already cached, so redrawing never asks the Forge anything."""
+    A mod whose newest release the offline rule hid (its badge is below your SPT) is offered too when the Forge has an
+    older release that fits and is newer than the installed one. Reads only what is already cached, so redrawing never
+    asks the Forge anything."""
     updates, no_compat = {}, []
-    for name, info in {**self.offline_skipped, **self.offline_updates}.items():
+    for name, info in {**self.offline_skipped, **self.offline_hidden, **self.offline_updates}.items():
         releases = _forge_releases(self, info)
-        if releases is None:  # not answered (yet, or it failed): keep the offline result (a skipped one stays skipped)
+        if releases is None:  # not answered (yet, or it failed): keep the offline result (a skipped or hidden one stays so)
             if name in self.offline_updates:
                 updates[name] = info
             continue
@@ -1150,6 +1152,7 @@ def _apply_forge_releases(self):
             updates[name] = dict(info, latest=best["version"], download_url=best["link"], resolved=True)
     self.update_info = updates
     self.update_summary["no_compatible"] = no_compat
+    self.update_summary["needs_other_spt"] = [n for n in self.offline_hidden if n not in updates]
     result, n = self.update_summary, len(updates)
     if hasattr(self, "chip_updates"):
         self.chip_updates.setText(f"Updates {n}" if n else "Updates")
@@ -1171,9 +1174,9 @@ def _apply_forge_releases(self):
 
 
 def _start_forge_refine(self):
-    """Ask the Forge, in the background, for the compatible releases of the mods the offline rule offers an update for."""
+    """Ask the Forge, in the background, for the compatible releases of the mods with a newer release (offered, skipped or hidden by the offline rule)."""
     spt = forge_version(getattr(self, "installed_spt_ver", None))
-    pending = sorted({i for i in (mod_id_from_link(u["link"]) for u in (*self.offline_updates.values(), *self.offline_skipped.values()))
+    pending = sorted({i for i in (mod_id_from_link(u["link"]) for u in (*self.offline_updates.values(), *self.offline_skipped.values(), *self.offline_hidden.values()))
                       if i is not None and cached_releases(i, spt) is None}) if spt else []
     if not pending:
         return
@@ -1262,7 +1265,7 @@ def skip_update_version(self, mod):
     for item in mod.get("client_items", []) + mod.get("server_items", []):
         meta = load_mod_meta(item[0]) or {}
         meta["skip_version"] = info["latest"]
-        meta["skip_latest"] = {**self.offline_skipped, **self.offline_updates}[mod["name"]]["latest"]  # what the catalog said, if the Forge can't be asked
+        meta["skip_latest"] = {**self.offline_skipped, **self.offline_hidden, **self.offline_updates}[mod["name"]]["latest"]  # what the catalog said, if the Forge can't be asked
         save_mod_meta(item[0], meta)
     self.toast.info(f"Skipped v{info['latest']} of {mod['name']}")
     refresh_update_badges(self)

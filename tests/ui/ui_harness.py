@@ -1110,7 +1110,8 @@ SERVER_DEP = FIKAS
 
 FORGE_MODS = {7301: ("ForgeAlpha", "Forge Alpha"), 7302: ("ForgeBeta", "Forge Beta"), 7303: ("ForgeGamma", "Forge Gamma"),
               7304: ("ForgeDelta", "Forge Delta"), 7321: ("ForgeInstall", "Forge Install"), 7322: ("ForgeNone", "Forge None"),
-              7323: ("ForgeNoneTwo", "Forge None Two"), 7324: ("ForgeStale", "Forge Stale"), 7325: ("ForgeDepFive", "Forge Dep Five")}
+              7323: ("ForgeNoneTwo", "Forge None Two"), 7324: ("ForgeStale", "Forge Stale"), 7325: ("ForgeDepFive", "Forge Dep Five"),
+              7311: ("HiddenAlpha", "Hidden Alpha"), 7312: ("HiddenBeta", "Hidden Beta"), 7313: ("HiddenGamma", "Hidden Gamma"), 7314: ("HiddenDelta", "Hidden Delta")}
 BREAK = {}  # url fragment -> "raise" (the download fails) or "corrupt" (it arrives, but is not a zip)
 
 
@@ -2138,6 +2139,88 @@ if LIVE:
     check("LIVE: it is enabled (linked into the game)", any(p.is_symlink() for p in (SPT / "BepInEx/plugins").glob("*")), list((SPT / "BepInEx/plugins").glob("*")))
     check("LIVE: no error dialog", not any("Error" in d["title"] for d in DIALOGS), [(d["title"], d["text"][:100]) for d in DIALOGS])
     print("LIVE staged files:", [str(p.relative_to(SPT)) for p in files], flush=True)
+
+# ================================================================================================
+section("20d. A mod whose newest release is badged for an older SPT still gets its newest compatible release")
+HA = entry(7311, "hidden-alpha", "Hidden Alpha", "3.0.0", "SPT 4.1.3")  # the Forge has 2.0.0 for 4.1.6: newer than the installed 1.0.0
+HB = entry(7312, "hidden-beta", "Hidden Beta", "3.0.0", "SPT 4.1.3")  # the Forge's newest for 4.1.6 is the installed 1.0.0
+HC = entry(7313, "hidden-gamma", "Hidden Gamma", "3.0.0", "SPT 4.1.3")  # the Forge has nothing for 4.1.6
+HD = entry(7314, "hidden-delta", "Hidden Delta", "3.0.0", "SPT 4.1.3")  # like Alpha, but the user already skipped 2.0.0
+FORGE["rel"].update({(7311, "4.1.6"): ["2.0.0", "1.0.0"], (7312, "4.1.6"): ["1.0.0"], (7313, "4.1.6"): [], (7314, "4.1.6"): ["2.0.0", "1.0.0"]})
+HID = [HA, HB, HC, HD]
+
+
+def setup_hidden(mode):
+    reset_sandbox()
+    paths.ensure_dirs()
+    core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+    forge_fresh(mode)
+    w.remote_mods = HID + list(CATALOG)
+    json.dump(HID + CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
+    for e_ in HID:
+        stage_mod(e_, "1.0.0", folder=e_["title"].replace(" ", ""))
+    save_meta(SPT / ".staged/client/HiddenDelta", {"title": "Hidden Delta", "version": "1.0.0", "link": HD["link"], "track_updates": True, "skip_version": "2.0.0"})
+    w.installed_spt_ver = "SPT 4.1.6"
+    w.forge_ids = {7311, 7312, 7314}  # what the app holds once the Forge has answered for this version
+    DIALOGS.clear()
+    w.load_installed_mods()
+
+
+FORGE["ids"] = {"4.1.6": [7311, 7312, 7314]}  # the mods with a release that fits 4.1.6 (Gamma has none)
+setup_hidden("ok")
+check("before the Forge answers nothing is offered (they are hidden, not guessed)", w.update_info == {}, list(w.update_info))
+check("...and the tooltip names them as not listed for this SPT", all(n in w.chip_updates.toolTip() for n in ("Hidden Alpha", "Hidden Beta", "Hidden Gamma")), w.chip_updates.toolTip())
+check("the background lookup finishes", idle())
+check("Alpha is now offered, at the Forge's newest compatible release (not the catalog's 3.0.0), with that release's link",
+      w.update_info.get("Hidden Alpha", {}).get("latest") == "2.0.0" and w.update_info["Hidden Alpha"]["download_url"].endswith("/7311/slug/2.0.0"), w.update_info.get("Hidden Alpha"))
+check("Beta (newest compatible is the installed one), Gamma (none) and Delta (user skipped it) are not offered", set(w.update_info) == {"Hidden Alpha"}, list(w.update_info))
+check("the tooltip no longer blames Alpha on SPT but still names the others", "Hidden Alpha" not in w.chip_updates.toolTip() and all(n in w.chip_updates.toolTip() for n in ("Hidden Beta", "Hidden Gamma")), w.chip_updates.toolTip())
+check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 1" and w.btn_update_all.text() == "Update All (1)", (w.chip_updates.text(), w.btn_update_all.text()))
+check("one request per mod with a newer catalog release (4): Alpha, Delta need none more than that", n_version_reqs() == 4, REQS)
+GOT = []
+real_queue = w.start_dependency_queue_download
+w.start_dependency_queue_download = lambda queue, target: GOT.append(queue)
+w.update_all_mods()
+check("Update All queues the 2.0.0 release of Alpha and nothing else", len(GOT) == 1 and [(q["title"], q["version"]) for q in GOT[0]] == [("Hidden Alpha", "2.0.0")] and GOT[0][0]["download_url"].endswith("/7311/slug/2.0.0"), GOT)
+w.start_dependency_queue_download = real_queue
+w.load_installed_mods()
+check("a reload offers Alpha at once from the Forge's cached answer (no second round of requests)", set(w.update_info) == {"Hidden Alpha"} and n_version_reqs() == 4, (list(w.update_info), n_version_reqs()))
+alpha = next(m for m in w.all_installed_mods if m["name"] == "Hidden Alpha")
+from spt_stash.ui.tabs import installed as installed_tab  # noqa: E402
+
+installed_tab.skip_update_version(w, alpha)
+metas_ = [load_mod_meta(i[0]) for i in alpha.get("client_items", [])]
+check("skipping Alpha's offer works for a mod the offline rule hid, and remembers both releases",
+      metas_ and metas_[0].get("skip_version") == "2.0.0" and metas_[0].get("skip_latest") == "3.0.0", metas_)
+check("...and it is no longer offered", "Hidden Alpha" not in w.update_info, list(w.update_info))
+setup_hidden("down")
+idle()
+check("with the Forge unreachable the hidden mods stay hidden and nothing breaks", w.update_info == {} and "Hidden Alpha" in w.chip_updates.toolTip(), (list(w.update_info), w.chip_updates.toolTip()))
+
+
+def run_queue(do):
+    FETCHED.clear()
+    DIALOGS.clear()
+    do()
+    wait_for(lambda: any("/7311/" in u for u in FETCHED), 30)
+    pump(4)
+    return meta_of("client", "HiddenAlpha").get("version"), [d["text"][:90] for d in DIALOGS if "did not install" in d["title"] or "Different SPT" in d["title"]]
+
+
+setup_hidden("ok")
+idle()
+got = run_queue(w.update_all_mods)
+check("Update All really installs the compatible release of a mod the offline rule hid (it is not refused as 'listed for SPT 4.1.3')", got == ("2.0.0", []) and any(u.endswith("/7311/slug/2.0.0") for u in FETCHED), (got, FETCHED))
+setup_hidden("ok")
+idle()
+w.forge_ids = None  # the Forge's mod list is not there (any more): the release the Forge picked is still honoured
+got = run_queue(w.update_all_mods)
+check("...also when the Forge's mod list is unknown (a resolved update is never re-judged by the badge)", got == ("2.0.0", []), got)
+setup_hidden("ok")
+idle()
+got = run_queue(lambda: w.start_dependency_queue_download([{"title": "Hidden Alpha", "download_url": HA["download_url"], "link": HA["link"]}], None))
+check("a queued mod (preset or dependency) the Forge lists for 4.1.6 is not refused by its newest release's badge, and gets the compatible release", got == ("2.0.0", []) and any(u.endswith("/7311/slug/2.0.0") for u in FETCHED), (got, FETCHED))
+FORGE["mode"] = "ok"
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")
