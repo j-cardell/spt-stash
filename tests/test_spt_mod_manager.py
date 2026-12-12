@@ -1090,6 +1090,13 @@ class TestSPTModManagerCore(unittest.TestCase):
                 self.assertEqual((list(r["updates"]), list(r["skipped"])), ([], ["M"]))
                 metadata.save_mod_meta(p, {"title": "M", "version": "1.0.0", "skip_version": "2.0.0", "skip_latest": "2.5.0"})
                 self.assertEqual(list(find_mod_updates(mods, "SPT 4.1.6")["updates"]), ["M"])  # the catalog moved on: offered again
+                # the same for a mod whose catalog release does not fit this SPT: still held back (so the Forge's release that
+                # fits can be judged against the skip), not dropped and not named as 'not listed for your SPT'
+                cat[0]["spt_version"] = "SPT 4.1.5"
+                cache.write_text(json.dumps(cat))
+                metadata.save_mod_meta(p, {"title": "M", "version": "1.0.0", "skip_version": "2.0.0", "skip_latest": "3.0.0"})
+                r = find_mod_updates(mods, "SPT 4.1.6")
+                self.assertEqual((list(r["skipped"]), list(r["hidden"]), r["needs_other_spt"]), (["M"], [], []))
 
     def test_is_version_newer_prerelease_aware_and_unchanged_for_plain_versions(self):
         """Pre-releases are older than their release and '+build' is ignored; every other comparison is as before."""

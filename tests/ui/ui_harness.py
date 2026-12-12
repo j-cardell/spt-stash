@@ -2220,6 +2220,15 @@ setup_hidden("ok")
 idle()
 got = run_queue(lambda: w.start_dependency_queue_download([{"title": "Hidden Alpha", "download_url": HA["download_url"], "link": HA["link"]}], None))
 check("a queued mod (preset or dependency) the Forge lists for 4.1.6 is not refused by its newest release's badge, and gets the compatible release", got == ("2.0.0", []) and any(u.endswith("/7311/slug/2.0.0") for u in FETCHED), (got, FETCHED))
+setup_hidden("down")  # the Forge's mod list says Alpha has a release that fits, but the lookup of which one fails
+idle()
+FETCHED.clear()
+DIALOGS.clear()
+w.start_dependency_queue_download([{"title": "Hidden Alpha", "download_url": HA["download_url"], "link": HA["link"]}], None)
+pump(5)
+check("a queued mod whose release lookup fails is not downloaded at the catalog's newest release (the badge says it is for an older SPT)",
+      not any("/7311/" in u for u in FETCHED) and meta_of("client", "HiddenAlpha").get("version") == "1.0.0", (FETCHED, meta_of("client", "HiddenAlpha").get("version")))
+check("...and it is reported with the badge's reason", any("listed for" in d["text"] for d in DIALOGS), [d["title"] + ": " + d["text"][:100] for d in DIALOGS])
 FORGE["mode"] = "ok"
 
 # ================================================================================================

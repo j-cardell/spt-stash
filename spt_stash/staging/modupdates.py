@@ -44,8 +44,6 @@ def find_mod_updates(mods, installed_spt=None):
         if is_version_newer(latest, compare):
             is_skipped = latest in (meta.get("skip_version"), meta.get("skip_latest"))
             fits = spt_compatible(installed_spt, matched.get("spt_version"))
-            if not fits and is_skipped:
-                continue
             info = {
                 "current": current,
                 "compare_current": compare,

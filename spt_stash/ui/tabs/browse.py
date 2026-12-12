@@ -698,7 +698,18 @@ def process_next_dependency_in_queue(self):
     ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(dep_mod.get("link"))
     if not ver or mod_id is None or dep_mod.get("resolved"):
         return _download_queue_item(self, dep_mod, None)
-    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), lambda rel: _download_queue_item(self, dep_mod, rel))
+
+    def looked_up(releases):
+        # No answer from the Forge: the mod being in its list only said some release fits, and the catalog's newest may
+        # not be it, so judge by the badge alone, as if the Forge's list were unknown.
+        want = None if releases is not None or asked else _spt_mismatch(self, dep_mod, use_forge_ids=False)
+        if want:
+            self.hide_download_progress()
+            _queue_item_failed(self, dep_mod, f"listed for {want}, you have {self.installed_spt_ver}")
+            return
+        _download_queue_item(self, dep_mod, releases)
+
+    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), looked_up)
 
 
 def _download_queue_item(self, dep_mod, releases):
@@ -731,7 +742,7 @@ def _download_queue_item(self, dep_mod, releases):
     self.dep_downloader.start()
 
 
-def _spt_mismatch(self, item):
+def _spt_mismatch(self, item, use_forge_ids=True):
     """The SPT version a queued item is listed for when that does not fit the installed one, or None when it fits."""
     by_link = [m for m in self.remote_mods if item.get("link") and m.get("link") == item["link"]]
     # An item with a link is that mod, so a different mod that shares its title is never used; without a link the
@@ -743,7 +754,7 @@ def _spt_mismatch(self, item):
     mod = found[0] if found else item
     want, installed = mod.get("spt_version"), getattr(self, "installed_spt_ver", None)
     ids, mod_id = getattr(self, "forge_ids", None), mod_id_from_link(mod.get("link") or item.get("link"))
-    if ids is not None and mod_id in ids:  # the Forge lists a release that fits (maybe an older one than the badge's)
+    if use_forge_ids and ids is not None and mod_id in ids:  # the Forge lists a release that fits (maybe an older one than the badge's)
         return None
     return None if spt_compatible(installed, want) else want
 
