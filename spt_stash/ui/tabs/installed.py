@@ -1116,7 +1116,7 @@ def show_bundle_info(self, mod):
 
 def _compute_updates(self):
     """Find which installed mods have a newer release (offline) and update the chip and the Update All button."""
-    result = find_mod_updates(getattr(self, "all_installed_mods", []))
+    result = find_mod_updates(getattr(self, "all_installed_mods", []), getattr(self, "installed_spt_ver", None))
     self.update_info, self.update_summary = result["updates"], result
     n = len(self.update_info)
     if hasattr(self, "chip_updates"):
@@ -1128,10 +1128,20 @@ def _compute_updates(self):
             notes.append(f"{result['pinned']} pinned mod(s) are not checked.")
         if result["bundled"]:
             notes.append(f"{result['bundled']} bundled mod(s) update with their bundle.")
+        if result["needs_other_spt"]:
+            notes.append(_other_spt_note(result["needs_other_spt"]))
         self.chip_updates.setToolTip("\n".join(notes) or "Mods with a newer release on the Forge")
     if hasattr(self, "btn_update_all"):
         self.btn_update_all.setText(f"Update All ({n})" if n else "Update All")
         self.btn_update_all.setEnabled(n > 0)
+
+
+def _other_spt_note(names):
+    shown = ", ".join(names[:5]) + (f" +{len(names) - 5} more" if len(names) > 5 else "")
+    return (
+        f"Not offered, not listed for your SPT version: {shown}. "
+        'To install one by hand, untick "Filter for Installed" in Browse; it asks first.'
+    )
 
 
 def refresh_update_badges(self):
@@ -1146,7 +1156,10 @@ def check_installed_mod_updates(self, *args):
     else:
         refresh_update_badges(self)
     n = len(self.update_info)
-    self.toast.info(f"{n} update(s) available" if n else "All mods with a known version are up to date")
+    msg = f"{n} update(s) available" if n else "All mods with a known version are up to date"
+    if self.update_summary["needs_other_spt"]:
+        msg += ". " + _other_spt_note(self.update_summary["needs_other_spt"])
+    self.toast.info(msg)
 
 
 def update_mods(self, mods):

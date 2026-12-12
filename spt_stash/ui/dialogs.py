@@ -541,7 +541,7 @@ def list_7z_paths(archive):
 
 
 class SavePresetDialog(QDialog):
-    def __init__(self, enabled_count, spt_version="SPT 4.1.3", parent=None):
+    def __init__(self, enabled_count, spt_version=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Save Preset — SPT Stash")
         self.setMinimumWidth(440)
@@ -562,6 +562,7 @@ class SavePresetDialog(QDialog):
         title_lbl.setFont(QFont("Ubuntu", 14, QFont.Bold))
         layout.addWidget(title_lbl)
 
+        spt_version = spt_version or "SPT version unknown"
         sub_lbl = QLabel(f"This will snapshot your <b>{enabled_count} currently enabled mod(s)</b> ({spt_version}).")
         sub_lbl.setStyleSheet(f"color: {TEXT_MUTED}; margin-bottom: 8px;")
         layout.addWidget(sub_lbl)
