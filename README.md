@@ -21,7 +21,8 @@
 - **Dependency audit**: finds missing or disabled dependencies and marks each affected mod with a **Needs N** pill. Click it to install (or enable), open on the Forge, or **Ignore** each dependency on its own, so nothing is all-or-nothing. An ignored dependency (Fika, say) is remembered in `config.json` under `ignored_deps` and is not flagged again; it stays listed in the same popup, dimmed, with **Stop ignoring** to undo it.
 - **Forge browser**: search and filter the catalog (five sort modes, and a filter for your SPT version), then install with automatic dependency handling. The catalog is cached and topped up with a couple of requests at startup, so new mods and version bumps show up without a full re-download. Downloads and installs show progress in a bar at the bottom of the window, and rate limits from the site are retried automatically.
 - **Matches your SPT version**: the app reads the installed SPT version from the server files (any major, and it says "unknown" instead of guessing) and asks the Forge which mods and releases are compatible with it. **Filter for Installed** in Browse shows only compatible mods, an update is only offered when the newest release that fits your SPT is newer than yours (and that release is the one downloaded), and installing a mod picks the newest compatible release. If the Forge can't be reached, a mod's listed SPT version is used instead: it hides what is certainly too old or for a different major version. Installing something that doesn't fit is still possible by hand; it asks first.
-- **Presets**: save the set of enabled mods as a preset, apply it later (missing mods are downloaded for you), and export or import presets as HTML manifests.
+- **Profiles**: one per SPT install, so SPT 4 and SPT 5 can sit side by side. Each profile has its own SPT folder, staging folder, scripts, Wine prefix, ignored dependencies and presets, and the sidebar dropdown switches between them. See [Profiles](#profiles).
+- **Presets**: save the set of enabled mods as a preset, apply it later (missing mods are downloaded for you), and export or import presets (JSON, or the HTML manifest) to share them with another profile or another person.
 - **Local archive installer**: install a `.zip` or `.7z` you already have, by dropping it on the page or with **Choose file...**. Windows-style paths are handled.
 - **Server control**: start and stop the server from the sidebar, with a live status badge read from `http.json`. If the launcher or game is still open when you stop the server, you get a warning first. **Launch SPT** also starts the server for you and stops it again a few seconds after the launcher and game close (a setting, on by default; see [Settings](#settings)).
 - **Performance tab**: MangoHud, FSR 4, DXVK async, NVIDIA options, GameMode, and CPU core pinning with `taskset`. The settings are applied every time you start the server or launch SPT. Your launch scripts are never rewritten.
@@ -108,6 +109,20 @@ Click **Settings** in the sidebar to configure paths:
 
 If the server or launcher path doesn't exist when you click Start or Launch SPT, a warning tells you to fix it in Settings.
 
+### Profiles
+
+A new SPT version is a separate install, so SPT Stash keeps one **profile** per install. The dropdown at the top of the sidebar switches between them, with the SPT version of the active install shown under it, and **Manage** next to it has **New**, **Rename** and **Delete**.
+
+- **What a profile holds:** the SPT folder, the staging folder, the server and launcher scripts, the Wine prefix, the ignored dependencies and the presets. Everything else (Performance settings, the Forge catalog cache, downloads) is shared.
+- **First run:** your existing setup becomes a profile called **Default**, with nothing moved. The old `config.json` is kept next to the new one as `config.json.pre-profiles`.
+- **New profile:** pick the SPT folder. The staging folder and scripts are filled in next to it the way first-run setup does, the SPT version is detected, and SPT Stash switches to it.
+- **Switching** is refused while the server or game is running, or while a download or update is in progress, and says why. If the other install can't be opened (an unmounted drive, say), you stay on the one that works.
+- **Each install has its own everything else too:** its mods, update badges, Browse filter (matched to that install's SPT version) and presets. A mod ticked in one install is never ticked in another.
+- **Two profiles can't share an SPT folder or a staging folder.** **Delete** only removes the profile entry; it never touches mods or folders, and your presets only if you say so.
+- **Sharing presets:** presets belong to the profile they were saved in. Use **Export** and **Import** in the Presets tab to move one to another profile or to a friend. Import checks the file, warns when its SPT major version differs from the active install, and asks before replacing a preset of the same name.
+
+Older builds of SPT Stash don't know about profiles. If you go back to one, it will not find your settings; copy `config.json.pre-profiles` back over `config.json`.
+
 ### Greed.exe (SVM)
 
 SPT Stash runs the official [Server Value Modifier](https://sp-mod.com/mod/236/server-value-modifier-svm) configurator instead of reimplementing it:
@@ -120,9 +135,9 @@ SPT Stash runs the official [Server Value Modifier](https://sp-mod.com/mod/236/s
 
 | What | Location |
 | :--- | :--- |
-| Config | `~/.config/spt-mod-manager/config.json` |
-| Presets | `~/.config/spt-mod-manager/presets/` |
-| Mod stash | `<SPT folder>/.staged/` (`client/` and `server/`) |
+| Config | `~/.config/spt-mod-manager/config.json` (profiles and settings; `config.json.pre-profiles` is the file as it was before profiles) |
+| Presets | `~/.config/spt-mod-manager/presets/` for the Default profile, `presets/profiles/<name>/` for the others |
+| Mod stash | `<SPT folder>/.staged/` (`client/` and `server/`), one per profile |
 | Catalog cache | `~/.cache/spt-mod-manager/catalog.json` |
 | Image cache | `~/.cache/spt-mod-manager/images/` |
 | Download cache | `~/.cache/spt-mod-manager/downloads/` |
