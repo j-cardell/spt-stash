@@ -28,6 +28,8 @@ def save_mod_meta(staged_path, meta_dict):
             data["check_updates"] = False
         if meta_dict.get("skip_version"):  # a release the user chose not to be offered
             data["skip_version"] = meta_dict["skip_version"]
+            if meta_dict.get("skip_latest"):  # the catalog's latest at that moment, for when the Forge can't be asked
+                data["skip_latest"] = meta_dict["skip_latest"]
         if meta_dict.get("bundled_in"):  # {title, version, link, author} of the archive this part shipped in
             data["bundled_in"] = meta_dict["bundled_in"]
         with open(meta_file, "w", encoding="utf-8") as f:

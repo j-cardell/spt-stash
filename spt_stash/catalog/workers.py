@@ -213,6 +213,24 @@ class RSSFetcherThread(QThread):
             json.dump(mods, f, indent=2)
 
 
+class ForgeQueryThread(QThread):
+    """Run `fn(stop)` (a forgecompat call) off the UI thread and emit its result; None if it failed or was stopped."""
+
+    done = Signal(object)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+
+    def run(self):
+        try:
+            result = self.fn(self.isInterruptionRequested)
+        except Exception:
+            result = None
+        if not self.isInterruptionRequested():  # the window is closing: nobody is listening
+            self.done.emit(result)
+
+
 class DependencyFetcherThread(QThread):
     """Scrape one mod's dependency list off its sp-mod.com page."""
 
