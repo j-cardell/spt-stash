@@ -1211,6 +1211,33 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertIsNone(mismatch(fits, {5}))  # badged fine: the release lookup decides (it says so if none fits)
         self.assertEqual(mismatch({"title": "H", "spt_version": "SPT 4.1.3"}, {9}), "SPT 4.1.3")  # no link: no id to look up, the badge rule
 
+    def test_a_renamed_mod_is_one_catalog_entry(self):
+        from spt_stash import paths
+        from spt_stash.catalog import workers as W
+
+        def e(i, slug, title, ver="1.0.0"):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{slug}", "version": ver, "spt_version": "SPT 4.1.6", "download_url": "u"}
+
+        old, new = e(3310, "world-mail-16", "World Mail -> 16 Translations"), e(3310, "world-mail-add-16", "World Mail -> Add 16 Translations")
+        merged, n_new, n_changed = W.merge_catalog([old, e(1, "a", "A")], [new])  # the Forge renamed the page: same mod id
+        self.assertEqual((n_new, n_changed), (0, 1))
+        self.assertEqual([m["title"] for m in merged], ["World Mail -> Add 16 Translations", "A"])  # replaced in place
+        self.assertEqual(W.merge_catalog(merged, [new])[1:], (0, 0))  # nothing left to do the second time
+        # a catalog saved before renames were told apart already holds both: the newest version stays, the earlier entry on a tie
+        a, b = e(7, "x-old", "X", "2.0.1"), e(7, "x-new", "X (new page)", "1.12.1")
+        self.assertEqual(W.dedupe_catalog([b, e(8, "y", "Y"), a]), [e(8, "y", "Y"), a])
+        self.assertEqual(W.dedupe_catalog([e(9, "p", "P"), e(9, "q", "Q")]), [e(9, "p", "P")])
+        self.assertEqual(W.dedupe_catalog([e(1, "a", "A"), e(2, "b", "B")]), [e(1, "a", "A"), e(2, "b", "B")])
+        # loading such a catalog cleans it, in what is shown and in the file
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
+            paths.CATALOG_CACHE_FILE.write_text(json.dumps([old, new, e(1, "a", "A")]))
+            t, shown = W.RSSFetcherThread(), []
+            t.fetched.connect(shown.append)
+            with mock.patch.object(W.RSSFetcherThread, "_sync", lambda self, cache: (cache, False)), mock.patch.object(W.RSSFetcherThread, "_full_refresh_due", lambda self: False):
+                t.run()
+            self.assertEqual([m["link"].split("/")[-2] for m in shown[0]], ["3310", "1"])
+            self.assertEqual(len(json.loads(paths.CATALOG_CACHE_FILE.read_text())), 2)
+
     def test_hidden_mod_is_offered_only_when_the_forge_has_a_newer_compatible_release(self):
         import types
 
