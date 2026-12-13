@@ -175,6 +175,11 @@ class ThemedComboBox(QComboBox):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setItemDelegate(QStyledItemDelegate(self))
+        # The popup's frame paints from the system palette unless it has a rule of its own (a light theme shows white bars
+        # around the list). The app-wide stylesheet can't reach it, so it has to be set on the frame itself.
+        self.view().parentWidget().setStyleSheet(
+            f"QComboBoxPrivateContainer {{ background-color: {SURFACE}; border: 1px solid {BORDER}; }}"
+        )
 
 
 class SearchField(QWidget):
