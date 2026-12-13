@@ -224,6 +224,37 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertIn("QComboBox QAbstractItemView::item:hover", qss)
         self.assertIn("QMenu::item:selected", qss)
 
+    def test_dropdown_popup_ignores_a_light_system_palette(self):
+        """The popup frame paints from the system palette, so a light theme showed white bars around the list."""
+        from PySide6.QtGui import QColor, QPalette
+        from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+
+        from spt_stash.ui.styles import get_app_stylesheet
+        from spt_stash.ui.widgets import ThemedComboBox
+        self._app = QApplication.instance() or QApplication([])
+        old_qss = self._app.styleSheet()
+        self.addCleanup(self._app.setStyleSheet, old_qss)
+        self._app.setStyleSheet(get_app_stylesheet())  # as in the real app: the bars only showed with the stylesheet on
+        host = QWidget()  # in a layout, as in the sidebar
+        combo = ThemedComboBox(host)
+        combo.addItems(["Default"])
+        QVBoxLayout(host).addWidget(combo)
+        host.show()
+        self._app.processEvents()
+        frame = combo.view().parentWidget()
+        light = QPalette(frame.palette())
+        light.setColor(QPalette.Window, QColor("white"))
+        light.setColor(QPalette.Base, QColor("white"))
+        frame.setPalette(light)  # what a light system theme does to it
+        frame.setAutoFillBackground(True)
+        combo.showPopup()
+        self._app.processEvents()
+        img = combo.view().window().grab().toImage()
+        edge = [QColor(img.pixel(img.width() // 2, y)).name() for y in (1, 3, img.height() - 4, img.height() - 2)]
+        combo.hidePopup()
+        host.close()
+        self.assertNotIn("#ffffff", edge)  # the rows above and below the list
+
     def test_main_window_init(self):
         """Test MainWindow and toast manager initialization in headless Qt."""
         from PySide6.QtWidgets import QApplication
