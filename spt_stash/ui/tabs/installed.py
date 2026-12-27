@@ -966,13 +966,12 @@ def show_installed_mod_detail(self, mod):
     desc_html = re.sub(r'<div[^>]*>\s*</div>', '', desc_html, flags=re.IGNORECASE)
     desc_html = re.split(r'<hr\s*/?>', desc_html, maxsplit=1, flags=re.IGNORECASE)[-1]
     desc_html = re.sub(r'<p[^>]*>\s*<a[^>]*href=[^>]*sp-mod\.com[^>]*>.*?</a>\s*</p>', '', desc_html, count=1, flags=re.IGNORECASE | re.DOTALL)
-    desc_html = desc_html.strip()
+    text = re.sub(r"<[^>]+>", "", desc_html).strip()
+    self._detail_body = f"<p>{html.escape(text)}</p>" if text else ""
 
     mod_link = matched.get("link", "") if matched else ""
-    if desc_html.rstrip().endswith('...') and mod_link:
-        desc_html += f"<p style=\"color:{TEXT_MUTED}; margin-top:10px;\">Full description available on <a href=\"{html.escape(mod_link)}\" style=\"color:{ACCENT};\">sp-mod.com</a>.</p>"
-
-    self._detail_body = f"<p>{html.escape(desc_html)}</p>" if desc_html else ""
+    if text.endswith("...") and mod_link:
+        self._detail_body += f"<p style=\"color:{TEXT_MUTED}; margin-top:10px;\">Full description available on <a href=\"{html.escape(mod_link)}\" style=\"color:{ACCENT};\">sp-mod.com</a>.</p>"
 
     if not self._installed_detail_popup:
         self._installed_detail_popup = QFrame(self.tab_installed)
