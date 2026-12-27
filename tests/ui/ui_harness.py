@@ -3066,7 +3066,7 @@ PAGE36 = {}
 
 def mod_page(url, timeout=10, tries=1, on_wait=None, stop=None):
     net36("page", url)
-    return io.BytesIO(PAGE36.get(url, "<html>License</h3> <a href='x'>MIT</a></html>").encode())
+    return io.BytesIO(PAGE36.get(url, "<html>License</h3> <a href='x'>MIT</a> Source Code</h3> <a href='https://github.com/tester/mod'>x</a></html>").encode())
 
 
 class Download36(io.BytesIO):
@@ -3149,12 +3149,35 @@ with Stall() as st:
     pump(2.0)
 check("clicking a mod does not freeze the window (image refused, details slow)", st.worst < STALL_OK, f"{st.worst:.2f}s")
 check("...the clicked mod is selected at once and its details do arrive", at_once == ["Pick Mod 01"] and "MIT" in w.web_detail.toPlainText(), (at_once, w.web_detail.toPlainText()[-120:]))
-check("...the refused image is asked for once, not on every redraw", len(NET["img"]) == 1, len(NET["img"]))
-shot(w, "issue36_refused_image")
+shot(w, "issue36_mod_page")
 with Stall() as st:
     click36(3)
     settled()
-check("another mod: no freeze, and a host that said 403 is left alone", st.worst < STALL_OK and len(NET["img"]) == 1, (f"{st.worst:.2f}s", len(NET["img"])))
+check("another mod: no freeze, and Browse asks for no images", st.worst < STALL_OK and not NET["img"], (f"{st.worst:.2f}s", NET["img"]))
+
+# --- images in the details widget (the Installed popup still shows them)
+pic = widgets36.RemoteImageTextBrowser()
+pic.resize(500, 400)
+pic.show()
+
+
+def show_pic(*nums):
+    for n_ in nums:
+        pic.setHtml(f"<img src='https://files.sp-mod.com/mods/pick{n_:02d}.png'/>")
+        pump(0.05)
+
+
+with Stall() as st:
+    show_pic(1)
+    settled(0.8)
+    for _ in range(4):
+        pic.viewport().repaint()
+        pump(0.05)
+check("a refused image does not freeze, and is asked for once, not on every redraw", st.worst < STALL_OK and len(NET["img"]) == 1, (f"{st.worst:.2f}s", len(NET["img"])))
+with Stall() as st:
+    show_pic(3)
+    settled(0.8)
+check("a host that said 403 is left alone", st.worst < STALL_OK and len(NET["img"]) == 1, (f"{st.worst:.2f}s", len(NET["img"])))
 
 # --- things that only repaint or show the page again
 with Stall() as st:
@@ -3201,7 +3224,7 @@ class Links(QObject):
 links36 = Links()
 QDesktopServices.setUrlHandler("https", links36, "open")
 br = w.web_detail
-pos = next((QPoint(x, y) for y in range(0, br.viewport().height(), 4) for x in range(0, 300, 6) if "/mod/" in br.anchorAt(QPoint(x, y))), None)
+pos = next((QPoint(x, y) for y in range(0, br.viewport().height(), 4) for x in range(0, 300, 6) if "github.com" in br.anchorAt(QPoint(x, y))), None)
 t_ = time.monotonic()
 if pos:
     QTest.mouseClick(br.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
@@ -3306,26 +3329,103 @@ widgets36.RemoteImageTextBrowser._failed.clear() if hasattr(widgets36.RemoteImag
 IMG_MODE["mode"] = "ok"
 n_img = len(NET["img"])
 with Stall() as st:
-    lst.scrollToTop()
-    click36(5)
-    settled()
-got_ = w.web_detail.document().resource(2, QUrl(lst.selectedItems()[0].data(Qt.UserRole)["image_url"]))
-c_ = w.web_detail.viewport().grab().toImage()
+    show_pic(5)
+    settled(1.0)
+got_ = pic.document().resource(2, QUrl("https://files.sp-mod.com/mods/pick05.png"))
+c_ = pic.viewport().grab().toImage()
 blue = any(c_.pixelColor(x, y).name() == "#3366cc" for x in range(0, c_.width(), 10) for y in range(0, c_.height(), 10))
 check("an image that loads appears by itself, at its size, without a freeze", st.worst < STALL_OK and got_.width() == 320 and blue and len(NET["img"]) == n_img + 1, (f"{st.worst:.2f}s", got_, blue, len(NET["img"]) - n_img))
-shot(w, "issue36_loaded_image")
-click36(4)
-settled()
-click36(5)
+show_pic(4)
+settled(0.8)
+show_pic(5)
 settled(0.5)
 check("and is not downloaded twice", len(NET["img"]) == n_img + 2, len(NET["img"]) - n_img)
 IMG_MODE["mode"] = "down"
 with Stall() as st:
-    click36(6)
-    click36(7)
-    click36(8)
-    settled()
-check("clicking through mods while the image host is down does not freeze", st.worst < STALL_OK and sel36() == ["Pick Mod 08"], (f"{st.worst:.2f}s", sel36()))
+    show_pic(6, 7, 8)
+    settled(1.0)
+check("images while the image host is down do not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
+pic.close()
+
+# --- the mod page: it fits, whatever the mod and the window
+split_ = w.list_remote.parentWidget()
+panel_ = w.web_detail
+
+
+def page36(**kw):
+    """Show a mod page as a click would, with the details already there."""
+    mod_ = {**M36[1], "description": "<h2>T</h2><hr/><p>Bots that don't suck.</p><p><a href='https://sp-mod.com/mod/1/x'>Click here</a></p>",
+            "fika_status": "Fika Compatible", "downloads": 1370307, "endorsements": 194, **kw}
+    w.current_selected_remote_mod = mod_
+    w.lbl_detail_title.setText(browse36._mod_header_html(mod_))
+    panel_.setHtml(w.render_mod_detail_html(mod_))
+    pump(0.1)
+    return plain(panel_.toPlainText()), plain(w.lbl_detail_title.text())
+
+
+LONG = "SAIN - Solarint's AI Modifications - Full AI Combat System Replacement And Then Some More Words To Wrap"
+DEPS36 = [
+    {"title": "BigBrain", "status": "ENABLED"},
+    {"title": "Waypoints <b>& Navmesh</b>", "status": "MISSING"},
+    {"title": "Some Library", "status": "STAGED_DISABLED"},
+]
+lst.scrollToTop()
+click36(1)
+settled(1.0)
+page36(title="Short")
+before_ = split_.sizes()
+text_, head_ = page36(title=LONG, dependencies=DEPS36, fika_status="Fika Compatible", source_code="https://www.github.com/a/b", license="MIT", guid="me.sol.sain", virustotal="https://www.virustotal.com/x")
+shot(w, "mod_page_full")
+check("a long title wraps in the bar and does not take width from the list", split_.sizes() == before_ and w.lbl_detail_title.width() < w.detail_action_card.width(), (before_, split_.sizes()))
+check("the summary is on the page, without the title or the download link again", "Bots that don't suck." in text_ and "SAIN" not in text_ and "Click here" not in text_, text_)
+check("name, author and version are in the bar", "SAIN" in head_ and "by" in head_ and "v1.0.0" in head_, head_)
+check("the tiles show short counts, the SPT version and Fika", all(t in text_ for t in ("1.4M", "194", "downloads", "SPT version", "Yes")), text_)
+check("each required mod says what will happen", all(t in text_ for t in ("NEEDS 3 OTHER MODS", "Installed", "Missing, install adds it", "Turned off, install turns it on")), text_)
+check("a mod's name is shown as text, not read as HTML", "<b>& Navmesh</b>" in panel_.toPlainText(), text_)
+check("the scan link does not claim a result nobody read", "View scan" in text_ and "Clean" not in text_, text_)
+page36(title=LONG, dependencies=DEPS36, fika_status="Unknown", guid="com.a.very.long.guid.with.many.parts.and.no.spaces.at.all.in.it", source_code="https://github.com/some-long-author-name/some-even-longer-repository-name-here")
+
+
+def tiles_whole():
+    """Each tile is its value over its label: more lines than that means a word was broken up."""
+    blocks_, b_ = {}, panel_.document().begin()
+    while b_.isValid():
+        blocks_[plain(b_.text())] = b_.layout().lineCount()
+        b_ = b_.next()
+    counts_ = [n for t, n in blocks_.items() if t.endswith(("downloads", "endorsements", "SPT version", "works with Fika"))]
+    return counts_ == [2, 2, 2, 2]
+
+
+size0_, split0_, bar0_, bad_ = w.size(), split_.sizes(), w.lbl_detail_title.height(), []
+for width_ in (1000, 1280, 1700, 1100):
+    w.resize(width_, 760)
+    pump(0.15)
+    for share_ in (0.3, 0.5, 0.65, 0.9):  # the divider dragged about, without choosing the mod again
+        total_ = sum(split_.sizes())
+        split_.setSizes([int(total_ * share_), total_ - int(total_ * share_)])
+        pump(0.1)
+        lab_ = w.lbl_detail_title
+        if panel_.horizontalScrollBar().maximum() > 1 or lab_.height() < lab_.heightForWidth(lab_.width()) or lab_.width() < 150 or not tiles_whole():
+            bad_.append((width_, share_, panel_.viewport().width(), panel_.horizontalScrollBar().maximum(), lab_.height(), lab_.heightForWidth(lab_.width())))
+        if share_ == 0.9 and width_ == 1000:
+            shot(w, "mod_page_narrow")
+check("nothing is cut off or scrolls sideways at any window size or divider position", not bad_, bad_)
+w.resize(size0_)
+split_.setSizes(split0_)
+pump(0.2)
+check("the bar shrinks back when there is room again", w.lbl_detail_title.height() == bar0_, (bar0_, w.lbl_detail_title.height()))
+text_, _ = page36(title="Bare", description="", downloads=0, endorsements=0, spt_version="", fika_status="Unknown", version="")
+check("a mod with nothing filled in still gives a tidy page", text_.count("Unknown") == 2 and "NEEDS" not in text_ and "DETAILS" not in text_, text_)
+ver_ = w.installed_spt_ver
+green_ = []
+for mine_, listed_ in (("SPT 4.1.6", "SPT 4.1.6"), ("SPT 4.1.6", "SPT 5.0.0"), (None, "SPT 4.1.6")):
+    w.installed_spt_ver = mine_
+    html_ = w.render_mod_detail_html({**M36[1], "fika_status": "", "spt_version": listed_})
+    green_.append("color:#4ade80" in html_)
+w.installed_spt_ver = ver_
+check("the SPT tile is green only for a mod listed for exactly your version", green_ == [True, False, False], green_)
+click36(8)
+settled()
 
 # --- the Installed tab
 go(0)

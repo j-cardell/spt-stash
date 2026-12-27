@@ -77,6 +77,27 @@ class ClickableLabel(QLabel):
         self._text_rect = QRectF(QPointF(), doc.size())
 
 
+class WrapLabel(QLabel):
+    """A label that wraps to the width it is given and grows taller, so long text never widens its panel."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def _fit(self):
+        self.setMinimumHeight(0)  # heightForWidth never answers less than the current minimum
+        self.setMinimumHeight(self.heightForWidth(self.width()))
+
+    def setText(self, text):
+        super().setText(text)
+        self._fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+
 class LinkButton(QPushButton):
     """Flat button styled like an inline hyperlink; clickable area matches text."""
 
