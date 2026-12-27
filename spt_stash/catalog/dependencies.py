@@ -82,9 +82,9 @@ def check_dep_status(dep_title, dep_link=None):
                 p_clean = re.sub(r"[^a-z0-9]", "", p.name.lower())
                 if not p_clean or p.name.lower() == "spt":  # never match SPT's own core plugin folder
                     continue
-                if _is_other_mod(p, dep_id):
+                if not target_alphanumeric or not (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
                     continue
-                if target_alphanumeric and (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
+                if not _is_other_mod(p, dep_id):  # last: it opens a file, and this runs for every painted row
                     return "ENABLED", p
 
     # 2. STAGED_DISABLED = in the stash, symlinked out
@@ -95,9 +95,9 @@ def check_dep_status(dep_title, dep_link=None):
                 if p.name.startswith("."):
                     continue
                 p_clean = re.sub(r"[^a-z0-9]", "", p.name.lower())
-                if _is_other_mod(p, dep_id):
+                if not target_alphanumeric or not (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
                     continue
-                if target_alphanumeric and (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
+                if not _is_other_mod(p, dep_id):
                     return "STAGED_DISABLED", p
 
     return "MISSING", None

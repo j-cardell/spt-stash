@@ -10,15 +10,25 @@ from ..catalog.http import urlopen_with_certs
 from ..staging.metadata import save_mod_meta
 from .aliases import ALIASES
 
+_catalog_cache = (None, [])
+
+
+def _catalog():
+    """The saved catalog, parsed again only when the file changed. Callers get copies of its entries (they add to them)."""
+    global _catalog_cache
+    try:
+        st = paths.CATALOG_CACHE_FILE.stat()
+        key = (paths.CATALOG_CACHE_FILE, st.st_mtime_ns, st.st_size)
+        if _catalog_cache[0] != key:
+            with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
+                _catalog_cache = (key, json.load(f))
+        return _catalog_cache[1]
+    except Exception:
+        return []
+
 
 def find_best_catalog_match_global(name):
-    catalog_mods = []
-    if paths.CATALOG_CACHE_FILE.exists():
-        try:
-            with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
-                catalog_mods = json.load(f)
-        except Exception:
-            catalog_mods = []
+    catalog_mods = _catalog()
     if not catalog_mods:
         return None
 
@@ -29,7 +39,7 @@ def find_best_catalog_match_global(name):
                 if alias_v in m.get("link", "").lower() or alias_v in re.sub(
                     r"[^a-z0-9]", "-", m.get("title", "").lower()
                 ):
-                    return m
+                    return dict(m)
 
     clean_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", name, flags=re.I))
     target = re.sub(r"[^a-z0-9]", "", clean_name.lower())
@@ -40,7 +50,7 @@ def find_best_catalog_match_global(name):
         m_clean = re.sub(r"[^a-z0-9]", "", m["title"].lower())
         m_slug = re.sub(r"[^a-z0-9]", "", m["link"].split("/")[-1].lower())
         if target in (m_clean, m_slug) or target_stripped in (m_clean, m_slug):
-            return m
+            return dict(m)
 
     for m in catalog_mods:
         m_clean = re.sub(r"[^a-z0-9]", "", m["title"].lower())
@@ -48,20 +58,14 @@ def find_best_catalog_match_global(name):
         if len(target_stripped) >= 4 and (
             target_stripped in m_clean or m_clean in target_stripped or target_stripped in m_slug
         ):
-            return m
+            return dict(m)
 
     return None
 
 
 def find_exact_catalog_match(name):
     """Catalog entry whose title or slug equals `name` once normalised, or None. No fuzzy/substring guessing."""
-    catalog_mods = []
-    if paths.CATALOG_CACHE_FILE.exists():
-        try:
-            with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
-                catalog_mods = json.load(f)
-        except Exception:
-            return None
+    catalog_mods = _catalog()
     clean_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", name, flags=re.I))
     target = re.sub(r"[^a-z0-9]", "", clean_name.lower())
     stripped = re.sub(r"[^a-z0-9]", "", re.sub(r"^[a-z0-9]+[\.\-_]", "", clean_name, flags=re.I).lower())
@@ -71,7 +75,7 @@ def find_exact_catalog_match(name):
             re.sub(r"[^a-z0-9]", "", m["title"].lower()),
             re.sub(r"[^a-z0-9]", "", m["link"].split("/")[-1].lower()),
         }:
-            return m
+            return dict(m)
     return None
 
 

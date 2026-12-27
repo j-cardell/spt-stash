@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from ... import paths
+from ...catalog import dependencies
 from ...catalog.dependencies import fetch_mod_dependencies_sync
 from ...catalog.forgecompat import cached_releases, compatible_releases, forge_version, last_releases, mod_id_from_link
 from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
@@ -307,6 +308,8 @@ def setup_installed_tab(self):
 
     layout.addWidget(bulk_bar)
 
+    self.enabling = set()  # names of mods whose dependencies are being read before they are enabled
+    self.author_urls = {}  # mod name -> its author's Forge profile
     self.load_installed_mods()
 
 
@@ -321,6 +324,7 @@ def _set_chip_filter(self, mode):
 
 
 def load_installed_mods(self):
+    dependencies._index_cache = (0.0, {})  # something changed: don't answer 'is it installed' from before
     self.table_mods.setRowCount(0)
     adopt_unmanaged_mods(paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR)
     adopt_unmanaged_mods(paths.STAGED_SERVER, paths.SERVER_MODS_DIR)
@@ -815,9 +819,23 @@ def bulk_delete_selected(self):
 
 
 def open_author_profile(self, mod):
-    url = resolve_author_profile_url(mod)
-    if url:
-        QDesktopServices.openUrl(QUrl(url))
+    _with_author_url(self, mod, lambda url: QDesktopServices.openUrl(QUrl(url)))
+
+
+def _with_author_url(self, mod, use):
+    """Call use(url) with the author's profile page (or a search for them): at once if known, else when the Forge answers."""
+    name = mod["name"]
+    if name in self.author_urls:
+        return use(self.author_urls[name])
+
+    def got(url):
+        if url and "/user/" in url:  # the search page is only a stand-in: ask again next time
+            self.author_urls[name] = url
+        if url:
+            use(url)
+
+    asked = {"name": name, "staged_path": mod.get("staged_path")}
+    self.run_forge(lambda stop: resolve_author_profile_url(asked), got)
 
 
 def open_mod_folder(self, mod):
@@ -891,7 +909,7 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
         fika_color = WARNING
 
     img_url = matched.get("image_url", "") if matched else ""
-    web_url = resolve_author_profile_url({"name": mod["name"], "author": author}) if author != "Community" else ""
+    web_url = self.author_urls.get(mod["name"], "") if author != "Community" else ""
     mod_link = matched.get("link", "") if matched else ""
 
     image_html = (
@@ -934,8 +952,8 @@ def _on_full_description_fetched(self, mod_name, full_desc):
     if not current or current.get("name") != mod_name:
         return
     matched = find_best_catalog_match_global(mod_name)
-    body = f"<p>{html.escape(full_desc)}</p>" if full_desc else ""
-    self.installed_detail.setHtml(self._render_installed_detail_html(current, matched, body))
+    self._detail_body = f"<p>{html.escape(full_desc)}</p>" if full_desc else ""
+    self.installed_detail.setHtml(self._render_installed_detail_html(current, matched, self._detail_body))
 
 
 def show_installed_mod_detail(self, mod):
@@ -954,7 +972,7 @@ def show_installed_mod_detail(self, mod):
     if desc_html.rstrip().endswith('...') and mod_link:
         desc_html += f"<p style=\"color:{TEXT_MUTED}; margin-top:10px;\">Full description available on <a href=\"{html.escape(mod_link)}\" style=\"color:{ACCENT};\">sp-mod.com</a>.</p>"
 
-    body_html = f"<p>{html.escape(desc_html)}</p>" if desc_html else ""
+    self._detail_body = f"<p>{html.escape(desc_html)}</p>" if desc_html else ""
 
     if not self._installed_detail_popup:
         self._installed_detail_popup = QFrame(self.tab_installed)
@@ -981,7 +999,7 @@ def show_installed_mod_detail(self, mod):
         self.installed_detail.setStyleSheet(f"background-color: transparent; border: none; color: {TEXT}; padding: 0px;")
         popup_layout.addWidget(self.installed_detail)
 
-    self.installed_detail.setHtml(self._render_installed_detail_html(mod, matched, body_html))
+    self.installed_detail.setHtml(self._render_installed_detail_html(mod, matched, self._detail_body))
 
     cursor_pos = QCursor.pos()
     self._installed_detail_popup.move(cursor_pos.x() + 16, cursor_pos.y() + 12)
@@ -994,6 +1012,13 @@ def show_installed_mod_detail(self, mod):
     fetcher = ModDetailFetcherThread(mod["name"], parent=self)
     fetcher.fetched.connect(self._on_full_description_fetched)
     fetcher.start()
+
+    def show_author(_url):
+        if self._installed_detail_popup.isVisible() and self.current_selected_installed_mod is mod:
+            self.installed_detail.setHtml(self._render_installed_detail_html(mod, matched, self._detail_body))
+
+    if mod["name"] not in self.author_urls:
+        _with_author_url(self, mod, show_author)
 
 
 
@@ -1340,22 +1365,29 @@ def filter_installed_mods(self, text=None):
 
 
 def toggle_mod(self, mod):
+    """Disable a mod, or enable it once its Forge page has said which dependencies it needs."""
+    name = mod["name"]
+    if name in self.enabling:
+        return
+    matched = mod["disabled"] and next(
+        (m for m in self.remote_mods if m["title"].lower() in name.lower() or name.lower() in m["title"].lower()),
+        None,
+    )
+    if not matched or not matched.get("link"):
+        return _toggle_mod(self, mod, [])
+    self.enabling.add(name)
+
+    def fetched(deps):
+        self.enabling.discard(name)
+        _toggle_mod(self, mod, deps or [])
+
+    self.run_forge(lambda stop: fetch_mod_dependencies_sync({"link": matched["link"]}), fetched)
+
+
+def _toggle_mod(self, mod, deps):
     try:
         if mod["disabled"]:
-            mod_url = None
-            matched = next(
-                (
-                    m
-                    for m in self.remote_mods
-                    if m["title"].lower() in mod["name"].lower() or mod["name"].lower() in m["title"].lower()
-                ),
-                None,
-            )
-            if matched:
-                mod_url = matched.get("link")
-
-            if mod_url:
-                deps = fetch_mod_dependencies_sync({"link": mod_url})
+            if deps:
                 staged_disabled_deps = [d for d in deps if d.get("status") == "STAGED_DISABLED"]
                 if staged_disabled_deps:
                     dep_names = "\n".join(f"• {d['title']}" for d in staged_disabled_deps)
@@ -1380,11 +1412,9 @@ def toggle_mod(self, mod):
             client_items = mod.get("client_items", [])
             server_items = mod.get("server_items", [])
 
-            for item, live_link, _ in client_items:
-                create_relative_symlink(item, live_link)
-
-            for item, live_link, _ in server_items:
-                create_relative_symlink(item, live_link)
+            for item, live_link, _ in client_items + server_items:
+                if item.exists():  # it may have been deleted while the Forge was asked
+                    create_relative_symlink(item, live_link)
 
             if hasattr(self, "toast"):
                 self.toast.success(f"Enabled {mod['name']}")
@@ -1442,8 +1472,16 @@ def audit_installed_dependencies(self):
             None,
         )
         if matched:
-            deps = fetch_mod_dependencies_sync(matched, errors=failed, tries=4)
-            time.sleep(0.3)  # one page per mod; don't hammer the Forge into rate limiting us
+            deps, loop = [], QEventLoop()
+
+            def fetch(_stop, mod_info=matched):
+                found = fetch_mod_dependencies_sync(mod_info, errors=failed, tries=4)
+                time.sleep(0.3)  # one page per mod; don't hammer the Forge into rate limiting us
+                return found
+
+            self.run_forge(fetch, lambda found, into=deps: into.extend(found or [])).finished.connect(loop.quit)
+            progress.canceled.connect(loop.quit)
+            loop.exec()  # keeps the window alive; the progress dialog blocks clicks on it meanwhile
             missing = [d for d in deps if d.get("status") == "MISSING"]
             disabled = [d for d in deps if d.get("status") == "STAGED_DISABLED"]
             if missing or disabled:
