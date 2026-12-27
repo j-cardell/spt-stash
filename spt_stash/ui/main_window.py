@@ -576,6 +576,7 @@ class SPTModManagerWindow(QMainWindow):
         self.forge_refining = False
         self.forge_refine_again = False
         self.install_lookup = None
+        self.enabling = set()
 
     def _apply_active_profile(self):
         """Point everything at the active profile's install and redraw every tab that depends on it."""
@@ -587,11 +588,10 @@ class SPTModManagerWindow(QMainWindow):
         self._drop_forge_lookups()
         self.dep_issues = {}
         self.selected_mod_keys = set()  # ticked rows are matched by name: the other install's same-named mods must not look ticked
-        for thread, signal in (("dep_thread", "fetched"), ("fika_sync_thread", "updated")):
-            try:
-                getattr(getattr(self, thread, None), signal).disconnect()  # their answers are for the previous install
-            except (AttributeError, RuntimeError, TypeError):
-                pass
+        try:
+            self.fika_sync_thread.updated.disconnect()  # its answers are for the previous install
+        except (AttributeError, RuntimeError, TypeError):
+            pass
         self.current_selected_installed_mod = None
         self.current_selected_preset = None
         self._installed_detail_popup.hide()

@@ -6,7 +6,6 @@ import html
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
-    QApplication,
     QCheckBox,
     QDialog,
     QFrame,
@@ -30,7 +29,7 @@ from ...catalog.forgecompat import (
     last_releases,
     mod_id_from_link,
 )
-from ...catalog.workers import DependencyFetcherThread, ForgeQueryThread, RSSFetcherThread
+from ...catalog.workers import ForgeQueryThread, RSSFetcherThread
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
@@ -90,10 +89,12 @@ def setup_browse_tab(self):
     splitter = QSplitter(Qt.Horizontal)
     splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {BORDER}; width: 1px; }}")
 
+    self.shown_mods = []  # what list_remote shows
     self.list_remote = QListWidget()
     self.list_remote.setSpacing(4)
     self.list_remote.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     self.list_remote.setItemDelegate(ModItemDelegate(self.list_remote))
+    self.list_remote.viewport().setMouseTracking(True)  # the hover highlight needs it
     self.list_remote.itemSelectionChanged.connect(self.on_remote_mod_selected)
     splitter.addWidget(self.list_remote)
 
@@ -190,6 +191,7 @@ def run_forge(self, fn, on_done):
     t.done.connect(on_done)
     t.finished.connect(gone)  # also runs for a stopped lookup, which never emits done
     t.start()
+    return t
 
 
 def _got_forge_ids(self, ver, ids):
@@ -255,7 +257,6 @@ def on_remote_mods_fetched(self, items):
 
 
 def filter_remote_mods(self):
-    self.install_lookup = None  # the list is rebuilt and the selection cleared
     query = self.browse_search.text().lower().strip()
     cat = self.combo_category.currentText()
     sort_mode = self.combo_sort.currentText() if hasattr(self, "combo_sort") else "Sort: Newest"
@@ -284,14 +285,31 @@ def filter_remote_mods(self):
     elif sort_mode == "Sort: Most Endorsed" or sort_mode == "Sort: Most Favourited":
         filtered.sort(key=lambda x: x.get("endorsements", 0), reverse=True)
 
+    if filtered and self.list_remote.count() == len(filtered) and filtered == self.shown_mods:
+        self.list_remote.viewport().update()  # same mods: only their installed state may differ
+        return
+    self.shown_mods = filtered
+    selected = [i.data(Qt.UserRole) for i in self.list_remote.selectedItems()]
+    self.list_remote.blockSignals(True)
     self.list_remote.clear()
+    kept = None
     for mod in filtered:
         item = QListWidgetItem()
         item.setData(Qt.UserRole, mod)
         self.list_remote.addItem(item)
+        if selected and mod.get("link") == selected[0].get("link"):
+            kept = item
+    if kept:
+        self.list_remote.setCurrentItem(kept)
+        self.list_remote.scrollToItem(kept)
+    self.list_remote.blockSignals(False)
+    if kept:
+        if kept.data(Qt.UserRole).get("version") != selected[0].get("version"):
+            self.on_remote_mod_selected()  # a catalog sync brought a newer release of it
+        return
 
-    # Reset detail pane to empty state when filter changes selection.
-    self.list_remote.clearSelection()
+    # Reset detail pane to empty state when the selected mod is no longer listed.
+    self.on_remote_mod_selected()
     title, line = "No mod selected", "Select a mod from the list to view details, dependencies, and install options."
     if only_compatible and installed_ver and self.remote_mods and not filtered and not query and cat == "All Categories":
         title, line = "Nothing to show", f'No mods are listed for {html.escape(installed_ver)} yet. Untick "Filter for Installed" to see everything.'
@@ -417,6 +435,26 @@ def render_mod_detail_html(self, mod):
     return mod.get("description", "") + dep_html + card_html
 
 
+def _install_busy(self, text):
+    """A download or install is running: one at a time, so the button says so whichever mod is selected."""
+    self.installing = text
+    self.btn_download_mod.setEnabled(False)
+    self.btn_download_mod.setText(text)
+
+
+def _install_idle(self):
+    """Nothing is installing: the button offers what fits the selected mod."""
+    self.installing = None
+    mod = getattr(self, "current_selected_remote_mod", None) or {}
+    status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
+    text, role = {"ENABLED": ("Disable", "danger"), "STAGED_DISABLED": ("Enable", "success")}.get(status, ("Install", "success"))
+    self.btn_download_mod.setEnabled(True)
+    self.btn_download_mod.setText(text)
+    self.btn_download_mod.setProperty("role", role)
+    # Force stylesheet re-apply
+    self.btn_download_mod.setStyleSheet(self.btn_download_mod.styleSheet())
+
+
 def on_remote_mod_selected(self):
     self.install_lookup = None  # an Install click still waiting for the Forge belongs to the old selection
     items = self.list_remote.selectedItems()
@@ -436,30 +474,22 @@ def on_remote_mod_selected(self):
     mod = items[0].data(Qt.UserRole)
     self.current_selected_remote_mod = mod
     self.btn_open_web.setEnabled(True)
-    self.btn_download_mod.setEnabled(True)
     self.detail_action_card.setVisible(True)
     self.lbl_detail_title.setText(mod.get("title", "Mod"))
 
-    status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
-    if status == "ENABLED":
-        self.btn_download_mod.setText("Disable")
-        self.btn_download_mod.setProperty("role", "danger")
-    elif status == "STAGED_DISABLED":
-        self.btn_download_mod.setText("Enable")
-        self.btn_download_mod.setProperty("role", "success")
+    if getattr(self, "installing", None):
+        _install_busy(self, self.installing)
     else:
-        self.btn_download_mod.setText("Install")
-        self.btn_download_mod.setProperty("role", "success")
-    # Force stylesheet re-apply
-    self.btn_download_mod.setStyleSheet(self.btn_download_mod.styleSheet())
+        _install_idle(self)
 
-    self.web_detail.setHtml(self.render_mod_detail_html(mod))
-    _look_up_your_release(self, mod)
+    self.web_detail.setHtml(self.render_mod_detail_html(mod) + f"<p style='color:{TEXT_MUTED};'>Loading details from the Forge...</p>")
 
-    # Fetch dependencies in background thread
-    self.dep_thread = DependencyFetcherThread(mod, self)
-    self.dep_thread.fetched.connect(self.on_dependencies_fetched)
-    self.dep_thread.start()
+    def look_up():
+        if self.current_selected_remote_mod is mod:
+            _look_up_your_release(self, mod)
+            run_forge(self, lambda stop: fetch_mod_dependencies_sync(mod), lambda deps: self.on_dependencies_fetched(mod, deps or []))
+
+    QTimer.singleShot(250, look_up)  # clicking or arrowing through the list asks the Forge only about the mod you stop on
 
 
 def on_dependencies_fetched(self, mod_info, deps):
@@ -473,7 +503,7 @@ def on_dependencies_fetched(self, mod_info, deps):
 
 
 def start_mod_download(self):
-    if not hasattr(self, "current_selected_remote_mod") or not self.current_selected_remote_mod:
+    if not getattr(self, "current_selected_remote_mod", None) or getattr(self, "installing", None):
         return
 
     mod = self.current_selected_remote_mod
@@ -528,8 +558,8 @@ def _continue_install(self, mod, releases, token=None):
         self.install_lookup = None
     if getattr(self, "current_selected_remote_mod", None) is not mod:
         return  # the user moved on while the Forge was asked
-    self.btn_download_mod.setEnabled(True)
-    self.btn_download_mod.setText("Install")
+    mod_selected = mod
+    _install_idle(self)
     no_release = releases == []
     if releases:  # install the newest release that works with this SPT, not the catalog's latest
         mod = dict(mod, download_url=releases[0]["link"], version=releases[0]["version"])
@@ -546,9 +576,23 @@ def _continue_install(self, mod, releases, token=None):
     if "dependencies" not in mod or mod["dependencies"] is None or not mod["dependencies"]:
         self.btn_download_mod.setEnabled(False)
         self.btn_download_mod.setText("Checking dependencies...")
-        QApplication.processEvents()
-        mod["dependencies"] = fetch_mod_dependencies_sync(mod)
+        token = self.install_lookup = object()
 
+        def fetched(deps):
+            if self.install_lookup is not token or self.current_selected_remote_mod is not mod_selected:
+                return  # the user moved on meanwhile
+            self.install_lookup = None
+            mod["dependencies"] = deps or []
+            _install_with_dependencies(self, mod, consented)
+
+        run_forge(self, lambda stop: fetch_mod_dependencies_sync(mod), fetched)
+        return
+    _install_with_dependencies(self, mod, consented)
+
+
+def _install_with_dependencies(self, mod, consented):
+    """The last part of an Install click: offer the mod's missing or disabled dependencies, then download."""
+    _install_idle(self)
     deps = mod.get("dependencies", [])
     staged_disabled_deps = [d for d in deps if d.get("status") == "STAGED_DISABLED"]
 
@@ -563,8 +607,7 @@ def _continue_install(self, mod, releases, token=None):
             QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
         )
         if reply == QMessageBox.Cancel:
-            self.btn_download_mod.setEnabled(True)
-            self.btn_download_mod.setText("Install")
+            _install_idle(self)
             return
         if reply == QMessageBox.Yes:
             for dep in staged_disabled_deps:
@@ -592,8 +635,7 @@ def _continue_install(self, mod, releases, token=None):
             QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
         )
         if reply == QMessageBox.Cancel:
-            self.btn_download_mod.setEnabled(True)
-            self.btn_download_mod.setText("Install")
+            _install_idle(self)
             return
         if reply == QMessageBox.Yes:
             asked = set()  # dependencies the user already agreed to, so the queue does not ask about them again
@@ -603,8 +645,7 @@ def _continue_install(self, mod, releases, token=None):
                     if want and _ask_other_spt(self, d["title"], want, "Install it anyway?"):
                         asked.update(k for k in (d["title"], d.get("link")) if k)
                     elif want:
-                        self.btn_download_mod.setEnabled(True)
-                        self.btn_download_mod.setText("Install")
+                        _install_idle(self)
                         QMessageBox.information(
                             self, "Not Installed", f"Nothing was installed: you did not want {d['title']}, which {mod['title']} needs."
                         )
@@ -617,12 +658,8 @@ def _continue_install(self, mod, releases, token=None):
 
 
 def execute_single_mod_download(self, mod):
-    if mod.get("link"):
-        mod["dependencies"] = fetch_mod_dependencies_sync(mod)
-
     dl_url = mod.get("download_url") or mod.get("link")
-    self.btn_download_mod.setEnabled(False)
-    self.btn_download_mod.setText("Downloading...")
+    _install_busy(self, "Downloading...")
 
     self.downloader_thread = ModDownloaderThread(dl_url, mod["title"])
     self.downloader_thread.progress.connect(
@@ -633,6 +670,10 @@ def execute_single_mod_download(self, mod):
 
 
 def start_dependency_queue_download(self, missing_deps, target_mod):
+    if getattr(self, "installing", None):
+        self.toast.info("Another install is still running. Try again when it is done")
+        return
+    _install_busy(self, "Installing...")
     self.dep_queue = []
     for dep in missing_deps:
         matched = next(
@@ -669,8 +710,7 @@ def process_next_dependency_in_queue(self):
             self.target_mod_after_deps = None
             self.execute_single_mod_download(target)
         else:
-            self.btn_download_mod.setEnabled(True)
-            self.btn_download_mod.setText("Install")
+            _install_idle(self)
             self.hide_download_progress()
             self.load_installed_mods()
             failures = getattr(self, "dep_failures", [])
@@ -721,16 +761,14 @@ def _download_queue_item(self, dep_mod, releases):
         if not agreed and not _ask_other_spt(self, dep_mod["title"], None, "Install it anyway?"):
             self.dep_queue, self.target_mod_after_deps, self.deps_asked = [], None, set()  # a manual install's dependency: stop, like 'Not Installed'
             self.hide_download_progress()
-            self.btn_download_mod.setEnabled(True)
-            self.btn_download_mod.setText("Install")
+            _install_idle(self)
             QMessageBox.information(self, "Not Installed", f"Nothing more was installed: you did not want {dep_mod['title']}.")
             return
     if releases:
         dep_mod = dict(dep_mod, download_url=releases[0]["link"], version=releases[0]["version"])
     dl_url = dep_mod.get("download_url") or dep_mod.get("link")
 
-    self.btn_download_mod.setEnabled(False)
-    self.btn_download_mod.setText(f"Downloading dependency: {dep_mod['title']}...")
+    _install_busy(self, f"Downloading dependency: {dep_mod['title']}...")
 
     self.dep_downloader = ModDownloaderThread(dl_url, dep_mod["title"])
     position = f"({self.dep_total - len(self.dep_queue)}/{self.dep_total}) "
@@ -789,12 +827,11 @@ def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
         QMessageBox.critical(
             self, "Dependency Download Error", f"Failed to download dependency '{dep_mod['title']}': {message}"
         )
-        self.btn_download_mod.setEnabled(True)
-        self.btn_download_mod.setText("Install")
+        _install_idle(self)
         return
 
     # Queued installs (dependencies, presets, updates) were already confirmed up front; no per-mod dialog.
-    self.btn_download_mod.setText(f"Installing: {dep_mod['title']}...")
+    _install_busy(self, f"Installing: {dep_mod['title']}...")
     self.show_download_progress(f"({self.dep_total - len(self.dep_queue)}/{self.dep_total}) Installing {dep_mod['title']}...")
     self.dep_installer = ModInstallerThread(archive_path, mod_info=dep_mod)
     self.dep_installer.finished.connect(lambda ok, msg: self.on_dependency_installed(ok, msg, archive_path, dep_mod))
@@ -813,8 +850,7 @@ def on_dependency_installed(self, success, message, archive_path, dep_mod=None):
         if dep_mod is not None and _queue_item_failed(self, dep_mod, f"install failed ({message})"):
             return
         QMessageBox.critical(self, "Dependency Installation Error", f"Failed to install dependency: {message}")
-        self.btn_download_mod.setEnabled(True)
-        self.btn_download_mod.setText("Install")
+        _install_idle(self)
         return
 
     self.load_installed_mods()
@@ -823,8 +859,7 @@ def on_dependency_installed(self, success, message, archive_path, dep_mod=None):
 
 def on_mod_downloaded(self, success, message, archive_path, mod_info):
     self.hide_download_progress()
-    self.btn_download_mod.setEnabled(True)
-    self.btn_download_mod.setText("Install")
+    _install_idle(self)
 
     if not success:
         QMessageBox.critical(self, "Download Error", f"Failed to download mod: {message}")
@@ -832,11 +867,10 @@ def on_mod_downloaded(self, success, message, archive_path, mod_info):
 
     stage_dialog = StageInstallDialog(archive_path, mod_info, parent=self)
     if stage_dialog.exec() == QDialog.Accepted:
-        self.btn_download_mod.setEnabled(False)
-        self.btn_download_mod.setText(f"Installing {mod_info['title']}...")
+        _install_busy(self, f"Installing {mod_info['title']}...")
         self.show_download_progress(f"Installing {mod_info['title']}...")
         self.installer_thread = ModInstallerThread(archive_path, mod_info=mod_info)
-        self.installer_thread.finished.connect(self.on_remote_mod_installed)
+        self.installer_thread.finished.connect(lambda ok, msg: self.on_remote_mod_installed(ok, msg, mod_info))
         self.installer_thread.start()
     else:
         if archive_path and archive_path.exists():
@@ -846,9 +880,9 @@ def on_mod_downloaded(self, success, message, archive_path, mod_info):
                 pass
 
 
-def on_remote_mod_installed(self, success, message):
+def on_remote_mod_installed(self, success, message, mod_info):
     self.hide_download_progress()
-    self.btn_download_mod.setEnabled(True)
+    _install_idle(self)
     if not success:
         QMessageBox.critical(self, "Installation Error", f"Failed to install mod: {message}")
         return
@@ -858,7 +892,7 @@ def on_remote_mod_installed(self, success, message):
     self.list_remote.viewport().update()
     self.on_remote_mod_selected()
     if hasattr(self, "toast"):
-        self.toast.success(f"Installed {self.current_selected_remote_mod.get('title', 'mod')} successfully!")
+        self.toast.success(f"Installed {mod_info['title']} successfully!")
     else:
         QMessageBox.information(self, "Installation Complete", f"Mod installed successfully: {message}")
 

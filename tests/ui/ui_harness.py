@@ -22,7 +22,7 @@ from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.dont_write_bytecode = True
 sys.path.insert(0, "/repo")
-faulthandler.dump_traceback_later(540, exit=True)  # a stuck step must never hang the run
+faulthandler.dump_traceback_later(660, exit=True)  # a stuck step must never hang the run
 
 LIVE = os.environ.get("UI_LIVE") == "1"
 HOME, SPT, OUT, FX = Path.home(), Path("/spt"), Path("/out"), Path("/tmp/ui_fx")
@@ -1971,11 +1971,23 @@ pick("Forge Install")
 FORGE["hold"] = True
 w.start_mod_download()
 wait_for(lambda: REQS, 10)
-w.filter_remote_mods()  # e.g. the Forge's set arrived, or a filter was toggled
+w.browse_search.setText("no such mod")  # the mod is no longer listed
 FORGE["hold"] = False
 idle()
 pump(0.5)
-check("rebuilt list while asking: no prompt, no download, the button stays off", not FETCHED and not DIALOGS and not w.btn_download_mod.isEnabled(), (FETCHED, [d["title"] for d in DIALOGS], w.btn_download_mod.isEnabled()))
+w.browse_search.setText("")
+check("a list rebuilt without the mod while asking: no prompt, no download, the button stays off", not FETCHED and not DIALOGS and not w.btn_download_mod.isEnabled(), (FETCHED, [d["title"] for d in DIALOGS], w.btn_download_mod.isEnabled()))
+install_ctx()
+pick("Forge Install")
+FORGE["hold"] = True
+w.start_mod_download()
+wait_for(lambda: REQS, 10)
+w.remote_mods = [dict(m) for m in w.remote_mods[1:2] + w.remote_mods[:1] + w.remote_mods[2:]]
+w.filter_remote_mods()  # e.g. the Forge's set arrived: another list, but the mod is still in it
+FORGE["hold"] = False
+wait_for(lambda: any("/7321/" in u for u in FETCHED), 30)
+check("a list rebuilt with the mod still in it: the Install click goes ahead", len([u for u in FETCHED if "/7321/" in u]) == 1, FETCHED)
+pump(1.5)
 # re-selecting the same mod and clicking Install again: only the newest click goes ahead
 install_ctx()
 item = pick("Forge Install")
@@ -2951,6 +2963,7 @@ go(2)
 w.combo_sort.showPopup()
 pump(0.4)
 view_ = w.combo_sort.view()
+check("its rows are not squished together the first time it opens (issue #36)", view_.visualRect(view_.model().index(1, 0)).top() - view_.visualRect(view_.model().index(0, 0)).top() >= 30)
 idx_ = view_.model().index(1, 0)
 view_.selectionModel().select(idx_, QItemSelectionModel.ClearAndSelect)
 pump(0.3)
@@ -2977,6 +2990,383 @@ beside_ = sb_.mapTo(w, QPoint(sb_.width() - 4, lab_.mapTo(sb_, QPoint(0, lab_.he
 check("the SPT version under the profile selector sits on the sidebar, not on a darker strip", img_.pixelColor(in_) == img_.pixelColor(beside_), (img_.pixelColor(in_).name(), img_.pixelColor(beside_).name()))
 w.resize(1180, 760)
 go(0)
+
+# ================================================================================================
+section("22. Issue #36: a slow Forge that refuses images never freezes the window")
+import urllib.error  # noqa: E402
+
+from PySide6.QtCore import QObject, QPoint, QPointF, QTimer, Slot  # noqa: E402
+from PySide6.QtGui import QImage, QWheelEvent  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QStyle  # noqa: E402
+
+import spt_stash.staging.workers as _sw36  # noqa: E402
+import spt_stash.ui.tabs.browse as browse36  # noqa: E402
+import spt_stash.ui.widgets as widgets36  # noqa: E402
+from spt_stash.catalog import dependencies as deps36  # noqa: E402
+from spt_stash.catalog import matching as matching36  # noqa: E402
+from spt_stash.staging.metadata import save_mod_meta as save36  # noqa: E402
+
+UI_THREAD = threading.get_ident()
+NET = {"img": [], "page": [], "dl": [], "on_ui": []}  # every request made, and those made on the UI thread
+IMG_MODE = {"mode": "refuse"}
+STALL_OK = 0.25  # seconds; a stubbed request takes 0.4, so a blocking one can't pass
+
+
+class Stall:
+    """The longest time the UI thread went without handling events inside a `with` block."""
+
+    def __enter__(self):
+        pump(0.05)
+        self.worst, self.last = 0.0, time.monotonic()
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(5)
+        return self
+
+    def tick(self):
+        now = time.monotonic()
+        self.worst, self.last = max(self.worst, now - self.last), now
+
+    def __exit__(self, *a):
+        app.processEvents()
+        self.tick()
+        self.timer.stop()
+
+
+def net36(kind, url):
+    NET[kind].append(url)
+    if threading.get_ident() == UI_THREAD:
+        NET["on_ui"].append(url)
+    time.sleep(0.4)
+
+
+def png36():
+    path = FX / "ok.png"
+    img = QImage(320, 180, QImage.Format_RGB32)
+    img.fill(0x3366CC)
+    img.save(str(path))
+    return path.read_bytes()
+
+
+PNG = png36()
+
+
+def image_host(url, timeout=5):
+    net36("img", url)
+    if IMG_MODE["mode"] == "refuse":
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b""))
+    if IMG_MODE["mode"] == "down":
+        raise OSError("timed out")
+    return io.BytesIO(PNG)
+
+
+PAGE36 = {}
+
+
+def mod_page(url, timeout=10, tries=1, on_wait=None, stop=None):
+    net36("page", url)
+    return io.BytesIO(PAGE36.get(url, "<html>License</h3> <a href='x'>MIT</a></html>").encode())
+
+
+class Download36(io.BytesIO):
+    headers = {"Content-Disposition": 'filename="Mod36.zip"'}
+    url = "https://files.example/Mod36.zip"
+
+
+def download36(url, timeout=15, on_wait=None, **k):
+    net36("dl", url)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z_:
+        name_ = "Pick" + re.search(r"/download/(\d+)/", url).group(1)
+        z_.writestr(f"BepInEx/plugins/{name_}/{name_}.dll", plugin_dll(f"com.test.{name_.lower()}", name_, "1.0.0"))
+    return Download36(buf.getvalue())
+
+
+def html36(url, timeout=6):  # matching.py: the author's profile link on a mod page
+    net36("page", url)
+    return io.BytesIO(b'<a href="https://sp-mod.com/user/77/tester">tester</a>')
+
+
+_saved36 = (widgets36.urlopen_with_certs, deps36.urlopen_retry, _sw36.urlopen_retry, matching36.urlopen_with_certs,
+            browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog)
+widgets36.urlopen_with_certs, deps36.urlopen_retry, _sw36.urlopen_retry = image_host, mod_page, download36
+matching36.urlopen_with_certs = html36
+browse36.fetch_mod_dependencies_sync = deps36.fetch_mod_dependencies_sync
+
+
+class Stage36:
+    def __init__(self, *a, **k):
+        pass
+
+    def exec(self):
+        return QDialog.Accepted
+
+
+browse36.StageInstallDialog = Stage36
+M36 = [entry(7600 + i, f"pick-{i:02d}", f"Pick Mod {i:02d}", "1.0.0") for i in range(60)]
+for m_ in M36:
+    m_["image_url"] = f"https://files.sp-mod.com/mods/pick{m_['link'][-2:]}.png"
+    m_["description"] = f"<div><img src='{m_['image_url']}'/></div><h2>{m_['title']}</h2><p><a href='{m_['link']}'>Click here to open mod download page on sp-mod.com</a></p>"
+reset_sandbox()
+paths.ensure_dirs()
+for i in range(80):  # as many installed mods as a real stash
+    d_ = SPT / f".staged/client/Stashed{i:02d}"
+    d_.mkdir(parents=True)
+    (d_ / "x.dll").write_bytes(plugin_dll(f"com.s{i}", f"Stashed {i:02d}", "1.0.0"))
+    save36(d_, {"title": f"Stashed {i:02d}", "version": "1.0.0", "link": f"https://sp-mod.com/mod/{8800 + i}/stashed", "author": "someone"})
+    (SPT / "BepInEx/plugins" / d_.name).symlink_to(d_)
+json.dump(M36 + CATALOG, open(paths.CATALOG_CACHE_FILE, "w"))
+w.remote_mods = M36 + list(CATALOG)
+w.set_installed_spt_ver(None, refresh=False)
+w.chk_installed_version.setChecked(False)
+w.browse_search.setText("")
+w.combo_sort.setCurrentIndex(0)
+deps36._index_cache = (0.0, {})
+w.load_installed_mods()
+w.filter_remote_mods()
+go(2)
+lst, vp = w.list_remote, w.list_remote.viewport()
+
+
+def click36(row):
+    QTest.mouseClick(vp, Qt.LeftButton, Qt.NoModifier, lst.visualItemRect(lst.item(row)).center())
+
+
+def sel36():
+    return [i.data(Qt.UserRole)["title"] for i in lst.selectedItems()]
+
+
+def settled(sec=1.6):
+    pump(sec)
+
+
+# --- clicking a mod
+with Stall() as st:
+    click36(1)
+    app.processEvents()
+    at_once = sel36()
+    pump(2.0)
+check("clicking a mod does not freeze the window (image refused, details slow)", st.worst < STALL_OK, f"{st.worst:.2f}s")
+check("...the clicked mod is selected at once and its details do arrive", at_once == ["Pick Mod 01"] and "MIT" in w.web_detail.toPlainText(), (at_once, w.web_detail.toPlainText()[-120:]))
+check("...the refused image is asked for once, not on every redraw", len(NET["img"]) == 1, len(NET["img"]))
+shot(w, "issue36_refused_image")
+with Stall() as st:
+    click36(3)
+    settled()
+check("another mod: no freeze, and a host that said 403 is left alone", st.worst < STALL_OK and len(NET["img"]) == 1, (f"{st.worst:.2f}s", len(NET["img"])))
+
+# --- things that only repaint or show the page again
+with Stall() as st:
+    go(0)
+    go(2)
+check("leaving Browse and coming back does not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
+with Stall() as st:
+    QTest.mouseClick(w.combo_sort, Qt.LeftButton)
+    pump(0.4)
+opened = w.combo_sort.view().isVisible()
+shot(w.combo_sort.view().window(), "issue36_sort_popup")
+
+
+def pitch36(combo):
+    """Pixels between the first two rows of an open dropdown."""
+    v = combo.view()
+    return v.visualRect(v.model().index(1, 0)).top() - v.visualRect(v.model().index(0, 0)).top()
+
+
+pitches = [pitch36(w.combo_sort)]
+w.combo_sort.hidePopup()
+QTest.mouseClick(w.combo_category, Qt.LeftButton)  # rows are only packed the first time a dropdown opens
+pump(0.3)
+pitches.append(pitch36(w.combo_category))
+w.combo_category.hidePopup()
+QTest.mouseClick(w.combo_sort, Qt.LeftButton)
+pump(0.2)
+check("a dropdown's rows are not squished together the first time it opens", min(pitches) >= 30, pitches)
+with Stall() as st2:
+    w.combo_sort.hidePopup()
+    w.web_detail.viewport().repaint()
+    pump(0.3)
+check("the Sort dropdown opens and closes without a freeze", opened and max(st.worst, st2.worst) < STALL_OK, (opened, f"{st.worst:.2f}s {st2.worst:.2f}s"))
+
+
+class Links(QObject):
+    got = []
+
+    @Slot(QUrl)
+    def open(self, url):
+        self.got.append((url.toString(), time.monotonic()))
+
+
+links36 = Links()
+QDesktopServices.setUrlHandler("https", links36, "open")
+br = w.web_detail
+pos = next((QPoint(x, y) for y in range(0, br.viewport().height(), 4) for x in range(0, 300, 6) if "/mod/" in br.anchorAt(QPoint(x, y))), None)
+t_ = time.monotonic()
+if pos:
+    QTest.mouseClick(br.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
+    pump(0.3)
+check("a click on the mod page link opens it right away", links36.got and links36.got[0][1] - t_ < STALL_OK, (pos, links36.got, f"{links36.got[0][1] - t_:.2f}s" if links36.got else ""))
+QDesktopServices.unsetUrlHandler("https")
+
+# --- hover and scrolling
+hovered = []
+
+
+class Spy(type(lst.itemDelegate())):
+    def paint(self, p, o, i):
+        if o.state & QStyle.State_MouseOver:
+            hovered.append(i.row())
+        super().paint(p, o, i)
+
+
+_delegate = lst.itemDelegate()
+spy = Spy(lst)
+lst.setItemDelegate(spy)
+pump(0.2)
+seen_ = []
+for r_ in (2, 5, 4):
+    hovered.clear()
+    QTest.mouseMove(vp, lst.visualItemRect(lst.item(r_)).center())
+    pump(0.1)
+    vp.repaint()
+    seen_.append(sorted(set(hovered)))
+check("the row under the mouse is the highlighted one", seen_ == [[2], [5], [4]], seen_)
+lst.setItemDelegate(_delegate)
+t_ = time.perf_counter()
+for _ in range(10):
+    vp.repaint()
+ms = (time.perf_counter() - t_) * 100
+print(f"   one repaint of the list: {ms:.1f} ms", flush=True)
+check("one repaint of the list is cheap with 80 mods installed", ms < 25, f"{ms:.1f} ms")
+
+
+def wheel36(steps):
+    g = vp.mapToGlobal(QPoint(60, 60))
+    for _ in range(abs(steps)):
+        app.sendEvent(vp, QWheelEvent(QPointF(60, 60), QPointF(g), QPoint(0, 0), QPoint(0, 120 if steps > 0 else -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+        pump(0.02)
+
+
+# --- installing: scroll meanwhile, keep the selection and the place in the list
+bar = lst.verticalScrollBar()
+wheel36(-3)
+row_ = next(r for r in range(lst.count()) if lst.visualItemRect(lst.item(r)).top() > 80)
+click36(row_)
+settled()
+pick_ = sel36()
+DIALOGS.clear()
+toasts = []
+_succ = w.toast.success
+w.toast.success = lambda m, *a, **k: toasts.append(m)
+n_page = len(NET["page"])
+with Stall() as st:
+    QTest.mouseClick(w.btn_download_mod, Qt.LeftButton)
+    pump(0.1)
+    wheel36(-2)
+    at_ = bar.value()
+    done_ = wait_for(lambda: toasts, 20, 0.01)
+    pump(0.3)
+check("installing does not freeze the window", done_ and st.worst < STALL_OK, (done_, f"{st.worst:.2f}s", [d["text"][:80] for d in DIALOGS]))
+check("the mod stays selected after installing, even when you scrolled meanwhile", sel36() == pick_ and w.btn_download_mod.text() == "Disable", (pick_, sel36(), w.btn_download_mod.text()))
+check("and the list stays where you scrolled it", bar.value() == at_ and at_ > 0, (at_, bar.value()))
+check("the mod page is read once for the install, once to show it again and once by the Fika check, no more", len(NET["page"]) - n_page <= 3, NET["page"][n_page:])
+
+# --- installing one mod, then picking another before it is done
+click36(row_ + 1)
+settled()
+first_ = sel36()
+toasts.clear()
+n_dl = len(NET["dl"])
+QTest.mouseClick(w.btn_download_mod, Qt.LeftButton)
+wait_for(lambda: len(NET["dl"]) > n_dl, 10, 0.01)
+click36(row_ + 2)
+pump(0.1)
+second_ = sel36()
+check("while one mod installs, another can be looked at but not installed on top of it", second_ != first_ and not w.btn_download_mod.isEnabled(), (first_, second_, w.btn_download_mod.text()))
+w.start_mod_download()
+wait_for(lambda: toasts, 20, 0.01)
+pump(0.5)
+check("the second one stays selected and installable", sel36() == second_ and w.btn_download_mod.isEnabled() and w.btn_download_mod.text() == "Install", (sel36(), w.btn_download_mod.text()))
+check("the message names the mod that was installed; one download", toasts and first_[0] in toasts[0] and len(NET["dl"]) == n_dl + 1, (toasts, NET["dl"][n_dl:]))
+w.toast.success = _succ
+
+# --- a list rebuilt under the selection
+w.browse_search.setText("pick")
+pump(0.3)
+check("a filter that still shows the selected mod keeps it selected", sel36() == second_, sel36())
+w.browse_search.setText("filler")
+pump(0.3)
+check("a filter that hides it clears the selection and its Install button", sel36() == [] and not w.detail_action_card.isVisible() and not w.btn_download_mod.isEnabled(), sel36())
+w.browse_search.setText("")
+pump(0.3)
+
+# --- images that do load, and ones that fail for a moment
+widgets36.RemoteImageTextBrowser._failed.clear() if hasattr(widgets36.RemoteImageTextBrowser, "_failed") else None
+IMG_MODE["mode"] = "ok"
+n_img = len(NET["img"])
+with Stall() as st:
+    lst.scrollToTop()
+    click36(5)
+    settled()
+got_ = w.web_detail.document().resource(2, QUrl(lst.selectedItems()[0].data(Qt.UserRole)["image_url"]))
+c_ = w.web_detail.viewport().grab().toImage()
+blue = any(c_.pixelColor(x, y).name() == "#3366cc" for x in range(0, c_.width(), 10) for y in range(0, c_.height(), 10))
+check("an image that loads appears by itself, at its size, without a freeze", st.worst < STALL_OK and got_.width() == 320 and blue and len(NET["img"]) == n_img + 1, (f"{st.worst:.2f}s", got_, blue, len(NET["img"]) - n_img))
+shot(w, "issue36_loaded_image")
+click36(4)
+settled()
+click36(5)
+settled(0.5)
+check("and is not downloaded twice", len(NET["img"]) == n_img + 2, len(NET["img"]) - n_img)
+IMG_MODE["mode"] = "down"
+with Stall() as st:
+    click36(6)
+    click36(7)
+    click36(8)
+    settled()
+check("clicking through mods while the image host is down does not freeze", st.worst < STALL_OK and sel36() == ["Pick Mod 08"], (f"{st.worst:.2f}s", sel36()))
+
+# --- the Installed tab
+go(0)
+t_ = time.perf_counter()
+w.load_installed_mods()
+print(f"   reloading {len(w.all_installed_mods)} installed mods: {(time.perf_counter() - t_) * 1000:.0f} ms", flush=True)
+picked = next(m for m in w.all_installed_mods if m["name"].startswith("Pick"))
+IMG_MODE["mode"] = "refuse"
+with Stall() as st:
+    installed_tab.show_installed_mod_detail(w, picked)
+    pump(2.0)
+check("opening an installed mod's details does not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
+check("...and its author link arrives", "/user/77/tester" in w.installed_detail.toHtml(), re.findall(r'href="([^"]+)"', w.installed_detail.toHtml()))
+w._installed_detail_popup.hide()
+OPENED.clear()
+with Stall() as st:
+    w.open_author_profile(picked)
+    wait_for(lambda: OPENED, 5, 0.01)
+check("the author link opens the profile without a freeze", st.worst < STALL_OK and OPENED == ["https://sp-mod.com/user/77/tester"], (f"{st.worst:.2f}s", OPENED))
+live36 = SPT / "BepInEx/plugins" / picked["staged_path"].name
+w.toggle_mod(picked)
+pump(0.3)
+check("(setup) disabled", not live36.exists())
+again = next(m for m in w.all_installed_mods if m["name"] == picked["name"])
+DIALOGS.clear()
+with Stall() as st:
+    w.toggle_mod(again)
+    w.toggle_mod(again)  # an impatient second click
+    wait_for(live36.is_symlink, 5, 0.01)
+    pump(0.8)
+check("enabling a mod does not freeze while its dependencies are read, and a second click does no harm", st.worst < STALL_OK and live36.is_symlink() and not DIALOGS, (f"{st.worst:.2f}s", live36.exists(), DIALOGS))
+w.all_installed_mods = [m for m in w.all_installed_mods if m["name"].startswith("Pick")]
+with Stall() as st:
+    w.audit_installed_dependencies()
+check("the dependency audit keeps the window alive", st.worst < STALL_OK, f"{st.worst:.2f}s")
+check("no request of any kind was made on the UI thread", not NET["on_ui"], (len(NET["on_ui"]), NET["on_ui"][:3]))
+
+(widgets36.urlopen_with_certs, deps36.urlopen_retry, _sw36.urlopen_retry, matching36.urlopen_with_certs,
+ browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog) = _saved36
+w.load_installed_mods()
+idle()
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")

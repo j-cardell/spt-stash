@@ -10,7 +10,6 @@ from PySide6.QtCore import QThread, Signal
 
 from .. import paths
 from ..version import is_version_newer
-from .dependencies import fetch_mod_dependencies_sync
 from .forgecompat import mod_id_from_link
 from .http import urlopen_retry, urlopen_with_certs
 
@@ -252,20 +251,6 @@ class ForgeQueryThread(QThread):
             result = None
         if not self.isInterruptionRequested():  # the window is closing: nobody is listening
             self.done.emit(result)
-
-
-class DependencyFetcherThread(QThread):
-    """Scrape one mod's dependency list off its sp-mod.com page."""
-
-    fetched = Signal(dict, list)
-
-    def __init__(self, mod_info, parent=None):
-        super().__init__(parent)
-        self.mod_info = mod_info
-
-    def run(self):
-        deps = fetch_mod_dependencies_sync(self.mod_info)
-        self.fetched.emit(self.mod_info, deps)
 
 
 class ModDetailFetcherThread(QThread):
