@@ -3224,7 +3224,7 @@ class Links(QObject):
 links36 = Links()
 QDesktopServices.setUrlHandler("https", links36, "open")
 br = w.web_detail
-pos = next((QPoint(x, y) for y in range(0, br.viewport().height(), 4) for x in range(0, 300, 6) if "github.com" in br.anchorAt(QPoint(x, y))), None)
+pos = next((QPoint(x, y) for y in range(0, br.viewport().height(), 4) for x in range(0, 300, 6) if br.anchorAt(QPoint(x, y)).startswith("https://github.com/")), None)
 t_ = time.monotonic()
 if pos:
     QTest.mouseClick(br.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
