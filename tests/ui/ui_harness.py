@@ -2941,7 +2941,7 @@ from PySide6.QtCore import QItemSelectionModel  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import QLayout, QStyledItemDelegate  # noqa: E402
 
-from spt_stash.ui.theme import SURFACE, SURFACE_3  # noqa: E402
+from spt_stash.ui.theme import ACCENT, SURFACE, SURFACE_3  # noqa: E402
 
 w.setMinimumSize(0, 0)  # a tiling window manager can make the window narrower than its minimum
 w.centralWidget().setMinimumSize(0, 0)
@@ -3338,6 +3338,19 @@ with Stall() as st:
     installed_tab.show_installed_mod_detail(w, picked)
     pump(2.0)
 check("opening an installed mod's details does not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
+find36 = installed_tab.find_best_catalog_match_global
+installed_tab.find_best_catalog_match_global = lambda name: {
+    **(find36(name) or {}), "link": "https://sp-mod.com/mod/1/x",
+    "description": "<h2>X</h2><p><b>Created by:</b> Y</p><hr/><p>Rare stock & more...</p><p><a href='https://sp-mod.com/mod/1/x'>Click here</a></p>",
+}  # laid out like a real catalog entry
+installed_tab.show_installed_mod_detail(w, picked)  # as first shown, before the full description arrives
+installed_tab.find_best_catalog_match_global = find36
+text_ = w.installed_detail.toPlainText()
+check("the details popup shows the description without its HTML tags", "Rare stock & more..." in text_ and "<" not in text_ and "Click here" not in text_, text_)
+w.web_detail.setHtml("<a href='https://sp-mod.com/'>link</a>")
+cur_ = w.web_detail.textCursor()
+cur_.setPosition(1)
+check("a link in the details panel uses the app's accent colour", cur_.charFormat().foreground().color().name() == ACCENT.lower(), cur_.charFormat().foreground().color().name())
 check("...and its author link arrives", "/user/77/tester" in w.installed_detail.toHtml(), re.findall(r'href="([^"]+)"', w.installed_detail.toHtml()))
 w._installed_detail_popup.hide()
 OPENED.clear()

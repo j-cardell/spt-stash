@@ -384,6 +384,7 @@ class RemoteImageTextBrowser(QTextBrowser):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setOpenExternalLinks(True)
+        self.document().setDefaultStyleSheet(f"a {{ color: {ACCENT}; }}")  # Qt's own link blue is unreadable on dark
         self._memory_cache = {}
         self._loading = set()
         self._image_ready.connect(self._show_image)
