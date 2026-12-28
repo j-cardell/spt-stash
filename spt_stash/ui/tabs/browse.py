@@ -2,6 +2,7 @@
 """SPT Stash — Browse sp-mod.com Forge Catalog tab."""
 
 import html
+import re
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon
@@ -10,11 +11,11 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -35,8 +36,8 @@ from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
 from ...version import spt_compatible
 from ..dialogs import StageInstallDialog
-from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, TEXT, TEXT_MUTED, WARNING
-from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, ThemedComboBox, _nav_pixmap
+from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
+from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, ThemedComboBox, WrapLabel, _nav_pixmap
 
 
 def setup_browse_tab(self):
@@ -121,10 +122,10 @@ def setup_browse_tab(self):
     action_layout.setContentsMargins(10, 6, 10, 6)
     action_layout.setSpacing(10)
 
-    self.lbl_detail_title = QLabel("No mod selected")
-    self.lbl_detail_title.setStyleSheet(f"color: {TEXT}; font-size: 13px; font-weight: 600;")
-    action_layout.addWidget(self.lbl_detail_title)
-    action_layout.addStretch()
+    self.lbl_detail_title = WrapLabel("No mod selected")
+    self.lbl_detail_title.setTextFormat(Qt.RichText)
+    self.lbl_detail_title.setStyleSheet(f"color: {TEXT}; font-size: 13px; padding: 4px 0;")
+    action_layout.addWidget(self.lbl_detail_title, 1)
 
     self.btn_download_mod = QPushButton("Install")
     self.btn_download_mod.setIcon(QIcon(_nav_pixmap("install", size=14, color=BG)))
@@ -144,17 +145,21 @@ def setup_browse_tab(self):
     self.btn_open_web.setEnabled(False)
     action_layout.addWidget(self.btn_open_web)
 
+    self.detail_action_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
     self.detail_action_card.setVisible(False)
     right_layout.addWidget(self.detail_action_card)
 
     self.web_detail = RemoteImageTextBrowser()
     self.web_detail.setOpenExternalLinks(True)
+    self.web_detail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # Qt rounds the tile widths up to 1px too wide
     self.web_detail.setStyleSheet(
         f"background-color: {SURFACE}; border: 1px solid {BORDER}; border-radius: 8px; color: {TEXT}; padding: 12px;"
     )
     right_layout.addWidget(self.web_detail)
 
+    right_widget.setMinimumWidth(480)  # narrower than this the title and the tiles break up
     splitter.addWidget(right_widget)
+    splitter.setCollapsible(1, False)
     splitter.setSizes([430, 570])
 
     layout.addWidget(splitter)
@@ -323,12 +328,12 @@ def filter_remote_mods(self):
 
 
 def _your_release_row(self, mod):
-    """A card row naming the release you would get when it is not the one this page shows (the page shows the newest)."""
+    """A row naming the release you would get when it is not the one this page shows (the page shows the newest)."""
     rel = last_releases(mod_id_from_link(mod.get("link")), getattr(self, "installed_spt_ver", None))
     if not rel or str(rel[0]["version"]) == str(mod.get("version")):
         return ""
     text = f"v{html.escape(str(rel[0]['version']))} is the newest release for SPT {html.escape(str(forge_version(self.installed_spt_ver)))} (v{html.escape(str(mod.get('version', '')))} is listed for {html.escape(str(mod.get('spt_version', '')))})"
-    return f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>For your SPT:</b></td><td><span style='color:{ACCENT}; font-weight:bold;'>{text}</span></td></tr>"
+    return _bar_row(ACCENT, f"<b style='color:{TEXT};'>For your SPT:</b> {text}")
 
 
 def _look_up_your_release(self, mod):
@@ -345,94 +350,114 @@ def _look_up_your_release(self, mod):
     run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), show)
 
 
+def _short_count(n):
+    """1370307 -> '1.4M', 15797 -> '16k', 6744 -> '6,744'."""
+    if n >= 999_500:
+        return f"{n / 1e6:.1f}M"
+    return f"{n / 1e3:.0f}k" if n >= 10_000 else f"{n:,}"
+
+
+def _section(title):
+    return f"<p style='margin:20px 0 4px 0; font-size:11px; font-weight:700; color:{TEXT_MUTED};'>{title}</p>"
+
+
+def _bar_row(color, left, right=""):
+    """A full-width row with a coloured edge. Qt's rich text has no borders or radii on a div, so it is a table."""
+    right_td = f"<td bgcolor='{SURFACE_2}' align='right' style='padding:9px 12px; font-size:12px; color:{color};'>{right}</td>" if right else ""
+    return (
+        f"<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:6px;'><tr><td width='4' bgcolor='{color}'></td>"
+        f"<td bgcolor='{SURFACE_2}' style='padding:9px 12px; color:{TEXT};'>{left}</td>{right_td}</tr></table>"
+    )
+
+
+def _stat_tiles(tiles):
+    """[(value, label, colour)] as a row of tiles, all the way across."""
+    cells = []
+    for value, label, color in tiles:
+        width = " width='23%'" if len(cells) < len(tiles) - 1 else ""  # the last one takes what is left
+        cells.append(
+            f"<td bgcolor='{SURFACE_2}'{width} style='padding:10px 8px;'><span style='font-size:18px; font-weight:800; color:{color};'>{value}</span>"
+            f"<br/><span style='font-size:11px; color:{TEXT_MUTED};'>{label}</span></td>"
+        )
+    row = "<td width='6'></td>".join(cells)
+    return f"<table width='100%' cellspacing='0' cellpadding='0'><tr><td height='10'></td></tr><tr>{row}</tr></table>"
+
+
+def _mod_header_html(mod):
+    """Name, author and version for the bar above the page, which stays in view while the page scrolls."""
+    title, cat = mod.get("title", "Mod"), mod.get("category") or "Other"
+    byline = f"by <b style='color:{ACCENT};'>{html.escape(mod.get('creator', 'Community'))}</b>"
+    if mod.get("version"):
+        byline += f" &nbsp;·&nbsp; v{html.escape(str(mod['version']))}"
+    if cat != "Other":
+        byline += f" &nbsp;·&nbsp; {html.escape(cat)}"
+    return (
+        f"<span style='font-size:{20 if len(title) <= 40 else 16}px; font-weight:800; color:{TEXT};'>{html.escape(title)}</span>"
+        f"<br/><span style='font-size:12px; color:{TEXT_MUTED};'>{byline}</span>"
+    )
+
+
+def _summary(mod):
+    """The one-line summary out of a catalog description, which wraps it in a heading, an image and a link."""
+    body = re.split(r"<hr\s*/?>", mod.get("description", ""), maxsplit=1)[-1]
+    body = re.sub(r"<p[^>]*>\s*<a[^>]*sp-mod\.com[^>]*>.*?</a>\s*</p>", "", body, flags=re.DOTALL)
+    return re.sub(r"<[^>]+>", "", body).strip()
+
+
 def render_mod_detail_html(self, mod):
-    creator = html.escape(mod.get("creator", "Community"))
-    ver = html.escape(str(mod.get("version", "")))
-    spt_ver = html.escape(mod.get("spt_version", ""))
-    cat = html.escape(mod.get("category", "Other"))
-    dl_cnt = mod.get("downloads", 0)
-    end_cnt = mod.get("endorsements", 0)
+    summary = _summary(mod)
+    out = f"<p style='margin:0; font-size:17px; color:{TEXT};'>{html.escape(summary)}</p>" if summary else ""
 
-    guid = mod.get("guid", "")
-    license_str = mod.get("license", "")
-    src_code = mod.get("source_code", "")
-    vt_url = mod.get("virustotal", "")
     fika_status = mod.get("fika_status", "Unknown")
-    has_ai = mod.get("has_ai", False)
-
-
-    guid_html = (
-        f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0; width:130px;'><b>GUID:</b></td><td><code style='color:{SUCCESS}; font-family:monospace;'>{html.escape(guid)}</code></td></tr>"
-        if guid
-        else ""
-    )
-    license_html = (
-        f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>License:</b></td><td>{html.escape(license_str)}</td></tr>"
-        if license_str
-        else ""
-    )
-    src_html = (
-        f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Source Code:</b></td><td><a href='{html.escape(src_code)}' style='color:{ACCENT};'>{html.escape(src_code)}</a></td></tr>"
-        if src_code
-        else ""
-    )
-    vt_html = (
-        f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>VirusTotal:</b></td><td><a href='{html.escape(vt_url)}' style='color:{SUCCESS};'>Clean Scan Results</a></td></tr>"
-        if vt_url
-        else ""
-    )
-    ai_html = (
-        f"<tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>AI Content:</b></td><td><span style='color:{ACCENT};'>Includes AI Content</span></td></tr>"
-        if has_ai
-        else ""
-    )
-
     if "Compatible" in fika_status or fika_status == "Yes":
-        fika_badge = f"<span style='color:{SUCCESS}; font-weight:bold;'>Fika Compatible Version Available</span>"
+        fika = ("Yes", "works with Fika", SUCCESS)
     elif "Incompatible" in fika_status or fika_status == "No":
-        fika_badge = f"<span style='color:{DANGER}; font-weight:bold;'>Fika Incompatible</span>"
+        fika = ("No", "works with Fika", DANGER)
     else:
-        fika_badge = f"<span style='color:{WARNING};'>Compatibility Unknown</span>"
+        fika = ("Unknown", "works with Fika", TEXT_MUTED)
 
-    stats_html = f" {dl_cnt:,} downloads  •   {end_cnt:,} endorsements" if (dl_cnt or end_cnt) else ""
+    spt, mine = mod.get("spt_version", ""), getattr(self, "installed_spt_ver", None)
+    exact = bool(mine) and forge_version(spt) == forge_version(mine)  # green only when listed for exactly your version
+    out += _stat_tiles(
+        [
+            (_short_count(mod.get("downloads", 0)), "downloads", TEXT),
+            (_short_count(mod.get("endorsements", 0)), "endorsements", TEXT),
+            (html.escape(spt.replace("SPT", "").strip()) or "Unknown", "SPT version", SUCCESS if exact else TEXT),
+            fika,
+        ]
+    )
+    out += _your_release_row(self, mod)
 
-    card_html = f"""
-    <div style='background-color:{SURFACE}; border:1px solid {BORDER}; border-radius:8px; padding:14px; margin-bottom:14px;'>
-        <h3 style='color:{TEXT}; margin:0 0 12px 0; font-size:14px;'>Mod Details & Author Info</h3>
-        <table style='width:100%; font-size:12.5px; color:{TEXT}; border-collapse:collapse;'>
-            <tr><td style='color:{TEXT_MUTED}; padding:4px 0; width:130px;'><b>Author:</b></td><td><b style='color:{ACCENT};'>{creator}</b></td></tr>
-            <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Version:</b></td><td><span style='color:{TEXT}; font-weight:bold;'>v{ver}</span></td></tr>
-            <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Target SPT:</b></td><td><span style='color:{SUCCESS}; font-weight:bold;'>{spt_ver}</span></td></tr>
-            {_your_release_row(self, mod)}
-            <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Category:</b></td><td><span style='background-color:rgba(124,140,255,0.12); color:{ACCENT}; padding:2px 8px; border-radius:4px;'>{cat}</span></td></tr>
-            {guid_html}
-            {license_html}
-            {src_html}
-            {vt_html}
-            <tr><td style='color:{TEXT_MUTED}; padding:4px 0;'><b>Fika Status:</b></td><td>{fika_badge}</td></tr>
-            {ai_html}
-            {"<tr><td style='color:" + TEXT_MUTED + "; padding:4px 0;'><b>Stats:</b></td><td>" + stats_html + "</td></tr>" if stats_html else ""}
-        </table>
-    </div>
-    """
     deps = mod.get("dependencies", [])
-    dep_html = ""
     if deps:
-        dep_html = f"<div style='background-color:{SURFACE}; border:1px solid {BORDER}; border-radius:8px; padding:12px; margin-top:14px;'>"
-        dep_html += f"<h3 style='color:{TEXT}; margin:0 0 8px 0; font-size:14px;'>Required Dependencies ({len(deps)}):</h3>"
+        out += _section(f"NEEDS {len(deps)} OTHER MOD{'S' if len(deps) != 1 else ''}")
         for d in deps:
-            st = d.get("status")
-            if st == "ENABLED" or d.get("installed"):
-                status_text = f"<span style='color:{SUCCESS}; font-weight:bold;'>(Installed & Enabled)</span>"
-            elif st == "STAGED_DISABLED":
-                status_text = f"<span style='color:{WARNING}; font-weight:bold;'>(In Stash, Disabled — Auto-enables on Download)</span>"
+            if d.get("status") == "ENABLED" or d.get("installed"):
+                color, state = SUCCESS, "Installed"
+            elif d.get("status") == "STAGED_DISABLED":
+                color, state = WARNING, "Turned off, install turns it on"
             else:
-                status_text = f"<span style='color:{DANGER}; font-weight:bold;'>(Missing — Auto-installs on Download)</span>"
+                color, state = DANGER, "Missing, install adds it"
+            out += _bar_row(color, f"<b>{html.escape(d['title'])}</b>", state)
 
-            dep_html += f"<p style='margin:4px 0; color:{TEXT};'>• <b>{d['title']}</b> {status_text}</p>"
-        dep_html += "</div>"
+    def link(url, text):
+        return f"<a href='{html.escape(url)}'>{html.escape(text)}</a>"
 
-    return mod.get("description", "") + dep_html + card_html
+    rows = []
+    if mod.get("source_code"):
+        rows.append(("Source", link(mod["source_code"], re.sub(r"^https?://(www\.)?", "", mod["source_code"]))))
+    if mod.get("license"):
+        rows.append(("License", html.escape(mod["license"])))
+    if mod.get("virustotal"):
+        rows.append(("VirusTotal", link(mod["virustotal"], "View scan")))  # we never read the result, so no "clean"
+    if mod.get("has_ai"):
+        rows.append(("AI", "Includes AI-generated content"))
+    if mod.get("guid"):
+        rows.append(("GUID", f"<span style='font-family:monospace; color:{TEXT_MUTED};'>{html.escape(mod['guid'])}</span>"))
+    if rows:
+        out += _section("DETAILS") + "<table cellspacing='0' cellpadding='3' style='font-size:12px;'>"
+        out += "".join(f"<tr><td width='80' style='color:{TEXT_MUTED};'>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
+    return out
 
 
 def _install_busy(self, text):
@@ -475,7 +500,7 @@ def on_remote_mod_selected(self):
     self.current_selected_remote_mod = mod
     self.btn_open_web.setEnabled(True)
     self.detail_action_card.setVisible(True)
-    self.lbl_detail_title.setText(mod.get("title", "Mod"))
+    self.lbl_detail_title.setText(_mod_header_html(mod))
 
     if getattr(self, "installing", None):
         _install_busy(self, self.installing)
