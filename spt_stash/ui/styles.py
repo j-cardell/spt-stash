@@ -203,7 +203,7 @@ QTableWidget#tableMods {{
     gridline-color: transparent;
     border-top: 1px solid {BORDER};
 }}
-QTableWidget#tableMods::item {{ padding: 8px 6px; border-bottom: 1px solid {BORDER}; }}
+QTableWidget#tableMods::item {{ padding: 0; border-bottom: 1px solid {BORDER}; }}
 QTableWidget#tableMods::item:selected {{
     background-color: rgba(124, 140, 255, 0.10);
     color: {TEXT};

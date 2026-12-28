@@ -218,7 +218,7 @@ def setup_installed_tab(self):
     self.table_mods.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
     self.table_mods.setColumnWidth(5, 105)
     self.table_mods.horizontalHeader().setSectionResizeMode(6, QHeaderView.Fixed)
-    self.table_mods.setColumnWidth(6, 90)
+    self.table_mods.setColumnWidth(6, 104)  # three 30px buttons and their gaps
 
     self.table_mods.setSelectionMode(QAbstractItemView.NoSelection)
     self.table_mods.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -516,6 +516,7 @@ def render_installed_mods(self, mods):
         name_layout = QVBoxLayout(name_widget)
         name_layout.setContentsMargins(4, 4, 4, 4)
         name_layout.setSpacing(1)
+        name_layout.addStretch()  # and one below: in the middle of the row, like the other columns
 
         lbl_name = ClickableLabel(mod["name"])
         if mod["disabled"]:

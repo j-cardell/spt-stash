@@ -3339,12 +3339,16 @@ text_, _ = page36(title="Bare", description="", downloads=0, endorsements=0, spt
 check("a mod with nothing filled in still gives a tidy page", text_.count("Unknown") == 2 and "NEEDS" not in text_ and "DETAILS" not in text_, text_)
 ver_ = w.installed_spt_ver
 green_ = []
-for mine_, listed_ in (("SPT 4.1.6", "SPT 4.1.6"), ("SPT 4.1.6", "SPT 5.0.0"), (None, "SPT 4.1.6")):
+real_last_ = browse36.last_releases
+for mine_, listed_, all_, older_ in (("SPT 4.1.6", "SPT 4.1.6", None, None), ("SPT 4.1.6", "SPT 4.1.7", ["4.1.6", "4.1.7"], None), ("SPT 4.1.6", "SPT 5.0.1", None, [{"version": "0.9.0"}]),
+                                     ("SPT 4.1.6", "SPT 5.0.0", None, []), (None, "SPT 4.1.7", None, None)):
     w.installed_spt_ver = mine_
-    html_ = w.render_mod_detail_html({**M36[1], "fika_status": "", "spt_version": listed_})
-    green_.append("color:#4ade80" in html_)
+    browse36.last_releases = lambda *a, rel=older_: rel
+    html_ = w.render_mod_detail_html({**M36[1], "fika_status": "", "spt_version": listed_, "spt_versions": all_})
+    green_.append(("color:#4ade80" in html_, re.search(r">([\d.]+)<[^>]*>(?:<[^>]*>)*SPT version", html_).group(1)))
+browse36.last_releases = real_last_
 w.installed_spt_ver = ver_
-check("the SPT tile is green only for a mod listed for exactly your version", green_ == [True, False, False], green_)
+check("the SPT tile shows your version in green when a release fits it, else the newest one's", green_ == [(True, "4.1.6")] * 3 + [(False, "5.0.0"), (False, "4.1.7")], green_)
 click36(8)
 settled()
 
@@ -3354,6 +3358,9 @@ t_ = time.perf_counter()
 w.load_installed_mods()
 print(f"   reloading {len(w.all_installed_mods)} installed mods: {(time.perf_counter() - t_) * 1000:.0f} ms", flush=True)
 picked = next(m for m in w.all_installed_mods if m["name"].startswith("Pick"))
+cut_ = [(r_, c_, x.width(), x.height()) for r_ in range(w.table_mods.rowCount()) for c_ in range(w.table_mods.columnCount()) if (x := w.table_mods.cellWidget(r_, c_))
+        and (x.height() < x.minimumSizeHint().height() or x.width() < x.minimumSizeHint().width())]
+check("no cell in the Installed table is cut off", not cut_, cut_[:5])
 with Stall() as st:
     installed_tab.show_installed_mod_detail(w, picked)
     pump(2.0)
@@ -3497,7 +3504,7 @@ w.combo_category.setCurrentIndex(0)
 w.list_remote.setCurrentRow(3)  # listed for 5.0 and 4.1
 pump(0.2)
 page_ = w.web_detail.toHtml()
-check("#41 a mod for two SPT majors shows both, in green as yours is one of them, and its summary reads right", "4.1.6 / 5.0.1" in plain(w.web_detail.toPlainText()) and SUCCESS.lower() in page_.lower() and "Tea & cake" in w.web_detail.toPlainText(), plain(w.web_detail.toPlainText()))
+check("#41 the page of a mod for two SPT majors shows yours, in green, and its summary reads right", "4.1.6 SPT version" in plain(w.web_detail.toPlainText()) and SUCCESS.lower() in page_.lower() and "Tea & cake" in w.web_detail.toPlainText(), plain(w.web_detail.toPlainText()))
 shot(w, "issue41_mine")
 
 GATE["hold"], GATE["wait"], GATE["urls"] = 2, 20, []

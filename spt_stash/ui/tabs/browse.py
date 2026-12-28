@@ -570,12 +570,14 @@ def render_mod_detail_html(self, mod):
         fika = ("Unknown", "works with Fika", TEXT_MUTED)
 
     spt, mine = mod.get("spt_version", ""), getattr(self, "installed_spt_ver", None)
-    exact = bool(mine) and forge_version(mine) in (mod.get("spt_versions") or [forge_version(spt)])  # green only when listed for exactly your version
+    # yours, in green, when a release is listed for it (the newest or an older one); otherwise what the newest one is for
+    fits = bool(mine) and (forge_version(mine) in (mod.get("spt_versions") or [forge_version(spt)]) or bool(last_releases(mod_id_from_link(mod.get("link")), mine)))
+    shown = forge_version(mine) if fits else spt.replace("SPT", "").strip()
     out += _stat_tiles(
         [
             (_short_count(mod.get("downloads", 0)), "downloads", TEXT),
             (_short_count(mod.get("endorsements", 0)), "endorsements", TEXT),
-            (html.escape(spt.replace("SPT", "").strip()) or "Unknown", "SPT version", SUCCESS if exact else TEXT),
+            (html.escape(shown) or "Unknown", "SPT version", SUCCESS if fits else TEXT),
             fika,
         ]
     )

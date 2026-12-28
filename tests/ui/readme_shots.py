@@ -95,7 +95,7 @@ for j, (title, author, ver, spt, dl, en, cat, desc) in enumerate(BROWSE):
                        "creator": author, "version": ver, "spt_version": spt, "image_url": "", "downloads": dl, "endorsements": en,
                        "category": cat, "description": desc, "date": ""})
 catalog[0].update(  # the page that is open in the shot, with the start of its author's description
-    fika_status="Compatible", source_code="https://github.com/dwesterwick/SPTQuestingBots", about="""<h4>Questing System</h4>
+    spt_versions=["4.1.6", "4.1.7"], fika_status="Compatible", source_code="https://github.com/dwesterwick/SPTQuestingBots", about="""<h4>Questing System</h4>
 <p>Instead of simply patrolling their spawn areas, bots will now move around the map to perform randomly-selected quest objectives. By default this system is only active for PMC's and player Scavs, but it can be enabled for normal Scavs and bosses if you want an extra challenge.</p>
 <p>After spawning (regardless of when this occurs during the raid), bots will immediately begin questing, and there are only a few conditions that will cause them to stop questing:</p>
 <ul><li>They got stuck too many times</li><li>Their health is too low and they're unable to heal</li><li>They're over-encumbered</li><li>They're trying to extract (using SAIN)</li></ul>""")
