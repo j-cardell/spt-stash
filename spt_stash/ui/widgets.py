@@ -2,12 +2,9 @@
 """SPT Stash — small reusable UI widgets."""
 
 import math
-import threading
-from pathlib import Path
-from urllib.parse import urlsplit
 
-from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
+from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractButton,
     QComboBox,
@@ -23,8 +20,6 @@ from PySide6.QtWidgets import (
 )
 
 from ..catalog.dependencies import check_dep_status
-from ..catalog.http import urlopen_with_certs
-from ..paths import IMAGE_CACHE_DIR
 from .theme import (
     ACCENT,
     ACCENT_HOVER,
@@ -394,69 +389,13 @@ class CheckBox(QWidget):
             painter.drawPath(path)
 
 
-class RemoteImageTextBrowser(QTextBrowser):
-    """QTextBrowser that downloads remote <img> resources in the background and caches them to disk + memory."""
-
-    _image_ready = Signal(str, QImage)
-    # Image URLs that failed, and hosts that answered 403, are not asked again until the app restarts. Qt asks for a
-    # missing image on every repaint, so without this each hover or click repeats the request.
-    _failed = set()
+class DetailBrowser(QTextBrowser):
+    """A pane for a mod's details: links open in the browser, in the app's accent color."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setOpenExternalLinks(True)
         self.document().setDefaultStyleSheet(f"a {{ color: {ACCENT}; }}")  # Qt's own link blue is unreadable on dark
-        self._memory_cache = {}
-        self._loading = set()
-        self._image_ready.connect(self._show_image)
-
-    def loadResource(self, type_id, name):
-        if type_id == QTextDocument.ResourceType.ImageResource:
-            url_str = name.toString() if hasattr(name, "toString") else str(name)
-            if url_str in self._memory_cache:
-                return self._memory_cache[url_str]
-
-            if url_str.startswith(("http://", "https://")):
-                local_path = IMAGE_CACHE_DIR / Path(url_str).name
-
-                if local_path.exists():
-                    img = QImage(str(local_path))
-                    if not img.isNull():
-                        self._memory_cache[url_str] = img
-                        return img
-
-                if url_str not in self._loading and not self._failed & {url_str, urlsplit(url_str).netloc}:
-                    self._loading.add(url_str)
-                    threading.Thread(target=self._download, args=(url_str, local_path), daemon=True).start()
-                blank = QImage(1, 1, QImage.Format_ARGB32)  # nothing to see, instead of the broken-image icon
-                blank.fill(Qt.transparent)
-                return blank
-        return super().loadResource(type_id, name)
-
-    def _download(self, url_str, local_path):
-        """Runs on a daemon thread, so closing the window never waits for it."""
-        img = QImage()
-        try:
-            if img.loadFromData(urlopen_with_certs(url_str, timeout=5).read()):
-                img.save(str(local_path))
-        except Exception as e:
-            if getattr(e, "code", None) == 403:
-                self._failed.add(urlsplit(url_str).netloc)
-        if img.isNull():
-            self._failed.add(url_str)
-        try:
-            self._image_ready.emit(url_str, img)
-        except RuntimeError:
-            pass  # the window was closed meanwhile
-
-    def _show_image(self, url_str, img):
-        self._loading.discard(url_str)
-        if img.isNull():
-            return
-        self._memory_cache[url_str] = img
-        doc = self.document()
-        doc.addResource(QTextDocument.ResourceType.ImageResource, QUrl(url_str), img)
-        doc.markContentsDirty(0, doc.characterCount())  # lay the page out again, now at the image's size
 
 
 class ModItemDelegate(QStyledItemDelegate):

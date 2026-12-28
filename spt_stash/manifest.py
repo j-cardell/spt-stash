@@ -10,7 +10,6 @@ import urllib.parse
 def generate_html_stash_manifest(manifest):
     cards_html = ""
     for mod in manifest.get("mods", []):
-        img_src = mod.get("image_url") or "https://files.sp-mod.com/mods/placeholder.png"
         title = html.escape(mod.get("title") or mod.get("name", "Unknown Mod"))
         author = html.escape(mod.get("author") or mod.get("creator", "Community"))
         ver = html.escape(str(mod.get("version", "")))
@@ -27,16 +26,8 @@ def generate_html_stash_manifest(manifest):
             raw_link = f"https://sp-mod.com/mods?query={query_name}"
         link = html.escape(raw_link)
 
-        img_tag = (
-            f'<img src="{img_src}" alt="{title}" loading="lazy" referrerpolicy="no-referrer" '
-            f'crossorigin="anonymous" onerror="this.onerror=null; this.style.display=\'none\';"/>'
-            if img_src
-            else ""
-        )
-
         cards_html += f"""
         <div class="card">
-            {img_tag}
             <div class="card-body">
                 <div class="title">{title}</div>
                 <div class="author">by {author} • <span class="version">v{ver}</span></div>
@@ -74,7 +65,6 @@ def generate_html_stash_manifest(manifest):
         .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 24px; }}
         .card {{ background-color: #181825; border: 1px solid #313244; border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; transition: transform 0.2s, border-color 0.2s; }}
         .card:hover {{ transform: translateY(-4px); border-color: #89b4fa; }}
-        .card img {{ width: 100%; height: 170px; object-fit: cover; background-color: #1e1e2e; }}
         .card-body {{ padding: 18px; display: flex; flex-direction: column; flex-grow: 1; }}
         .title {{ color: #89b4fa; font-size: 18px; font-weight: bold; margin-bottom: 4px; line-height: 1.3; }}
         .author {{ color: #9399b2; font-size: 13px; margin-bottom: 10px; }}

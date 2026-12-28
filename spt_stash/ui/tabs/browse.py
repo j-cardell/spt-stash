@@ -37,7 +37,7 @@ from ...system.hardware import detect_installed_spt_version
 from ...version import spt_compatible
 from ..dialogs import StageInstallDialog
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
-from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, ThemedComboBox, WrapLabel, _nav_pixmap
+from ..widgets import DetailBrowser, ModItemDelegate, SearchField, ThemedComboBox, WrapLabel, _nav_pixmap
 
 
 def setup_browse_tab(self):
@@ -166,7 +166,7 @@ def setup_browse_tab(self):
     self.detail_action_card.setVisible(False)
     right_layout.addWidget(self.detail_action_card)
 
-    self.web_detail = RemoteImageTextBrowser()
+    self.web_detail = DetailBrowser()
     self.web_detail.setOpenExternalLinks(True)
     self.web_detail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # Qt rounds the tile widths up to 1px too wide
     self.web_detail.setStyleSheet(
@@ -235,19 +235,19 @@ def _browse_scope(self):
 
 
 def _fill_versions(self):
-    """Fill the version dropdown (yours first, every version last) and select what this profile had chosen."""
+    """Fill the version dropdown (yours first, then all of them, then each) and select what this profile had chosen."""
     mine, known = forge_version(getattr(self, "installed_spt_ver", None)), spt_versions()
     if mine:
         first = f"My SPT ({mine})"
     else:
         first = f"Newest SPT ({known[0]}), yours is unknown" if known else "Your SPT version is unknown"
     self.listed_versions = known
-    items = [(first, "")] + [(f"SPT {v}", v) for v in known if v != mine] + [("All versions (bigger download)", ALL)]
+    items = [(first, ""), ("All versions (bigger download)", ALL)] + [(f"SPT {v}", v) for v in known if v != mine]
     chosen = config.load_config().get("browse_spt") or ""
     if chosen == mine:
         chosen = ""
     if chosen and chosen not in [v for _, v in items]:
-        items.insert(-1, (f"SPT {chosen}", chosen))  # chosen before; the Forge's own list is not here (yet)
+        items.append((f"SPT {chosen}", chosen))  # chosen before; the Forge's own list is not here (yet)
     combo = self.combo_version
     combo.blockSignals(True)
     combo.clear()
@@ -346,8 +346,9 @@ def fetch_remote_mods(self, force_refresh=False):
         if self.first_load and not self.scope_ids:
             self.scope_ids = None  # the badge rule can still pick out some of what is saved
             self.filter_remote_mods()
-        what = "What was saved before is still listed." if self.remote_mods else "There is nothing saved to show yet."
-        _show_load(self, "Couldn't load this list from the Forge", f"{what} Refresh tries again. ({html.escape(err)})")
+        what = "You're seeing the list saved earlier." if self.remote_mods else "There is no saved list to show yet."
+        advice = err if err.startswith("The Forge asked") else f"Check your connection, then press Refresh. ({err})"
+        _show_load(self, "Couldn't refresh the mod list", f"{what} {html.escape(advice)}")
 
     thread.fetched.connect(current(loaded))
     thread.page.connect(current(lambda mods, ids, total: _on_catalog_page(self, mods, ids, total)))
@@ -569,12 +570,14 @@ def render_mod_detail_html(self, mod):
         fika = ("Unknown", "works with Fika", TEXT_MUTED)
 
     spt, mine = mod.get("spt_version", ""), getattr(self, "installed_spt_ver", None)
-    exact = bool(mine) and forge_version(mine) in (mod.get("spt_versions") or [forge_version(spt)])  # green only when listed for exactly your version
+    # yours, in green, when a release is listed for it (the newest or an older one); otherwise what the newest one is for
+    fits = bool(mine) and (forge_version(mine) in (mod.get("spt_versions") or [forge_version(spt)]) or bool(last_releases(mod_id_from_link(mod.get("link")), mine)))
+    shown = forge_version(mine) if fits else spt.replace("SPT", "").strip()
     out += _stat_tiles(
         [
             (_short_count(mod.get("downloads", 0)), "downloads", TEXT),
             (_short_count(mod.get("endorsements", 0)), "endorsements", TEXT),
-            (html.escape(spt.replace("SPT", "").strip()) or "Unknown", "SPT version", SUCCESS if exact else TEXT),
+            (html.escape(shown) or "Unknown", "SPT version", SUCCESS if fits else TEXT),
             fika,
         ]
     )
@@ -602,13 +605,13 @@ def render_mod_detail_html(self, mod):
         rows.append(("License", html.escape(mod["license"])))
     if mod.get("virustotal"):
         rows.append(("VirusTotal", link(mod["virustotal"], "View scan")))  # we never read the result, so no "clean"
-    if mod.get("has_ai"):
-        rows.append(("AI", "Includes AI-generated content"))
     if mod.get("guid"):
         rows.append(("GUID", f"<span style='font-family:monospace; color:{TEXT_MUTED};'>{html.escape(mod['guid'])}</span>"))
     if rows:
         out += _section("DETAILS") + "<table cellspacing='0' cellpadding='3' style='font-size:12px;'>"
         out += "".join(f"<tr><td width='80' style='color:{TEXT_MUTED};'>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
+    if mod.get("about"):
+        out += _section("ABOUT") + mod["about"]
     return out
 
 

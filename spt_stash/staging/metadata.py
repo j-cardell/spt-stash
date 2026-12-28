@@ -18,7 +18,6 @@ def save_mod_meta(staged_path, meta_dict):
             "link": meta_dict.get("link", ""),
             "author": meta_dict.get("creator") or meta_dict.get("author", "Community"),
             "version": meta_dict.get("version", "1.0.0"),
-            "image_url": meta_dict.get("image_url", ""),
             "category": meta_dict.get("category", "Other"),
             "description": meta_dict.get("description", ""),
             "fika_status": meta_dict.get("fika_status", "Unknown"),

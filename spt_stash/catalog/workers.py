@@ -14,14 +14,14 @@ from .. import paths
 from ..staging.metadata import load_mod_meta
 from ..version import spt_badge, spt_versions_matching, version_key
 from .forgecompat import API, iter_pages, mod_id_from_link
-from .http import urlopen_with_certs
-from .matching import _names, _targets, find_exact_catalog_match
+from .matching import _names, _targets, author_url, find_exact_catalog_match
 
 LIST_URL = f"{API}/mods?per_page=50&sort=-updated_at&include=versions,category"  # 50 is the most the Forge sends
 PAGE_DELAY = 0.4  # seconds between pages, to stay well under the Forge's 300 requests a minute
 FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
 VERSIONS_TTL = 24 * 3600
 MAX_SEARCHES = 20  # names looked up on the Forge per run; the rest have their turn the next time
+ENTRY_FORMAT = 2  # raised when entries hold something new: lists saved before that are loaded in full once
 ALL = "all"  # the scope that holds every SPT version
 
 
@@ -64,7 +64,9 @@ def api_entry(mod, known):
     if not releases or not link.startswith("https://sp-mod.com/mod/") or mod_id_from_link(link) is None:
         return None
     newest = releases[0]
-    fits = spt_versions_matching(newest.get("spt_version_constraint"), known)
+    listed = str(newest.get("spt_version_constraint") or "")
+    # the Forge's own version list has gaps (4.1.5): then what the author wrote is all there is
+    fits = spt_versions_matching(listed, known) or spt_versions_matching(listed, set(re.findall(r"\d+\.\d+\.\d+", listed)))
     download = str(newest.get("link") or "")
     return {
         "title": str(mod.get("name") or "").strip(),
@@ -74,7 +76,8 @@ def api_entry(mod, known):
         "version": str(newest.get("version") or "").strip(),
         "spt_version": spt_badge(fits),
         "spt_versions": fits,
-        "image_url": mod.get("thumbnail") or "",
+        "author_url": author_url(mod.get("owner")),
+        "fika_status": {"compatible": "Compatible", "incompatible": "Incompatible"}.get(newest.get("fika_compatibility"), "Unknown"),
         "downloads": mod.get("downloads") or 0,
         "favorites": mod.get("favourites_count") or 0,
         "endorsements": mod.get("endorsements_count") or 0,
@@ -185,7 +188,7 @@ class CatalogThread(QThread):
         self.scope = self.scope or known[0]
         scopes = _read_json(_scopes_file(), {}) if cache else {}
         saved = scopes.get(self.scope) or {}
-        full = self.force_refresh or not saved or time.time() - saved["full"] > FULL_REFRESH_DAYS * 86400
+        full = self.force_refresh or saved.get("format") != ENTRY_FORMAT or time.time() - saved["full"] > FULL_REFRESH_DAYS * 86400
         ids, newest, fresh = set() if full else set(saved["ids"]), "", []
         url = LIST_URL if self.scope == ALL else f"{LIST_URL}&filter[spt_version]={self.scope}"
         for items, total in self._pages(url):
@@ -210,7 +213,7 @@ class CatalogThread(QThread):
         merged = merge_catalog(merged, [e for e in (api_entry(m, known) for m in extra) if e])
         if self.isInterruptionRequested():
             return
-        scopes[self.scope] = {"ids": sorted(ids), "newest": newest or saved.get("newest", ""), "full": time.time() if full else saved["full"]}
+        scopes[self.scope] = {"ids": sorted(ids), "newest": newest or saved.get("newest", ""), "full": time.time() if full else saved["full"], "format": ENTRY_FORMAT}
         if merged != cache:
             _write_json(paths.CATALOG_CACHE_FILE, merged)
         _write_json(_scopes_file(), scopes)
@@ -233,49 +236,3 @@ class ForgeQueryThread(QThread):
             result = None
         if not self.isInterruptionRequested():  # the window is closing: nobody is listening
             self.done.emit(result)
-
-
-class ModDetailFetcherThread(QThread):
-    """Fetch and cache the full mod description from its sp-mod.com detail page."""
-
-    fetched = Signal(str, str)  # mod_name, full_description_text
-    error = Signal(str)
-
-    def __init__(self, mod_name, parent=None):
-        super().__init__(parent)
-        self.mod_name = mod_name
-
-    def run(self):
-        try:
-            from .matching import find_best_catalog_match_global
-
-            matched = find_best_catalog_match_global(self.mod_name)
-            if not matched or not matched.get("link"):
-                self.fetched.emit(self.mod_name, "")
-                return
-
-            slug = matched["link"].rstrip("/").split("/")[-1]
-            detail_dir = paths.CACHE_DIR / "mod_details"
-            detail_dir.mkdir(parents=True, exist_ok=True)
-            cache_file = detail_dir / f"{slug}.json"
-
-            if cache_file.exists():
-                data = json.loads(cache_file.read_text())
-                self.fetched.emit(self.mod_name, data.get("description", ""))
-                return
-
-            with urlopen_with_certs(matched["link"], timeout=15) as resp:
-                page = resp.read().decode("utf-8")
-
-            m = re.search(
-                r'<meta\s+name="description"\s+content="([^"]+)"', page, re.IGNORECASE
-            )
-            full = html.unescape(m.group(1)) if m else ""
-            full = re.sub(r"^The details for .*? on The Forge\.\s*", "", full)
-
-            cache_file.write_text(
-                json.dumps({"description": full, "link": matched["link"]}, indent=2)
-            )
-            self.fetched.emit(self.mod_name, full)
-        except Exception as e:
-            self.error.emit(str(e))

@@ -4,7 +4,6 @@
 import html
 import re
 import subprocess
-import time
 import urllib.parse
 import urllib.request
 
@@ -31,10 +30,15 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog import dependencies
-from ...catalog.dependencies import fetch_mod_dependencies_sync
+from ...catalog.dependencies import fetch_about, fetch_dependencies_of, fetch_mod_dependencies_sync
 from ...catalog.forgecompat import cached_releases, compatible_releases, forge_version, last_releases, mod_id_from_link
-from ...catalog.matching import find_best_catalog_match_global, find_exact_catalog_match, resolve_author_profile_url
-from ...catalog.workers import ModDetailFetcherThread
+from ...catalog.matching import (
+    catalog_entry,
+    find_best_catalog_match_global,
+    find_exact_catalog_match,
+    resolve_author_profile_url,
+)
+from ...catalog.workers import spt_versions
 from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
 from ...staging.links import (
     adopt_unmanaged_mods,
@@ -45,7 +49,6 @@ from ...staging.links import (
 from ...staging.metadata import load_mod_meta, save_mod_meta
 from ...staging.modupdates import find_mod_updates
 from ...staging.versions import detect_version
-from ...staging.workers import FikaSyncThread
 from ...system.procenv import external_env
 from ...version import is_version_newer
 from ..theme import (
@@ -65,8 +68,8 @@ from ..theme import (
 from ..widgets import (
     CheckBox,
     ClickableLabel,
+    DetailBrowser,
     LinkButton,
-    RemoteImageTextBrowser,
     SearchField,
     ToggleSwitch,
     _nav_pixmap,
@@ -215,7 +218,7 @@ def setup_installed_tab(self):
     self.table_mods.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
     self.table_mods.setColumnWidth(5, 105)
     self.table_mods.horizontalHeader().setSectionResizeMode(6, QHeaderView.Fixed)
-    self.table_mods.setColumnWidth(6, 90)
+    self.table_mods.setColumnWidth(6, 104)  # three 30px buttons and their gaps
 
     self.table_mods.setSelectionMode(QAbstractItemView.NoSelection)
     self.table_mods.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -247,7 +250,7 @@ def setup_installed_tab(self):
     popup_layout.setContentsMargins(12, 12, 12, 12)
     popup_layout.setSpacing(0)
 
-    self.installed_detail = RemoteImageTextBrowser(self._installed_detail_popup)
+    self.installed_detail = DetailBrowser(self._installed_detail_popup)
     self.installed_detail.setOpenExternalLinks(True)
     self.installed_detail.setStyleSheet(
         f"background-color: transparent; border: none; color: {TEXT}; padding: 0px;"
@@ -461,7 +464,6 @@ def load_installed_mods(self):
 
 def render_installed_mods(self, mods):
     self.table_mods.setRowCount(0)
-    unknown_fika_mods = []
 
     # Update dynamic summary header label
     total_pkgs = len(getattr(self, "all_installed_mods", []))
@@ -514,6 +516,7 @@ def render_installed_mods(self, mods):
         name_layout = QVBoxLayout(name_widget)
         name_layout.setContentsMargins(4, 4, 4, 4)
         name_layout.setSpacing(1)
+        name_layout.addStretch()  # and one below: in the middle of the row, like the other columns
 
         lbl_name = ClickableLabel(mod["name"])
         if mod["disabled"]:
@@ -616,7 +619,7 @@ def render_installed_mods(self, mods):
             server_meta = load_mod_meta(mod["server_staged"]) or {}
             f_stat = server_meta.get("fika_status")
         if not f_stat or f_stat == "Unknown":
-            matched = find_best_catalog_match_global(mod["name"])
+            matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
             if matched and matched.get("fika_status") and matched.get("fika_status") != "Unknown":
                 f_stat = matched.get("fika_status")
                 meta["fika_status"] = f_stat
@@ -624,8 +627,6 @@ def render_installed_mods(self, mods):
                     save_mod_meta(mod["client_staged"], meta)
                 if mod.get("server_staged"):
                     save_mod_meta(mod["server_staged"], meta)
-            else:
-                unknown_fika_mods.append(mod)
 
         if not f_stat:
             f_stat = "Unknown"
@@ -685,11 +686,6 @@ def render_installed_mods(self, mods):
         self.table_mods.setCellWidget(row, 6, actions_widget)
 
     self.update_bulk_actions_bar()
-
-    if unknown_fika_mods:
-        self.fika_sync_thread = FikaSyncThread(unknown_fika_mods, self)
-        self.fika_sync_thread.updated.connect(self.on_fika_updated)
-        self.fika_sync_thread.start()
 
 
 def _on_mod_row_checked(self, mod, checked):
@@ -858,27 +854,6 @@ def open_mod_web(self, mod):
     QDesktopServices.openUrl(QUrl(link))
 
 
-def on_fika_updated(self, mod_name, fika_status):
-    for row in range(self.table_mods.rowCount()):
-        item_name = self.table_mods.item(row, 2)
-        if item_name and item_name.text().lower() == mod_name.lower():
-            fika_widget = self.table_mods.cellWidget(row, 5)
-            if fika_widget:
-                lbl = fika_widget.findChild(QLabel)
-                if lbl:
-                    if "Compatible" in fika_status or fika_status == "Yes":
-                        lbl.setText("Compatible")
-                        lbl.setProperty("pill", "success")
-                    elif "Incompatible" in fika_status or fika_status == "No":
-                        lbl.setText("Issues")
-                        lbl.setProperty("pill", "warn")
-                    else:
-                        lbl.setText("Unknown")
-                        lbl.setProperty("pill", "muted")
-                    lbl.style().unpolish(lbl)
-                    lbl.style().polish(lbl)
-
-
 def _render_installed_detail_html(self, mod, matched, desc_html):
     meta = load_mod_meta(mod.get("staged_path")) or {}
     author = meta.get("author") or "Community"
@@ -908,16 +883,8 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
     else:
         fika_color = WARNING
 
-    img_url = matched.get("image_url", "") if matched else ""
     web_url = self.author_urls.get(mod["name"], "") if author != "Community" else ""
     mod_link = matched.get("link", "") if matched else ""
-
-    image_html = (
-        f"<div style=\"text-align:center; margin-bottom:14px;\">"
-        f"<img src=\"{html.escape(img_url)}\" style=\"max-width:100%; max-height:180px; border-radius:8px; border:1px solid {BORDER};\" />"
-        f"</div>"
-        if img_url else ""
-    )
 
     open_page_html = (
         f"<a href=\"{html.escape(mod_link)}\" style=\"display:inline-block; background-color:rgba(124,140,255,0.10); border:1px solid rgba(124,140,255,0.25); border-radius:6px; padding:6px 12px; color:{ACCENT}; text-decoration:none; font-weight:600; font-size:12px; margin-bottom:14px;\">Open Page</a>"
@@ -931,7 +898,6 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
         <h2 style=\"margin:0 0 6px 0; font-size:17px;\">{html.escape(mod['name'])} <span style=\"color:{ACCENT};\">v{html.escape(ver)}</span></h2>
         <p style=\"color:{TEXT_MUTED}; margin:0 0 10px 0;\">by <span style=\"color:{ACCENT};\">{html.escape(author)}</span> {author_link}</p>
         {open_page_html}
-        {image_html}
         <div style=\"background-color:{BG}; border:1px solid {SURFACE_2}; border-radius:8px; padding:10px; margin:12px 0 12px 0;\">
             <table style=\"width:100%; font-size:12px; color:{TEXT}; border-collapse:collapse;\">
                 <tr><td style=\"color:{TEXT_MUTED}; width:100px;\"><b>Status:</b></td><td><span style=\"color:{status_color}; font-weight:600;\">{status_text}</span></td></tr>
@@ -951,8 +917,10 @@ def _on_full_description_fetched(self, mod_name, full_desc):
     current = getattr(self, "current_selected_installed_mod", None)
     if not current or current.get("name") != mod_name:
         return
+    if not full_desc:
+        return  # the summary stays
     matched = find_best_catalog_match_global(mod_name)
-    self._detail_body = f"<p>{html.escape(full_desc)}</p>" if full_desc else ""
+    self._detail_body = full_desc
     self.installed_detail.setHtml(self._render_installed_detail_html(current, matched, self._detail_body))
 
 
@@ -970,8 +938,6 @@ def show_installed_mod_detail(self, mod):
     self._detail_body = f"<p>{html.escape(text)}</p>" if text else ""
 
     mod_link = matched.get("link", "") if matched else ""
-    if text.endswith("...") and mod_link:
-        self._detail_body += f"<p style=\"color:{TEXT_MUTED}; margin-top:10px;\">Full description available on <a href=\"{html.escape(mod_link)}\" style=\"color:{ACCENT};\">sp-mod.com</a>.</p>"
 
     if not self._installed_detail_popup:
         self._installed_detail_popup = QFrame(self.tab_installed)
@@ -993,7 +959,7 @@ def show_installed_mod_detail(self, mod):
         popup_layout.setContentsMargins(12, 12, 12, 12)
         popup_layout.setSpacing(0)
 
-        self.installed_detail = RemoteImageTextBrowser(self._installed_detail_popup)
+        self.installed_detail = DetailBrowser(self._installed_detail_popup)
         self.installed_detail.setOpenExternalLinks(True)
         self.installed_detail.setStyleSheet(f"background-color: transparent; border: none; color: {TEXT}; padding: 0px;")
         popup_layout.addWidget(self.installed_detail)
@@ -1008,9 +974,8 @@ def show_installed_mod_detail(self, mod):
 
     self.current_selected_installed_mod = mod
 
-    fetcher = ModDetailFetcherThread(mod["name"], parent=self)
-    fetcher.fetched.connect(self._on_full_description_fetched)
-    fetcher.start()
+    if mod_link:
+        self.run_forge(lambda stop: fetch_about(mod_link).get("about"), lambda about: self._on_full_description_fetched(mod["name"], about))
 
     def show_author(_url):
         if self._installed_detail_popup.isVisible() and self.current_selected_installed_mod is mod:
@@ -1364,15 +1329,13 @@ def filter_installed_mods(self, text=None):
 
 
 def toggle_mod(self, mod):
-    """Disable a mod, or enable it once its Forge page has said which dependencies it needs."""
+    """Disable a mod, or enable it once the Forge has said which dependencies it needs."""
     name = mod["name"]
     if name in self.enabling:
         return
-    matched = mod["disabled"] and next(
-        (m for m in self.remote_mods if m["title"].lower() in name.lower() or name.lower() in m["title"].lower()),
-        None,
-    )
-    if not matched or not matched.get("link"):
+    meta = load_mod_meta(mod.get("staged_path")) or {}
+    matched = mod["disabled"] and (catalog_entry(meta.get("link")) or find_best_catalog_match_global(name))
+    if not matched:
         return _toggle_mod(self, mod, [])
     self.enabling.add(name)
 
@@ -1380,7 +1343,7 @@ def toggle_mod(self, mod):
         self.enabling.discard(name)
         _toggle_mod(self, mod, deps or [])
 
-    self.run_forge(lambda stop: fetch_mod_dependencies_sync({"link": matched["link"]}), fetched)
+    self.run_forge(lambda stop: fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}), fetched)
 
 
 def _toggle_mod(self, mod, deps):
@@ -1435,6 +1398,9 @@ def _toggle_mod(self, mod, deps):
         QMessageBox.critical(self, "Error", f"Failed to toggle mod: {e}")
 
 
+AUDIT_BATCH = 50  # mods asked about in one request: keeps the address a sane length
+
+
 def audit_installed_dependencies(self):
     if not hasattr(self, "all_installed_mods") or not self.all_installed_mods:
         if hasattr(self, "toast"):
@@ -1443,71 +1409,83 @@ def audit_installed_dependencies(self):
             QMessageBox.information(self, "Audit Dependencies", "No installed mods found to audit.")
         return
 
-    progress = QProgressDialog(
-        "Auditing dependencies for installed mods...", "Cancel", 0, len(self.all_installed_mods), self
-    )
+    wanted, newest = {}, {}  # {mod: (Forge id, installed version)}, {mod: (Forge id, newest version)}
+    for mod in self.all_installed_mods:
+        if not mod.get("track_updates", True):
+            continue  # pinned: never looked up on the Forge
+        meta = load_mod_meta(mod["staged_path"]) or {}
+        matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+        if matched:
+            mod_id = mod_id_from_link(matched["link"])
+            newest[mod["name"]] = (mod_id, matched["version"])
+            wanted[mod["name"]] = (mod_id, meta.get("version") or matched["version"])
+
+    known, mine = spt_versions(), forge_version(getattr(self, "installed_spt_ver", None))
+    spt = mine if mine in known or not known else known[0]  # which mods are needed is the same whatever the version
+    found, unanswered = {}, []
+    progress = QProgressDialog("Asking the Forge what your mods need...", "Cancel", 0, len(wanted), self)
     progress.setWindowModality(Qt.WindowModal)
     progress.show()
 
-    issues = []
-    failed = []  # pages the Forge refused (rate limit) or that errored: those mods were NOT checked
+    def ask(pairs):
+        """One request for each AUDIT_BATCH pairs, with the window kept alive; the progress dialog blocks clicks on it."""
+        pairs = list(dict.fromkeys(pairs))
+        for i in range(0, len(pairs), AUDIT_BATCH):
+            if progress.wasCanceled():
+                return
+            loop = QEventLoop()
+            batch = pairs[i : i + AUDIT_BATCH]
 
-    for i, mod in enumerate(self.all_installed_mods):
-        if progress.wasCanceled():
-            break
-        progress.setValue(i)
-        progress.setLabelText(f"Auditing ({i + 1}/{len(self.all_installed_mods)}): {mod['name']}...")
-        QApplication.processEvents()
+            def answered(got, batch=batch):
+                found.update(got or {})
+                unanswered.extend(batch if got is None else ())
 
-        if not mod.get("track_updates", True):
-            continue  # pinned: never looked up on the Forge
-        recorded = (load_mod_meta(mod["staged_path"]) or {}).get("link")
-        matched = next((m for m in self.remote_mods if recorded and m["link"] == recorded), None) or next(
-            (
-                m
-                for m in self.remote_mods
-                if m["title"].lower() in mod["name"].lower() or mod["name"].lower() in m["title"].lower()
-            ),
-            None,
-        )
-        if matched:
-            deps, loop = [], QEventLoop()
-
-            def fetch(_stop, mod_info=matched):
-                found = fetch_mod_dependencies_sync(mod_info, errors=failed, tries=4)
-                time.sleep(0.3)  # one page per mod; don't hammer the Forge into rate limiting us
-                return found
-
-            self.run_forge(fetch, lambda found, into=deps: into.extend(found or [])).finished.connect(loop.quit)
+            self.run_forge(lambda stop, b=batch: fetch_dependencies_of(b, spt), answered).finished.connect(loop.quit)
             progress.canceled.connect(loop.quit)
-            loop.exec()  # keeps the window alive; the progress dialog blocks clicks on it meanwhile
-            missing = [d for d in deps if d.get("status") == "MISSING"]
-            disabled = [d for d in deps if d.get("status") == "STAGED_DISABLED"]
-            if missing or disabled:
-                issues.append({"mod_name": mod["name"], "mod_info": matched, "missing": missing, "disabled": disabled})
+            loop.exec()
+            progress.setValue(min(len(wanted), progress.value() + len(batch)))
 
-    progress.setValue(len(self.all_installed_mods))
+    if spt:
+        ask(wanted.values())
+    if spt and not unanswered:
+        ask(newest[n] for n in wanted if wanted[n] not in found and newest[n] != wanted[n])  # installed from elsewhere
+    canceled = progress.wasCanceled()
+    progress.setValue(len(wanted))
+    progress.close()
 
-    if failed and not issues:
+    issues, failed = [], []  # failed: the Forge didn't answer, or has no such release; those mods were NOT checked
+    for name in wanted:
+        deps = found.get(wanted[name], found.get(newest[name]))
+        if deps is None:
+            failed.append(name)
+            continue
+        missing = [d for d in deps if d["status"] == "MISSING"]
+        disabled = [d for d in deps if d["status"] == "STAGED_DISABLED"]
+        if missing or disabled:
+            issues.append({"mod_name": name, "missing": missing, "disabled": disabled})
+    if canceled and not issues:
+        return
+
+    if failed and not issues and (unanswered or not spt):
         QMessageBox.warning(
             self,
             "Audit Incomplete",
-            f"The Forge didn't answer for {len(failed)} mod page(s), probably because it is busy, so those mods were "
+            f"The Forge didn't answer for {len(failed)} mod(s), probably because it is busy, so those mods were "
             "not checked. Wait a minute and run the audit again.",
         )
         return
     self.dep_issues = issues_by_mod(issues, ignored_deps())
     self.load_installed_mods()  # draws a "Needs N" pill beside each mod with a problem
     needing = [n for n, e in self.dep_issues.items() if active_count(e)]
+    note = f" ({len(failed)} mod(s) could not be checked)" if failed else ""
     if not needing:
         if hasattr(self, "toast"):
-            self.toast.success("All dependencies satisfied!")
+            self.toast.success(f"All dependencies satisfied!{note}")
         else:
             QMessageBox.information(
                 self, "Audit Complete", "All installed mods have their required dependencies installed and enabled!"
             )
         return
-    note = f" ({len(failed)} mod page(s) could not be checked)" if failed else ""
     self.toast.info(f"{len(needing)} mod(s) need dependencies. Click the orange pill beside each one.{note}")
 
 
