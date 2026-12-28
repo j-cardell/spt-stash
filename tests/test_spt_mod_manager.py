@@ -259,8 +259,12 @@ class TestSPTModManagerCore(unittest.TestCase):
         """Test MainWindow and toast manager initialization in headless Qt."""
         from PySide6.QtWidgets import QApplication
 
+        from spt_stash.catalog import http
         from spt_stash.ui.main_window import SPTModManagerWindow
         self._app = QApplication.instance() or QApplication([])  # keep a reference so Qt does not tear it down
+        offline = mock.patch.object(http.urllib.request, "urlopen", side_effect=OSError("offline"))  # it asks the Forge as it starts
+        offline.start()
+        self.addCleanup(offline.stop)
         win = SPTModManagerWindow()
         self.assertEqual(win.tabs.count(), 5)
         self.assertEqual(len(win.nav_buttons), 5)
@@ -589,6 +593,34 @@ class TestSPTModManagerCore(unittest.TestCase):
             http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
             http.urlopen_with_certs("https://sp-mod.com/mod/download/1/x/1.0.0")
         self.assertEqual([h for h in sent], [{"User-agent": f"SPT-Stash/{version.__version__}"}] * 2)
+
+    def test_a_long_pause_the_forge_asks_for_is_kept(self):
+        import io
+        import urllib.error
+
+        from spt_stash.catalog import http
+
+        sent, now = [], [1000.0]
+
+        def refuse(req, **kw):
+            sent.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many", {"Retry-After": "3588"}, io.BytesIO(b""))
+
+        self.addCleanup(setattr, http, "_quiet_until", 0.0)
+        with mock.patch.object(http.urllib.request, "urlopen", refuse), mock.patch.object(http.time, "time", lambda: now[0]), \
+                mock.patch.object(http.time, "sleep", side_effect=AssertionError("must not wait it out")):
+            for _ in range(3):
+                with self.assertRaises(http.ForgeBusy) as got:
+                    http.urlopen_retry("https://sp-mod.com/api/v0/mods?page=1")
+            self.assertEqual(str(got.exception), "The Forge asked us to wait about 60 minutes.")
+            self.assertEqual(len(sent), 1)  # asked once, then left alone
+            with self.assertRaises(urllib.error.HTTPError):
+                http.urlopen_with_certs("https://github.com/x")  # others are not affected
+            self.assertEqual(len(sent), 2)
+            now[0] += 3600
+            with self.assertRaises(http.ForgeBusy):
+                http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
+            self.assertEqual(len(sent), 3)  # the pause is over: it asks again
 
     def test_urlopen_retry_backs_off_on_429(self):
         import io

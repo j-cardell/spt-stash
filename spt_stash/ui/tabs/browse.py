@@ -346,8 +346,9 @@ def fetch_remote_mods(self, force_refresh=False):
         if self.first_load and not self.scope_ids:
             self.scope_ids = None  # the badge rule can still pick out some of what is saved
             self.filter_remote_mods()
-        what = "What was saved before is still listed." if self.remote_mods else "There is nothing saved to show yet."
-        _show_load(self, "Couldn't load this list from the Forge", f"{what} Refresh tries again. ({html.escape(err)})")
+        what = "You're seeing the list saved earlier." if self.remote_mods else "There is no saved list to show yet."
+        advice = err if err.startswith("The Forge asked") else f"Check your connection, then press Refresh. ({err})"
+        _show_load(self, "Couldn't refresh the mod list", f"{what} {html.escape(advice)}")
 
     thread.fetched.connect(current(loaded))
     thread.page.connect(current(lambda mods, ids, total: _on_catalog_page(self, mods, ids, total)))

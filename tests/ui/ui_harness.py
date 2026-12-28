@@ -2989,7 +2989,7 @@ w.resize(1180, 760)
 go(0)
 
 # ================================================================================================
-section("22. Issue #36: a slow Forge that refuses images never freezes the window")
+section("22. Issue #36: a slow Forge never freezes the window")
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QTimer, Slot  # noqa: E402
 from PySide6.QtGui import QWheelEvent  # noqa: E402
@@ -3520,7 +3520,7 @@ GATE["down"] = True
 pick_spt("")
 check("#41 switching back is instant", len(titles41()) == 6, titles41())
 settled()
-check("#41 with the Forge down the saved list stays, and it says why", len(titles41()) == 6 and "Couldn't load this list" in w.lbl_load.text() and "still listed" in w.lbl_load.text(), w.lbl_load.text())
+check("#41 with the Forge down the saved list stays, and it says why", len(titles41()) == 6 and "Couldn't refresh the mod list" in w.lbl_load.text() and "saved earlier" in w.lbl_load.text(), w.lbl_load.text())
 pick_spt("4.0.13")
 check("#41 a version loaded before needs no connection", len(titles41()) == 5, titles41())
 settled()

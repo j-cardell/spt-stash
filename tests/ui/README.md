@@ -24,7 +24,7 @@ prints the last few dialogs shown, which is usually enough to see why.
 
 **README screenshots:** `tests/ui/readme_shots.sh` retakes the Installed, Presets, Browse, Install and Performance shots in `docs/screenshots/` from made-up mods and presets, so no one's own mod list ends up in the repo. The container has no GPU or MangoHud, so the Performance shot's GPU line and tools check are stand-ins; its CPU line is whatever the machine reports. `forge_versions.png` is a capture of a Forge page and is not made by the script.
 
-**Freezes (section 22):** the Forge is replaced by one that takes 0.4s per request and refuses images, and `Stall` measures the longest time the UI thread went without handling events while the window is clicked, scrolled and used to install.
+**Freezes (section 22):** the Forge is replaced by one that takes 0.4s per request, and `Stall` measures the longest time the UI thread went without handling events while the window is clicked, scrolled and used to install.
 
 It is not part of `run_tests.py`: that one stays fast and needs no container.
 

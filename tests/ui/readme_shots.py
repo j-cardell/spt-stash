@@ -74,9 +74,10 @@ for i, (title, folder, author, ver, cat, newer) in enumerate(MODS):
     catalog.append({"title": title, "link": link(i, title), "download_url": "", "creator": author, "version": newer or ver,
                     "spt_version": "SPT 4.1.6", "image_url": "", "downloads": 1000 + i, "endorsements": i, "category": cat,
                     "description": "", "date": ""})
-# Browse: real Forge mods (public listing data, no images offline). The first is badged for 4.1.5 but the Forge lists an
+# Browse: real Forge mods (public listing data, no images offline). The second is badged for 4.1.5 but the Forge lists an
 # older release that fits 4.1.6, which the card says.
 BROWSE = [
+    ("Questing Bots", "DanW", "1.2.0", "SPT 4.1.7", 458291, 56, "Bots", "<p>You're no longer the only PMC running around placing markers and collecting quest items. The bots have transcended and are coming for you...</p>"),
     ("Headshot Damage Redirection", "AntiGravPilot", "1.9.0", "SPT 4.1.5", 5300, 22, "Gameplay", "Survive headshots by redirecting damage to other body parts. Fully configurable split ratios, thresholds, and RNG options."),
     ("L115", "_niceguy", "0.0.3", "SPT 4.1.6", 424, 7, "Weapons", "L115 AWM addon"),
     ("Manimal's Mask Maintenance", "Manimal1920", "1.0.0", "SPT 4.1.6", 371, 12, "Quality of Life", "Keep your masks and visors in shape."),
@@ -93,6 +94,11 @@ for j, (title, author, ver, spt, dl, en, cat, desc) in enumerate(BROWSE):
     catalog.insert(j, {"title": title, "link": f"https://sp-mod.com/mod/{mid}/{title.lower().replace(' ', '-')}", "download_url": "",
                        "creator": author, "version": ver, "spt_version": spt, "image_url": "", "downloads": dl, "endorsements": en,
                        "category": cat, "description": desc, "date": ""})
+catalog[0].update(  # the page that is open in the shot, with the start of its author's description
+    fika_status="Compatible", source_code="https://github.com/dwesterwick/SPTQuestingBots", about="""<h4>Questing System</h4>
+<p>Instead of simply patrolling their spawn areas, bots will now move around the map to perform randomly-selected quest objectives. By default this system is only active for PMC's and player Scavs, but it can be enabled for normal Scavs and bosses if you want an extra challenge.</p>
+<p>After spawning (regardless of when this occurs during the raid), bots will immediately begin questing, and there are only a few conditions that will cause them to stop questing:</p>
+<ul><li>They got stuck too many times</li><li>Their health is too low and they're unable to heal</li><li>They're over-encumbered</li><li>They're trying to extract (using SAIN)</li></ul>""")
 BROWSE_IDS |= {100 + i for i in range(len(MODS))}
 json.dump(catalog, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
 json.dump({"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script": str(SPT / "SPT_Runtime/SPT.Server.Linux"),
@@ -167,7 +173,8 @@ pump(0.8)
 snap("presets.png")
 from spt_stash.ui.tabs import browse as browse_tab  # noqa: E402
 
-browse_tab.last_releases = lambda mod_id, ver: [{"version": "1.8.0", "link": "https://sp-mod.com/mod/download/300/headshot-damage-redirection/1.8.0"}]
+browse_tab.last_releases = lambda mod_id, ver: None if mod_id != 301 else [{"version": "1.8.0", "link": "https://sp-mod.com/mod/download/301/headshot-damage-redirection/1.8.0"}]
+browse_tab.fetch_mod_dependencies_sync = lambda mod: [{"title": t, "link": "", "status": "ENABLED", "path": None, "installed": True} for t in ("BigBrain", "Waypoints - Expanded Navmesh")]
 w.remote_mods = json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))
 w.forge_ids = BROWSE_IDS  # what the Forge says fits 4.1.6
 w.nav_buttons[2].click()
