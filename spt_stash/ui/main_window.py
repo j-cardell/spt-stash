@@ -203,7 +203,7 @@ class SPTModManagerWindow(QMainWindow):
 
         status_row = QHBoxLayout()
         status_row.setSpacing(6)
-        self.server_dot = QLabel("\u25cf")  # plain geometric dot, coloured by the stylesheet: no emoji font needed
+        self.server_dot = QLabel("\u25cf")  # plain geometric dot, colored by the stylesheet: no emoji font needed
         self.server_dot.setStyleSheet(f"color: {DANGER}; font-size: 13px; background: transparent;")
         status_row.addWidget(self.server_dot)
         self.server_status_lbl = QLabel("Server: Stopped")
@@ -738,7 +738,7 @@ class SPTModManagerWindow(QMainWindow):
         rss_thread = getattr(self, "rss_thread", None)
         if rss_thread and rss_thread.isRunning():
             rss_thread.requestInterruption()  # it checks between pages; never terminate() a thread running Python
-            rss_thread.wait(8000)
+            rss_thread.wait(9000)  # its requests time out in 8s
         fika_thread = getattr(self, "fika_sync_thread", None)
         if fika_thread and fika_thread.isRunning():
             fika_thread.requestInterruption()  # it checks between mods and its requests time out in 3s

@@ -3,236 +3,218 @@
 
 import html
 import json
+import os
 import re
 import time
+import urllib.parse
 
 from PySide6.QtCore import QThread, Signal
 
 from .. import paths
-from ..version import is_version_newer
-from .forgecompat import mod_id_from_link
-from .http import urlopen_retry, urlopen_with_certs
+from ..staging.metadata import load_mod_meta
+from ..version import spt_badge, spt_versions_matching, version_key
+from .forgecompat import API, iter_pages, mod_id_from_link
+from .http import urlopen_with_certs
+from .matching import _names, _targets, find_exact_catalog_match
 
-LISTING_URL = "https://sp-mod.com/mods?perPage=50&page={page}"
-PAGE_DELAY = 0.4  # seconds between pages of a full fetch, so a big catalog doesn't trip sp-mod.com's rate limit
-SYNC_SAFETY_PAGES = 300  # runaway guard only; the sync normally stops after a page or two
+LIST_URL = f"{API}/mods?per_page=50&sort=-updated_at&include=versions,category"  # 50 is the most the Forge sends
+PAGE_DELAY = 0.4  # seconds between pages, to stay well under the Forge's 300 requests a minute
 FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
+VERSIONS_TTL = 24 * 3600
+MAX_SEARCHES = 20  # names looked up on the Forge per run; the rest have their turn the next time
+ALL = "all"  # the scope that holds every SPT version
 
 
-def parse_listing(raw_html):
-    """Catalog entries from one sp-mod.com /mods page, newest-first as the site lists them."""
-    entries, seen = [], set()
-    for b in raw_html.split('href="https://sp-mod.com/mod/')[1:]:
-        m_link = re.search(r"^(\d+/[a-zA-Z0-9\-_]+)", b)
-        if not m_link or m_link.group(1) in seen:
-            continue
-        seen.add(m_link.group(1))
-        full_link = f"https://sp-mod.com/mod/{m_link.group(1)}"
-
-        m_title = re.search(r'<span class="group-hover:underline">\s*(.*?)\s*</span>', b, re.DOTALL)
-        title = (
-            html.unescape(m_title.group(1).strip())
-            if m_title
-            else m_link.group(1).split("/")[-1].replace("-", " ").title()
-        )
-        m_ver = re.search(r'<span class="text-nowrap font-light text-gray-400">\s*(.*?)\s*</span>', b, re.DOTALL)
-        ver = m_ver.group(1).strip() if m_ver else ""
-        m_creator = re.search(r"Created by\s+([^<\n]+)", b)
-        creator = m_creator.group(1).strip() if m_creator else "Community"
-        m_spt = re.search(r"badge-version[^>]*>\s*(SPT[^<\n]+)\s*</p>", b)
-        spt_ver = m_spt.group(1).strip() if m_spt else ""
-        m_desc = re.search(r'<p class="@lg:block hidden text-gray-300">\s*(.*?)\s*</p>', b, re.DOTALL)
-        desc = html.unescape(m_desc.group(1).strip()) if m_desc else ""
-        m_img = re.search(r"<img[^>]+src=[\"'](https://files\.sp-mod\.com/mods/[^\"']+)[\"']", b)
-        img_url = m_img.group(1) if m_img else ""
-        img_html = (
-            f"<div style='margin-bottom:12px;'><img src='{img_url}' style='max-width:240px; border-radius:8px;'/></div>"
-            if img_url
-            else ""
-        )
-        m_dl = re.search(r"title=[\"']([0-9,]+)\s+Downloads[\"']", b, re.I)
-        m_end = re.search(r"title=[\"']([0-9,]+)\s+Endorsements[\"']", b, re.I)
-        dl_url = f"https://sp-mod.com/mod/download/{m_link.group(1)}" + (f"/{ver}" if ver else "")
-
-        entries.append(
-            {
-                "title": title,
-                "link": full_link,
-                "download_url": dl_url,
-                "creator": creator,
-                "version": ver,
-                "spt_version": spt_ver,
-                "image_url": img_url,
-                "downloads": int(m_dl.group(1).replace(",", "")) if m_dl else 0,
-                "endorsements": int(m_end.group(1).replace(",", "")) if m_end else 0,
-                "category": "Other",
-                "description": (
-                    f"{img_html}<h2>{title} <span style='font-size:14px; color:#89b4fa;'>v{ver}</span></h2>"
-                    f"<p><b>Created by:</b> {creator} | <b>Target:</b> {spt_ver}</p><hr/><p>{desc}</p>"
-                    f"<p><a href='{full_link}'>Click here to open mod download page on sp-mod.com</a></p>"
-                ),
-                "date": "",
-            }
-        )
-    return entries
+def _read_json(path, default):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, type(default)) else default
+    except (OSError, ValueError):
+        return default
 
 
-def _mod_key(link):
-    """What makes two catalog entries the same mod: the Forge's mod id (the slug after it changes when a mod is renamed)."""
-    return mod_id_from_link(link) or link
+def _write_json(path, data):
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def dedupe_catalog(mods):
-    """One entry per mod id. A rename leaves the old entry beside the new one in a catalog keyed by link; keep the one
-    with the newest version, and the earlier one in the list on a tie (new entries are put first)."""
-    best = {}
-    for i, m in enumerate(mods):
-        k = _mod_key(m["link"])
-        if k not in best or is_version_newer(m.get("version", ""), mods[best[k]].get("version", "")):
-            best[k] = i
-    keep = set(best.values())
-    return [m for i, m in enumerate(mods) if i in keep]
+def _scopes_file():
+    return paths.CATALOG_CACHE_FILE.with_name("catalog_scopes.json")
+
+
+def _versions_file():
+    return paths.CATALOG_CACHE_FILE.with_name("spt_versions.json")
+
+
+def spt_versions():
+    """The SPT versions the Forge knows, newest first, as last saved ([] = never asked)."""
+    return _read_json(_versions_file(), [])
+
+
+def scope_ids(scope):
+    """The mod ids the Forge lists for an SPT version (or ALL), or None when that list was never fully loaded."""
+    saved = _read_json(_scopes_file(), {}).get(scope)
+    return set(saved["ids"]) if saved and paths.CATALOG_CACHE_FILE.exists() else None
+
+
+def api_entry(mod, known):
+    """A catalog entry from one mod of the API, or None when it has no release or no usable link."""
+    link, releases = str(mod.get("detail_url") or ""), mod.get("versions") or []
+    if not releases or not link.startswith("https://sp-mod.com/mod/") or mod_id_from_link(link) is None:
+        return None
+    newest = releases[0]
+    fits = spt_versions_matching(newest.get("spt_version_constraint"), known)
+    download = str(newest.get("link") or "")
+    return {
+        "title": str(mod.get("name") or "").strip(),
+        "link": link,
+        "download_url": download if download.startswith("https://sp-mod.com/") else "",  # handed to the downloader
+        "creator": (mod.get("owner") or {}).get("name") or "Community",
+        "version": str(newest.get("version") or "").strip(),
+        "spt_version": spt_badge(fits),
+        "spt_versions": fits,
+        "image_url": mod.get("thumbnail") or "",
+        "downloads": mod.get("downloads") or 0,
+        "favorites": mod.get("favourites_count") or 0,
+        "endorsements": mod.get("endorsements_count") or 0,
+        "category": (mod.get("category") or {}).get("title") or "Other",
+        "description": f"<p>{html.escape(str(mod.get('teaser') or ''))}</p>",
+        "date": mod.get("published_at") or "",
+        "updated": mod.get("updated_at") or "",
+    }
 
 
 def merge_catalog(cache, fresh):
-    """Merge fresh listing entries into the cache: new mods go first, changed ones (version, SPT, or a renamed page)
-    replace in place.
-
-    Returns (merged_list, number_new, number_changed).
-    """
-    index = {_mod_key(m["link"]): i for i, m in enumerate(cache)}
-    merged, new, changed = list(cache), [], 0
-    for entry in fresh:
-        i = index.get(_mod_key(entry["link"]))
-        if i is None:
-            new.append(entry)
-        elif any(merged[i].get(f) != entry.get(f) for f in ("version", "spt_version", "link", "title")):
-            merged[i] = entry
-            changed += 1
-    return new + merged, len(new), changed
+    """One entry per mod id (the slug in the link changes when a mod is renamed), `fresh` ones winning, highest id first."""
+    by_id = {}
+    for m in (*fresh, *cache):
+        by_id.setdefault(mod_id_from_link(m["link"]) or 0, m)
+    return [by_id[i] for i in sorted(by_id, reverse=True)]
 
 
-class RSSFetcherThread(QThread):
-    """Load the sp-mod.com catalog: cache first, then a cheap incremental sync; a full fetch only when needed."""
+class CatalogThread(QThread):
+    """Load the Forge's mods for one SPT version (`scope`; ALL for every one, None for the newest the Forge knows).
 
-    fetched = Signal(list)
-    progress = Signal(str)
+    The saved catalog is shown first. A version loaded before only asks for what was updated since; one that was not is
+    loaded page by page, and saved only once it is complete. The installed mods are looked up too, whatever the version."""
+
+    fetched = Signal(list)  # the whole catalog: from the cache, then once more if the Forge had something new
+    page = Signal(list, object, int)  # while a list loads: the catalog so far, the ids of this version so far, how many there are
+    waiting = Signal(int)  # the Forge asked for a pause of this many seconds
     error = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, scope=None, parent=None):
         super().__init__(parent)
+        self.scope = scope
         self.force_refresh = False
+        self.show_cache = True
+        self.after = None  # an earlier load that was told to stop: two must not write the files at once
 
-    def _page(self, url):
-        # Short timeout and a stop hook: closing the window asks this thread to finish (requestInterruption) and
+    def _pages(self, url, delay=PAGE_DELAY):
+        # A stop hook and a short timeout: closing the window asks this thread to finish (requestInterruption) and
         # waits for it. terminate() on a thread that is mid-Python can deadlock the whole process.
-        return urlopen_retry(url, timeout=5, stop=self.isInterruptionRequested).read().decode("utf-8")
+        return iter_pages(url, self.isInterruptionRequested, timeout=8, delay=delay, on_wait=lambda s: self.waiting.emit(int(s)))
 
-    def _full_fetch(self):
-        """Every page, with a pause between them. Returns the list, or None if it could not finish."""
-        mods, seen = [], set()
-        for page in range(1, 400):  # safety cap only; the loop ends on the first short/empty page
-            if self.isInterruptionRequested():
-                return None
-            try:
-                entries = parse_listing(self._page(LISTING_URL.format(page=page)))
-            except Exception as e:
-                self.error.emit(f"Catalog fetch failed on page {page}: {e}")
-                return None
-            if not entries:
-                return mods
-            mods += [e for e in entries if e["link"] not in seen]
-            seen.update(e["link"] for e in entries)
-            self.progress.emit(f"Updating online catalog... ({len(mods)} mods found)")
-            if len(entries) < 50:
-                return mods
-            time.sleep(PAGE_DELAY)
-        return mods
+    def _known_versions(self):
+        saved, f = spt_versions(), _versions_file()
+        if saved and 0 <= time.time() - f.stat().st_mtime < VERSIONS_TTL:
+            return saved
+        found = [v for items, _ in self._pages(f"{API}/spt/versions?per_page=50") for v in items]
+        names = {v["version"] for v in found if v.get("mod_count") and re.fullmatch(r"\d+\.\d+\.\d+", str(v.get("version")))}
+        if not names:
+            raise ValueError("the Forge sent no SPT versions")
+        saved = sorted(names, key=version_key, reverse=True)
+        _write_json(f, saved)
+        return saved
 
-    def _sync(self, cache):
-        """Bring a cached catalog up to date. Returns (merged, changed), or None -> do a full fetch.
+    def _look_up_installed(self, catalog, have, searched):
+        """Entries for the installed mods that `have` does not cover: by Forge id, or by name for one added by hand.
 
-        New mods: walk the newest-first listing until a page contains a mod we already have, so a few days
-        stale costs ~2 requests and weeks stale costs a few more, never more than a full fetch. Version bumps:
-        walk ?order=updated until two clean pages in a row (a page of description-only edits can precede a bump).
-        Returns None only if the site's ordering looks wrong, so we never silently miss mods.
-        """
-        known = {_mod_key(m["link"]) for m in cache}
-        merged, changed_any = list(cache), False
-        for page in range(1, SYNC_SAFETY_PAGES + 1):
-            if self.isInterruptionRequested():
-                return merged, changed_any
-            entries = parse_listing(self._page(LISTING_URL.format(page=page)))
-            if not entries:
-                break  # ran off the end of the catalog
-            ids = [int(re.search(r"/mod/(\d+)/", e["link"]).group(1)) for e in entries]
-            if ids != sorted(ids, reverse=True):
-                return None
-            merged, n_new, n_changed = merge_catalog(merged, entries)
-            changed_any |= bool(n_new or n_changed)
-            if any(_mod_key(e["link"]) in known for e in entries):
-                break  # reached mods we already have; everything older is cached
-            time.sleep(PAGE_DELAY)
-        clean = 0
-        for page in range(1, SYNC_SAFETY_PAGES + 1):
-            if self.isInterruptionRequested():
-                return merged, changed_any
-            time.sleep(PAGE_DELAY)
-            entries = parse_listing(self._page(LISTING_URL.format(page=page) + "&order=updated"))
-            if not entries:
+        `searched` remembers the names the Forge had nothing for, so they are not asked again on every start."""
+        ids, names = set(), []
+        for folder in (paths.STAGED_CLIENT, paths.STAGED_SERVER):
+            for item in folder.iterdir() if folder.is_dir() else ():
+                if item.name.startswith("."):
+                    continue
+                meta = load_mod_meta(item) or {}
+                if meta.get("check_updates") is False or meta.get("bundled_in"):  # pinned, or updates with its bundle
+                    continue
+                mod_id = mod_id_from_link(meta.get("link"))
+                if mod_id:
+                    ids.add(mod_id)
+                else:
+                    names.append(item.name)
+        found, titles = [], {t for title, slug, *_ in _names(catalog) for t in (title, slug)}
+        ids = sorted(ids - have)
+        for i in range(0, len(ids), 50):
+            url = f"{LIST_URL}&filter[id]={','.join(map(str, ids[i:i + 50]))}"
+            found += [m for items, _ in self._pages(url) for m in items]
+        asked = 0
+        for name in names:
+            if asked == MAX_SEARCHES:
                 break
-            merged, n_new, n_changed = merge_catalog(merged, entries)
-            changed_any |= bool(n_new or n_changed)
-            clean = 0 if (n_new or n_changed) else clean + 1
-            if clean == 2:
-                break
-        return merged, changed_any
-
-    def _full_refresh_due(self):
-        stamp = paths.CATALOG_CACHE_FILE.with_suffix(".full")
-        return not stamp.exists() or time.time() - stamp.stat().st_mtime > FULL_REFRESH_DAYS * 86400
+            if time.time() - searched.get(name, 0) < FULL_REFRESH_DAYS * 86400 or titles & set(_targets(name)):
+                continue
+            words = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"^[A-Za-z0-9]+[.\-_]|\.dll$", "", name))
+            time.sleep(PAGE_DELAY)
+            items, _ = next(self._pages(f"{LIST_URL.replace('per_page=50', 'per_page=10')}&query={urllib.parse.quote(words)}"))
+            asked += 1
+            searched[name] = time.time()
+            hit = find_exact_catalog_match(name, [{"title": str(m.get("name")), "link": str(m.get("detail_url")), "mod": m} for m in items])
+            if hit:
+                found.append(hit["mod"])
+        return found
 
     def run(self):
         try:
-            cache = None
-            if not self.force_refresh and paths.CATALOG_CACHE_FILE.exists():
-                with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
-                    cache = json.load(f)
-                if cache and len(dedupe_catalog(cache)) != len(cache):  # a catalog saved before renames were told apart
-                    cache = dedupe_catalog(cache)
-                    self._save(cache)
-
-            if cache:
-                self.progress.emit("Catalog loaded from cache, checking for new mods...")
-                self.fetched.emit(cache)  # show the cached list immediately
-                try:
-                    result = self._sync(cache)
-                except Exception:
-                    result = None
-                if self.isInterruptionRequested():
-                    return
-                if result is not None:
-                    merged, changed = result
-                    if changed:
-                        self._save(merged)
-                        self.fetched.emit(merged)
-                    if not self._full_refresh_due():
-                        return
-                    self.progress.emit("Refreshing the full catalog in the background...")
-                else:
-                    self.progress.emit("Catalog changed too much since last time, doing a full refresh...")
-
-            mods = self._full_fetch()
-            if mods:  # never cache a truncated catalog
-                self._save(mods)
-                paths.CATALOG_CACHE_FILE.with_suffix(".full").touch()
-                self.fetched.emit(mods)
+            if self.after:
+                self.after.wait()
+            cache = [m for m in _read_json(paths.CATALOG_CACHE_FILE, []) if m.get("link")]
+            if cache and self.show_cache:
+                self.fetched.emit(merge_catalog(cache, []))  # show the saved list immediately
+            self._load(cache)
+        except InterruptedError:
+            pass
         except Exception as e:
-            self.error.emit(str(e))
+            if not self.isInterruptionRequested():
+                self.error.emit(str(e))
 
-    def _save(self, mods):
-        with open(paths.CATALOG_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(mods, f, indent=2)
+    def _load(self, cache):
+        known = self._known_versions()
+        self.scope = self.scope or known[0]
+        scopes = _read_json(_scopes_file(), {}) if cache else {}
+        saved = scopes.get(self.scope) or {}
+        full = self.force_refresh or not saved or time.time() - saved["full"] > FULL_REFRESH_DAYS * 86400
+        ids, newest, fresh = set() if full else set(saved["ids"]), "", []
+        url = LIST_URL if self.scope == ALL else f"{LIST_URL}&filter[spt_version]={self.scope}"
+        for items, total in self._pages(url):
+            entries = [e for e in (api_entry(m, known) for m in items) if e]
+            fresh += entries
+            ids |= {mod_id_from_link(e["link"]) for e in entries}
+            newest = max([newest, *(m.get("updated_at") or "" for m in items)])
+            if full:
+                self.page.emit(merge_catalog(cache, fresh), set(ids), total or 0)
+            elif not items or (items[-1].get("updated_at") or "") < saved["newest"]:
+                break  # the rest was not updated since the last time
+        if not ids:
+            raise ValueError("the Forge sent an empty list")  # a hiccup: never saved as the answer
+        searched = scopes.setdefault("searched", {})
+        merged = merge_catalog(cache, fresh)
+        try:
+            extra = self._look_up_installed(merged, ids, searched)
+        except InterruptedError:
+            raise
+        except Exception:  # the list itself is complete: keep it, and ask about these the next time
+            extra = []
+        merged = merge_catalog(merged, [e for e in (api_entry(m, known) for m in extra) if e])
+        if self.isInterruptionRequested():
+            return
+        scopes[self.scope] = {"ids": sorted(ids), "newest": newest or saved.get("newest", ""), "full": time.time() if full else saved["full"]}
+        if merged != cache:
+            _write_json(paths.CATALOG_CACHE_FILE, merged)
+        _write_json(_scopes_file(), scopes)
+        self.fetched.emit(merged)
 
 
 class ForgeQueryThread(QThread):

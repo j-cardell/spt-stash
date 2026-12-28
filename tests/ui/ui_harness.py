@@ -133,7 +133,6 @@ for d in (HOME / ".config/spt-mod-manager", HOME / ".cache/spt-mod-manager"):
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
 json.dump(CATALOG, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
-(HOME / ".cache/spt-mod-manager/catalog.full").touch()  # no 14-day background refresh during the run
 CFG = {"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script": str(SPT / "SPT_Runtime/SPT.Server.Linux"),
        "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_cpu_pinning": False}
 json.dump(CFG, open(HOME / ".config/spt-mod-manager/config.json", "w"))
@@ -149,6 +148,11 @@ def pump(sec=0.3):
     while time.time() < end:
         app.processEvents()
         time.sleep(0.01)
+
+
+def pick_spt(version):
+    """Choose an entry of Browse's SPT version dropdown: "" is yours, "all" every version."""
+    w.combo_version.setCurrentIndex(w.combo_version.findData(version))
 
 
 def wait_for(cond, timeout=60, step=0.1):
@@ -315,10 +319,10 @@ QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: _asked.append(a) or (
 w.btn_choose_archive.click()
 pump(0.4)
 check("Choose file... opens the file chooser and loads the pick", len(_asked) == 1 and "SAIN" in w.lbl_install_file.text() and w.btn_install_archive.isEnabled(), (len(_asked), w.lbl_install_file.text()))
-QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: ("", ""))  # cancelling changes nothing
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: ("", ""))  # canceling changes nothing
 w.btn_choose_archive.click()
 pump(0.2)
-check("cancelling the chooser keeps the current pick", "SAIN" in w.lbl_install_file.text(), w.lbl_install_file.text())
+check("canceling the chooser keeps the current pick", "SAIN" in w.lbl_install_file.text(), w.lbl_install_file.text())
 pump(0.3)
 check("install card shows the file", w.install_file_card.isVisible() and "SAIN" in w.lbl_install_file.text())
 check("'check for updates' box ticked by default", w.chk_track_updates.isChecked())
@@ -581,15 +585,15 @@ check("'Check Updates' no longer opens a dialog", len(DIALOGS) == n_dialogs, DIA
 # ================================================================================================
 section("10. Browse tab (catalog loaded from the cache)")
 go(2)
-w.chk_installed_version.setChecked(False)
+pick_spt("all")
 ok = wait_for(lambda: w.list_remote.count() > 80, 30)
 all_n = w.list_remote.count()
 check("catalog list populated", ok, all_n)
-w.chk_installed_version.setChecked(True)
+pick_spt("")
 pump(0.5)
 w.set_installed_spt_ver("SPT 4.1.6")
-w.chk_installed_version.setChecked(False)
-w.chk_installed_version.setChecked(True)
+pick_spt("all")
+pick_spt("")
 pump(0.5)
 shown = [w.list_remote.item(i).data(Qt.UserRole)["title"] for i in range(w.list_remote.count())]
 check("the filter keeps a mod listed for 4.1.6 on a 4.1.6 install, and drops a 5.0.0-only and a 4.1.5-only one", "Fits Fine Mod" in shown and "Five Only Mod" not in shown and "Old Only Mod" not in shown, shown[:5])
@@ -600,7 +604,7 @@ check("a 4.1.3 install still lists a mod badged 4.1.6 (not exact string equality
 w.set_installed_spt_ver("SPT 4.1.6")
 pump(0.5)
 check("'filter for installed SPT version' narrows the list", 0 < w.list_remote.count() < all_n, (w.list_remote.count(), all_n))
-w.chk_installed_version.setChecked(False)
+pick_spt("all")
 pump(0.5)
 w.browse_search.setText("tactical selector")
 pump(0.6)
@@ -1373,15 +1377,15 @@ w.open_settings_dialog()
 pump(0.5)
 w.refresh_update_badges = _orig_refresh
 check("Settings applied: the installed tab is not refreshed twice (the reload does it)", w.all_installed_mods and not _refreshes, (len(w.all_installed_mods), _refreshes))
-check("Settings applied: the installed version and the Browse label follow the game folder", w.installed_spt_ver == "SPT 4.1.6" and w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)" and "compatible with your SPT version" in w.chk_installed_version.toolTip(), (w.installed_spt_ver, w.chk_installed_version.text()))
+check("Settings applied: the installed version and the Browse label follow the game folder", w.installed_spt_ver == "SPT 4.1.6" and w.combo_version.itemText(0) == "My SPT (4.1.6)", (w.installed_spt_ver, w.combo_version.itemText(0)))
 core_dll.write_bytes(b"5.0.0-RELEASE+abcdef1.2027\x00")
 w.open_settings_dialog()
 pump(0.5)
-check("after the user moves to a v5 install it reads 5.0.0 everywhere", w.installed_spt_ver == "SPT 5.0.0" and w.chk_installed_version.text() == "Filter for Installed (SPT 5.0.0)", (w.installed_spt_ver, w.chk_installed_version.text()))
+check("after the user moves to a v5 install it reads 5.0.0 everywhere", w.installed_spt_ver == "SPT 5.0.0" and w.combo_version.itemText(0) == "My SPT (5.0.0)", (w.installed_spt_ver, w.combo_version.itemText(0)))
 core_dll.write_bytes(b"nothing useful 10.0.14.42308\x00")
 w.open_settings_dialog()
 pump(0.5)
-check("an unreadable version is unknown (None), not a made-up default", w.installed_spt_ver is None and w.chk_installed_version.text() == "Filter for Installed", (w.installed_spt_ver, w.chk_installed_version.text()))
+check("an unreadable version is unknown (None), not a made-up default", w.installed_spt_ver is None and w.combo_version.itemText(0) == "Your SPT version is unknown", (w.installed_spt_ver, w.combo_version.itemText(0)))
 core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
 w.open_settings_dialog()
 pump(0.5)
@@ -1538,16 +1542,16 @@ w.set_installed_spt_ver("SPT 4.1.6")
 # Browse empty state: only when the version filter is the reason nothing is listed
 go(2)
 w.remote_mods = list(CATALOG)
-w.chk_installed_version.setChecked(True)
+pick_spt("")
 w.set_installed_spt_ver("SPT 9.0.0")
 empty = plain(w.web_detail.toPlainText())
-check("an empty list because of the version filter says so", w.list_remote.count() == 0 and 'No mods are listed for SPT 9.0.0 yet. Untick "Filter for Installed"' in empty, (w.list_remote.count(), empty))
+check("an empty list because of the version filter says so", w.list_remote.count() == 0 and 'No mods are listed for SPT 9.0.0 yet. Pick another SPT version' in empty, (w.list_remote.count(), empty))
 w.browse_search.setText("zzz-no-such-mod")
 check("an empty list because of a search does not blame the version", "No mods are listed" not in plain(w.web_detail.toPlainText()), plain(w.web_detail.toPlainText()))
 w.browse_search.setText("")
-w.chk_installed_version.setChecked(False)
+pick_spt("all")
 check("nor does an unfiltered list", "No mods are listed" not in plain(w.web_detail.toPlainText()) and w.list_remote.count() > 0, plain(w.web_detail.toPlainText()))
-w.chk_installed_version.setChecked(True)
+pick_spt("")
 w.set_installed_spt_ver("SPT 4.1.6")
 
 # the same title on two catalog entries: no link match means unknown, not blocked; an exact link always decides
@@ -1639,6 +1643,7 @@ def forge_fresh(mode="ok"):
     FC.clear_cache()
     for f_ in (HOME / ".cache/spt-mod-manager").glob("forge_compat_*.json"):
         f_.unlink()
+    (HOME / ".cache/spt-mod-manager/catalog_scopes.json").unlink(missing_ok=True)
     FORGE["mode"], FORGE["hold"] = mode, False
     REQS.clear()
 
@@ -1738,7 +1743,7 @@ pump(3)
 check("Update All downloads only the chosen release links (Delta 2.0.0), never Beta/Gamma, never a 3.0.0", any(u.endswith("/7304/slug/2.0.0") for u in FETCHED) and not any(("/7302/" in u or "/7303/" in u or "3.0.0" in u) for u in FETCHED), FETCHED)
 check("a refined update needs no further Forge request to download", len(REQS) == n0, REQS[n0:])
 
-# --- B: the Forge is down / answers rubbish: today's behaviour, quietly
+# --- B: the Forge is down / answers rubbish: today's behavior, quietly
 for mode in ("down", "garbage"):
     FORGE["ids"] = {"4.1.6": [1, 2, 3]}
     setup_updates(mode)
@@ -1771,7 +1776,7 @@ def browse_case(mode, ver="SPT 4.1.6"):
     forge_fresh(mode)
     go(2)
     w.remote_mods = BROW
-    w.chk_installed_version.setChecked(True)
+    pick_spt("")
     w.installed_spt_ver = None
     w.set_installed_spt_ver(ver, refresh=False)
 
@@ -1782,10 +1787,10 @@ check("before the Forge answers the badge rule filters", shown() == ["Browse Exc
 wait_for(lambda: getattr(w, "forge_ids", None) is not None, 20)
 idle()
 check("the Forge's set decides: the excluded mod is hidden, the one the badge rejects is shown", shown() == ["Browse Five", "Browse Yes", "Browse Zzz"], shown())
-check("the 3-id set came in over 2 pages, one fetch", len([u for u in REQS if "/mods?" in u]) == 2, REQS)
-w.chk_installed_version.setChecked(False)
+check("the 3-id set came in over 2 pages, one fetch", len([u for u in REQS if "per_page=100" in u]) == 2, REQS)
+pick_spt("all")
 check("unticked: everything", len(shown()) == 4, shown())
-w.chk_installed_version.setChecked(True)
+pick_spt("")
 n0 = len(REQS)
 for _ in range(3):
     w.filter_remote_mods()
@@ -1806,7 +1811,7 @@ for mode in ("down", "garbage"):
 w.set_installed_spt_ver(None, refresh=False)
 n0 = len(REQS)
 idle()
-check("unknown installed version: no request, nothing filtered", len(REQS) == n0 and len(shown()) == 4, (REQS[n0:], shown()))
+check("unknown installed version: no mods are asked for, nothing filtered", not [u for u in REQS[n0:] if "/mods?" in u] and len(shown()) == 4, (REQS[n0:], shown()))
 
 # --- D: installs take the newest compatible release
 FI = entry(7321, "forge-install", "Forge Install", "3.0.0")
@@ -2241,10 +2246,10 @@ w.create_preset_from_stash()
 pump(0.4)
 check("A: its preset is saved in the old presets folder", (paths.PRESETS_DIR / "PresetA.json").exists())
 w.remote_mods = [V5ONLY, FITS, OLDONLY]
-w.chk_installed_version.setChecked(True)
+pick_spt("")
 w.filter_remote_mods()
 idle()
-check("A: Browse is for SPT 4.1.6 and only lists what the Forge has for it", w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)" and shown() == ["Fits Fine Mod"], shown())
+check("A: Browse is for SPT 4.1.6 and only lists what the Forge has for it", w.combo_version.itemText(0) == "My SPT (4.1.6)" and shown() == ["Fits Fine Mod"], shown())
 ignore_a = set(depissues.ignored_deps())
 tree_a_before = tree(SPT)
 
@@ -2266,7 +2271,7 @@ cfg_b = load_config()
 check("New profile: staging and scripts follow the first-run rules from its SPT folder", (cfg_b["spt_path"], cfg_b["staged_dir"], cfg_b["server_script"], cfg_b["launcher_script"]) == (str(SPT_B), f"{SPT_B}/.staged", f"{SPT_B}/server.sh", f"{SPT_B}/launcher.sh"), cfg_b)
 check("B: the path constants follow", paths.STAGED_CLIENT == SPT_B / ".staged/client" and paths.CLIENT_MODS_DIR == SPT_B / "BepInEx/plugins" and paths.SERVER_MODS_DIR == SPT_B / "SPT_Runtime/user/mods", (paths.STAGED_CLIENT, paths.CLIENT_MODS_DIR))
 check("B: the Installed tab shows only B's mod, and A's update does not follow", row_now("Mod Only B") is not None and row_now("Mod Only A") is None and not w.update_info, (names_now(), list(w.update_info)))
-check("B: SPT version everywhere (sidebar, Browse label)", w.installed_spt_ver == "SPT 5.0.0" and w.lbl_profile_spt.text() == "SPT 5.0.0" and w.chk_installed_version.text() == "Filter for Installed (SPT 5.0.0)", (w.installed_spt_ver, w.lbl_profile_spt.text()))
+check("B: SPT version everywhere (sidebar, Browse label)", w.installed_spt_ver == "SPT 5.0.0" and w.lbl_profile_spt.text() == "SPT 5.0.0" and w.combo_version.itemText(0) == "My SPT (5.0.0)", (w.installed_spt_ver, w.lbl_profile_spt.text()))
 idle()
 check("B: Browse lists what the Forge has for 5.0.0, not A's", w.forge_ids == {7001} and shown() == ["Five Only Mod"], (w.forge_ids, shown()))
 check("B: A's mod is not found by the dependency check (its cached index is dropped), and A's audit result is gone", check_dep_status("Mod Only A", MA["link"])[0] == "MISSING" and check_dep_status("Mod Only B", MB["link"])[0] == "ENABLED" and w.dep_issues == {}, (check_dep_status("Mod Only A", MA["link"]), w.dep_issues))
@@ -2356,7 +2361,7 @@ check("back in A once more", w.switch_profile("Default") is True)
 FORGE["hold"] = False
 idle()
 check("the refine that A's reload started finished (the flag is not stuck)", w.forge_refining is False)
-check("A: Browse is for 4.1.6 again with the Forge's answer for 4.1.6 only", w.forge_ids == {7002, 7401} and shown() == ["Fits Fine Mod"] and w.chk_installed_version.text() == "Filter for Installed (SPT 4.1.6)", (w.forge_ids, shown()))
+check("A: Browse is for 4.1.6 again with the Forge's answer for 4.1.6 only", w.forge_ids == {7002, 7401} and shown() == ["Fits Fine Mod"] and w.combo_version.itemText(0) == "My SPT (4.1.6)", (w.forge_ids, shown()))
 check("A: Installed tab and update are back", row_now("Mod Only A") is not None and row_now("Mod Only B") is None and "Mod Only A" in w.update_info, (names_now(), list(w.update_info)))
 check("A: update target comes from the Forge's answer for 4.1.6 (the 5.0.0 one is not used)", w.update_info.get("Mod Only A", {}).get("latest") == "2.0.0", w.update_info.get("Mod Only A"))
 check("A: ignored dependencies and presets are A's", depissues.ignored_deps() == ignore_a and w.list_presets.count() == len(old_presets) + 1 and paths.STAGED_CLIENT == SPT / ".staged/client")
@@ -2581,11 +2586,11 @@ for name in ("second install", "", "z" * 41):
     INPUT[:] = [(name, True), str(SPT_B)]
     w.act_profile_new.trigger()
     check(f"new profile named {name[:12]!r} is refused", last_dialog("Cannot Create Profile") is not None and len(CFGM.profile_names()) == n_prof, DIALOGS[-2:])
-INPUT[:] = [("Cancelled", False)]
+INPUT[:] = [("Canceled", False)]
 w.act_profile_new.trigger()
-INPUT[:] = [("Cancelled", True), ""]
+INPUT[:] = [("Canceled", True), ""]
 w.act_profile_new.trigger()
-check("cancelling either step creates nothing", len(CFGM.profile_names()) == n_prof)
+check("canceling either step creates nothing", len(CFGM.profile_names()) == n_prof)
 ANSWER["question"] = QMessageBox.No
 INPUT[:] = [("Declined", True), str(SPT_B / "SPT_Runtime")]
 DIALOGS.clear()
@@ -2778,7 +2783,7 @@ got = run_queue(w.update_all_mods)
 check("Update All really installs the compatible release of a mod the offline rule hid (it is not refused as 'listed for SPT 4.1.3')", got == ("2.0.0", []) and any(u.endswith("/7311/slug/2.0.0") for u in FETCHED), (got, FETCHED))
 setup_hidden("ok")
 idle()
-w.forge_ids = None  # the Forge's mod list is not there (any more): the release the Forge picked is still honoured
+w.forge_ids = None  # the Forge's mod list is not there (any more): the release the Forge picked is still honored
 got = run_queue(w.update_all_mods)
 check("...also when the Forge's mod list is unknown (a resolved update is never re-judged by the badge)", got == ("2.0.0", []), got)
 setup_hidden("ok")
@@ -2810,7 +2815,7 @@ def card_case(mode):
     go(2)
     w.remote_mods = [CA, CB, CC] + list(CATALOG)
     w.installed_spt_ver = "SPT 4.1.6"
-    w.chk_installed_version.setChecked(False)
+    pick_spt("all")
     w.browse_search.setText("")  # so the next pick is a new selection (picking the same mod again redraws nothing)
     w.list_remote.clearSelection()
     pump(0.3)
@@ -2874,10 +2879,11 @@ SS_NEW = entry(7341, "sync-seen", "Sync Seen", "1.1.0")  # what the Forge has si
 
 class FakeSync(QThread):
     fetched = Signal(list)
-    progress = Signal(str)
+    page = Signal(list, object, int)
+    waiting = Signal(int)
     error = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, scope=None, parent=None):
         super().__init__(parent)
         self.force_refresh = False
         SYNC["created"].append(self)
@@ -2893,8 +2899,8 @@ class FakeSync(QThread):
         self.fetched.emit([SS_NEW] + CATALOG)
 
 
-real_sync = browse_tab.RSSFetcherThread
-browse_tab.RSSFetcherThread = FakeSync
+real_sync = browse_tab.CatalogThread
+browse_tab.CatalogThread = FakeSync
 reset_sandbox()
 paths.ensure_dirs()
 core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
@@ -2932,7 +2938,7 @@ btn_.click()
 wait_for(lambda: not w.rss_thread.isRunning(), 20)
 pump(0.8)
 check("with the Forge unreachable it says so and still reports what the catalog knew", TOASTS[-1].startswith("Couldn't reach the Forge, so this is what the catalog already knew. ") and "1 update(s) available" in TOASTS[-1], TOASTS[-1])
-browse_tab.RSSFetcherThread = real_sync
+browse_tab.CatalogThread = real_sync
 SYNC["mode"] = "new"
 
 # ================================================================================================
@@ -3119,7 +3125,7 @@ for i in range(80):  # as many installed mods as a real stash
 json.dump(M36 + CATALOG, open(paths.CATALOG_CACHE_FILE, "w"))
 w.remote_mods = M36 + list(CATALOG)
 w.set_installed_spt_ver(None, refresh=False)
-w.chk_installed_version.setChecked(False)
+pick_spt("all")
 w.browse_search.setText("")
 w.combo_sort.setCurrentIndex(0)
 deps36._index_cache = (0.0, {})
@@ -3450,7 +3456,7 @@ check("the details popup shows the description without its HTML tags", "Rare sto
 w.web_detail.setHtml("<a href='https://sp-mod.com/'>link</a>")
 cur_ = w.web_detail.textCursor()
 cur_.setPosition(1)
-check("a link in the details panel uses the app's accent colour", cur_.charFormat().foreground().color().name() == ACCENT.lower(), cur_.charFormat().foreground().color().name())
+check("a link in the details panel uses the app's accent color", cur_.charFormat().foreground().color().name() == ACCENT.lower(), cur_.charFormat().foreground().color().name())
 check("...and its author link arrives", "/user/77/tester" in w.installed_detail.toHtml(), re.findall(r'href="([^"]+)"', w.installed_detail.toHtml()))
 w._installed_detail_popup.hide()
 OPENED.clear()
@@ -3480,6 +3486,152 @@ check("no request of any kind was made on the UI thread", not NET["on_ui"], (len
  browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog) = _saved36
 w.load_installed_mods()
 idle()
+
+section("24. Browse by SPT version, from the Forge's API (issue #41)")
+from spt_stash.catalog import workers as W41  # noqa: E402
+from spt_stash.ui.theme import SUCCESS  # noqa: E402
+
+go(2)
+reset_sandbox()
+paths.ensure_dirs()
+FC.clear_cache()
+
+
+def mod41(i, spt, updated, fav, end, cat="Weapons"):
+    return {"id": i, "name": f"Mod {i:03d}", "detail_url": f"https://sp-mod.com/mod/{i}/m{i}", "teaser": "Tea & cake", "updated_at": updated, "published_at": f"2025-01-01T{i:04d}",
+            "downloads": i, "favourites_count": fav, "endorsements_count": end, "owner": {"name": "maker"}, "category": {"title": cat}, "thumbnail": "",
+            "versions": [{"version": "1.0.0", "link": f"https://sp-mod.com/mod/download/{i}/m{i}/1.0.0/1", "spt_version_constraint": spt}]}
+
+
+# 4.1.6 has six mods; the ones for 4.0.13 and 3.11.4 were never asked for
+NEW41 = [mod41(801, "4.1.6", "2026-01-06", 1, 9), mod41(802, "~4.1.0", "2026-01-01", 9, 1, "Tools"), mod41(803, "~5.0.0 || ~4.1.6", "2026-01-03", 5, 5), mod41(804, "4.1.6", "2026-01-02", 4, 4),
+         mod41(805, "4.1.6", "2026-01-04", 3, 3), mod41(806, "4.1.6", "2026-01-05", 2, 2)]
+OLD41 = [mod41(i, "~4.0.0", "2025-01-01", 0, 0) for i in range(601, 606)]
+API41 = {"4.1.6": NEW41, "4.0.13": OLD41, "all": NEW41 + OLD41 + [mod41(500, "3.11.4", "2024-01-01", 0, 0)]}
+GATE = {"hold": None, "down": False, "wait": 0, "urls": []}  # hold: the page number that does not arrive
+
+
+def fake41(url, timeout=8, tries=1, on_wait=None, stop=None):
+    GATE["urls"].append(url)
+    if GATE["down"]:
+        raise OSError("no route to host")
+    page = int(re.search(r"[?&]page=(\d+)", url).group(1))
+    while GATE["hold"] == page and "/mods?" in url and "fields=name" not in url:
+        if GATE["wait"]:
+            on_wait(GATE["wait"])
+            GATE["wait"] = 0
+        if stop and stop():
+            raise InterruptedError
+        time.sleep(0.02)
+    if "/spt/versions" in url:
+        rows_ = [{"version": v, "mod_count": 3} for v in ("4.0.13", "4.1.6", "5.0.1", "3.11.4")]
+    elif "/mods?" in url:
+        m = re.search(r"filter\[spt_version\]=([\d.]+)", url)
+        rows_ = sorted(API41[m.group(1) if m else "all"], key=lambda x: x["updated_at"], reverse=True)
+    else:
+        raise OSError("not here")
+    return FakeApi({"success": True, "data": rows_[(page - 1) * 2:page * 2], "meta": {"last_page": -(-len(rows_) // 2), "total": len(rows_)}})
+
+
+def titles41():
+    return [w.list_remote.item(i).data(Qt.UserRole)["title"] for i in range(w.list_remote.count())]
+
+
+def nums(*n):
+    return [f"Mod {i}" for i in n]
+
+
+def settled():
+    return wait_for(lambda: not w.rss_thread.isRunning(), 20) and (pump(0.4) or True)
+
+
+settled()
+real41, FC.urlopen_retry = FC.urlopen_retry, fake41
+W41.PAGE_DELAY = 0
+for f_ in ("catalog.json", "catalog_scopes.json", "spt_versions.json"):
+    (paths.CACHE_DIR / f_).unlink(missing_ok=True)
+w.remote_mods, w.forge_ids, w.previous_choice = [], None, None
+w.browse_search.setText("")
+w.combo_category.setCurrentIndex(0)
+w.combo_sort.setCurrentIndex(0)
+w.installed_spt_ver = "SPT 4.1.6"
+cfg_ = CFGM.load_config()
+cfg_.pop("browse_spt", None)
+CFGM.save_config(cfg_)
+browse_tab._fill_versions(w)
+GATE["hold"] = 2
+w.fetch_remote_mods()
+check("#41 the very first load shows mods before it is done", wait_for(lambda: w.list_remote.count() == 2, 10), titles41())
+banner = plain(w.lbl_load.text())
+check("#41 ...says what it is doing and why it takes a while, with the Forge's own numbers", w.load_banner.isVisibleTo(w.tab_browse) and "Loading mods for SPT 4.1.6" in banner and "50 mods at a time" in banner and "300 requests a minute" in banner and "2 of 6 loaded" in banner, banner)
+check("#41 ...and has no Cancel: there is no other list to go back to", not w.btn_cancel_load.isVisibleTo(w.load_banner))
+GATE["hold"] = None
+settled()
+check("#41 then all six for your version are listed, newest first, and the message is gone", titles41() == nums(806, 805, 804, 803, 802, 801) and w.load_banner.isHidden(), titles41())
+check("#41 only your version was asked for", all("filter[spt_version]=4.1.6" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
+check("#41 the dropdown lists yours, the others newest first, then all", [w.combo_version.itemText(i) for i in range(w.combo_version.count())] == ["My SPT (4.1.6)", "SPT 5.0.1", "SPT 4.0.13", "SPT 3.11.4", "All versions (bigger download)"], [w.combo_version.itemText(i) for i in range(w.combo_version.count())])
+SORTS = {"Newest": (806, 805, 804, 803, 802, 801), "Recently Updated": (801, 806, 805, 803, 804, 802), "Most Downloaded": (806, 805, 804, 803, 802, 801),
+         "Most Favorited": (802, 803, 804, 805, 806, 801), "Most Endorsed": (801, 803, 804, 805, 806, 802)}
+for name_, want_ in SORTS.items():
+    w.combo_sort.setCurrentText(f"Sort: {name_}")
+    check(f"#41 Sort: {name_}", titles41() == nums(*want_), titles41())
+w.combo_sort.setCurrentIndex(0)
+w.combo_category.setCurrentText("Tools")
+check("#41 categories are real", titles41() == nums(802), titles41())
+w.combo_category.setCurrentIndex(0)
+w.list_remote.setCurrentRow(3)  # listed for 5.0 and 4.1
+pump(0.2)
+page_ = w.web_detail.toHtml()
+check("#41 a mod for two SPT majors shows both, in green as yours is one of them, and its summary reads right", "4.1.6 / 5.0.1" in plain(w.web_detail.toPlainText()) and SUCCESS.lower() in page_.lower() and "Tea & cake" in w.web_detail.toPlainText(), plain(w.web_detail.toPlainText()))
+shot(w, "issue41_mine")
+
+GATE["hold"], GATE["wait"], GATE["urls"] = 2, 20, []
+pick_spt("4.0.13")
+check("#41 another version does not start with the mods of yours", titles41() == [] and "Getting the mods for SPT 4.0.13" in plain(w.web_detail.toPlainText()), (titles41(), plain(w.web_detail.toPlainText())))
+check("#41 another version: its own mods only, as they arrive", wait_for(lambda: titles41() and set(titles41()) <= set(nums(*range(601, 606))), 10), titles41())
+check("#41 when the Forge asks to slow down it says so", wait_for(lambda: "asked us to slow down" in w.lbl_load.text() and "20s" in w.lbl_load.text(), 10), w.lbl_load.text())
+check("#41 the message takes a strip, not half the window, and the page of a mod that is not listed here is gone", w.load_banner.height() < 90 and "Tea & cake" not in w.web_detail.toPlainText(), (w.load_banner.height(), plain(w.web_detail.toPlainText())))
+check("#41 Cancel is offered", w.btn_cancel_load.isVisibleTo(w.load_banner))
+shot(w, "issue41_loading")
+w.btn_cancel_load.click()
+GATE["hold"] = None
+settled()
+check("#41 Cancel goes back to your version, whole", w.combo_version.currentData() == "" and titles41() == nums(806, 805, 804, 803, 802, 801) and w.load_banner.isHidden(), (w.combo_version.currentText(), titles41()))
+check("#41 ...and the half list was not saved", W41.scope_ids("4.0.13") is None and not any("Mod 60" in m["title"] for m in json.load(open(paths.CATALOG_CACHE_FILE))))
+pick_spt("4.0.13")
+settled()
+check("#41 loaded in full", titles41() == nums(605, 604, 603, 602, 601), titles41())
+GATE["down"] = True
+pick_spt("")
+check("#41 switching back is instant", len(titles41()) == 6, titles41())
+settled()
+check("#41 with the Forge down the saved list stays, and it says why", len(titles41()) == 6 and "Couldn't load this list" in w.lbl_load.text() and "still listed" in w.lbl_load.text(), w.lbl_load.text())
+pick_spt("4.0.13")
+check("#41 a version loaded before needs no connection", len(titles41()) == 5, titles41())
+settled()
+GATE["down"] = False
+pick_spt("all")
+settled()
+check("#41 All versions has everything, the oldest ones too", len(titles41()) == 12 and "Mod 500" in titles41(), titles41())
+for v_ in ("", "4.0.13", "all", "", "4.0.13"):  # faster than any of them can load
+    pick_spt(v_)
+settled()
+check("#41 switching quickly ends on the last one", len(titles41()) == 5 and w.combo_version.currentData() == "4.0.13", titles41())
+check("#41 the choice is remembered in the profile", CFGM.load_config().get("browse_spt") == "4.0.13" and json.load(open(paths.CONFIG_FILE))["profiles"][CFGM.active_profile_name()]["browse_spt"] == "4.0.13")
+check("#41 an install is still judged against your own SPT, not the listed one", w.forge_ids == {801, 802, 803, 804, 805, 806} or w.forge_ids is not None and 601 not in w.forge_ids, w.forge_ids)
+API41["4.1.6"] = NEW41 + [mod41(807, "4.1.6", "2026-03-01", 0, 0)]
+w.installed_spt_ver = None
+pick_spt("")
+settled()
+w.set_installed_spt_ver("SPT 4.1.6")
+settled()
+check("#41 a new mod turns up with the next look at the Forge", titles41()[0] == "Mod 807", titles41())
+w.set_installed_spt_ver(None)
+check("#41 with your version unknown the newest one is listed and named", w.combo_version.currentText() == "Newest SPT (5.0.1), yours is unknown", w.combo_version.currentText())
+settled()
+w.set_installed_spt_ver("SPT 4.1.6")
+settled()
+FC.urlopen_retry = real41
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")

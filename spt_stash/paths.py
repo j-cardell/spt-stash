@@ -17,7 +17,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 PRESETS_DIR = CONFIG_DIR / "presets"
 
 CACHE_DIR = Path.home() / ".cache" / "spt-mod-manager"
-CATALOG_CACHE_FILE = CACHE_DIR / "catalog.json"
+CATALOG_CACHE_FILE = CACHE_DIR / "catalog.json"  # every mod seen so far; which ones fit which SPT is in catalog_scopes.json
 IMAGE_CACHE_DIR = CACHE_DIR / "images"
 DOWNLOADS_CACHE_DIR = CACHE_DIR / "downloads"
 SERVER_LOG = CACHE_DIR / "server.log"  # stdout/stderr of the server we start, so crashes are visible
@@ -33,8 +33,6 @@ def _default_spt_root() -> Path:
 STAGED_DIR = (_default_spt_root() / ".staged").resolve()
 STAGED_CLIENT = STAGED_DIR / "client"
 STAGED_SERVER = STAGED_DIR / "server"
-
-SP_MOD_RSS_URL = "https://sp-mod.com/mods/rss"
 
 
 def client_mods_dir(spt_root: Path) -> Path:

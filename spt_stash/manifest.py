@@ -17,7 +17,7 @@ def generate_html_stash_manifest(manifest):
         cat = html.escape(mod.get("category", "General"))
         mod_type = html.escape(mod.get("type", "Mod"))
         raw_desc = mod.get("description", "")
-        desc = html.escape(re.sub(r"<[^>]+>", "", raw_desc))[:240]
+        desc = html.escape(html.unescape(re.sub(r"<[^>]+>", "", raw_desc))[:240])
         if len(raw_desc) > 240:
             desc += "..."
 
