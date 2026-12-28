@@ -588,10 +588,6 @@ class SPTModManagerWindow(QMainWindow):
         self._drop_forge_lookups()
         self.dep_issues = {}
         self.selected_mod_keys = set()  # ticked rows are matched by name: the other install's same-named mods must not look ticked
-        try:
-            self.fika_sync_thread.updated.disconnect()  # its answers are for the previous install
-        except (AttributeError, RuntimeError, TypeError):
-            pass
         self.current_selected_installed_mod = None
         self.current_selected_preset = None
         self._installed_detail_popup.hide()
@@ -735,14 +731,11 @@ class SPTModManagerWindow(QMainWindow):
     def closeEvent(self, event):
         """Stop background timers/threads so the process exits cleanly."""
         self.status_timer.stop()
+        self.hide()  # a request in progress can take seconds to end; nobody needs to watch that
         rss_thread = getattr(self, "rss_thread", None)
         if rss_thread and rss_thread.isRunning():
             rss_thread.requestInterruption()  # it checks between pages; never terminate() a thread running Python
             rss_thread.wait(9000)  # its requests time out in 8s
-        fika_thread = getattr(self, "fika_sync_thread", None)
-        if fika_thread and fika_thread.isRunning():
-            fika_thread.requestInterruption()  # it checks between mods and its requests time out in 3s
-            fika_thread.wait(5000)
         lookups = list(getattr(self, "forge_threads", ()))  # Forge compatibility lookups
         for t in lookups:
             t.requestInterruption()  # they check between pages and requests
@@ -760,7 +753,6 @@ class SPTModManagerWindow(QMainWindow):
     _on_mod_row_checked = installed_tab._on_mod_row_checked
     load_installed_mods = installed_tab.load_installed_mods
     render_installed_mods = installed_tab.render_installed_mods
-    on_fika_updated = installed_tab.on_fika_updated
     _render_installed_detail_html = installed_tab._render_installed_detail_html
     _on_full_description_fetched = installed_tab._on_full_description_fetched
 

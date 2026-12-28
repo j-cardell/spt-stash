@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""SPT Stash — fetch & parse dependency lists + metadata cards from sp-mod.com mod pages."""
+"""SPT Stash — what a mod needs and whether that is installed, plus its details, from the Forge's API."""
 
-import html
 import re
 import time
+import urllib.parse
 
 from .. import paths
-from ..catalog.http import urlopen_retry
-from ..catalog.matching import (
-    find_best_catalog_match_global,  # noqa: F401  (re-exported)
-)
 from ..paths import find_spt_root
 from ..staging.metadata import load_mod_meta
+from .authorhtml import clean_author_html
+from .forgecompat import api_get, mod_id_from_link
+from .matching import catalog_entry
 
 _INDEX_TTL = 2.0  # the UI asks this per painted row; a few seconds stale is fine
 _index_cache = (0.0, {})
@@ -108,79 +107,67 @@ def is_dependency_installed(dep_title, dep_link=None):
     return status == "ENABLED"
 
 
-def _enrich_mod_info(mod_info, raw_html):
-    """Pull GUID/license/source/virustotal/fika/AI tags off the mod page HTML."""
-    if not isinstance(mod_info, dict):
-        return
-    patterns = [
-        ("guid", r"GUID</h3>[\s\S]{1,200}?<span[^>]*font-mono[^>]*>\s*([^\s<]+)", lambda m: m.group(1).strip()),
-        ("license", r"License</h3>[\s\S]{1,200}?<a[^>]*>\s*([^<\n]+)", lambda m: html.unescape(m.group(1).strip())),
-        ("source_code", r"Source Code</h3>[\s\S]{1,300}?<a[^>]+href=[\"']([^\"']+)[\"']", lambda m: m.group(1).strip()),
-        (
-            "virustotal",
-            r"VirusTotal[^<]*</h3>[\s\S]{1,300}?<a[^>]+href=[\"']([^\"']+)[\"']",
-            lambda m: m.group(1).strip(),
-        ),
-        (
-            "fika_status",
-            r"(Fika\s+(?:Compatible[^\n<]*|Incompatible|Compatibility[^\n<]*))",
-            lambda m: m.group(1).strip(),
-        ),
-    ]
-    for key, pat, fmt in patterns:
-        if key not in mod_info:
-            m = re.search(pat, raw_html, re.I)
-            if m:
-                mod_info[key] = fmt(m)
-    mod_info.setdefault("has_ai", bool(re.search(r"Includes AI Generated Content", raw_html, re.I)))
+def _dependency(node):
+    """One dependency the API names, with whether it is installed here."""
+    link = node.get("detail_url") or f"https://sp-mod.com/mod/{int(node['id'])}/{node.get('slug') or 'mod'}"
+    status, path = check_dep_status(node["name"], link)
+    return {"title": node["name"], "link": link, "status": status, "path": path, "installed": status == "ENABLED"}
+
+
+def fetch_about(link, tries=1, timeout=10):
+    """{"about", "guid", "license", "source_code"} of a mod: the author's own description (cleaned) and what is known about it."""
+    data = api_get(f"/mod/{mod_id_from_link(link)}?include=license,source_code_links", timeout=timeout, tries=tries)
+    sources = [s["url"] for s in data.get("source_code_links") or [] if str(s.get("url")).startswith(("https://", "http://"))]
+    found = {
+        "about": clean_author_html(data.get("description")),
+        "guid": data.get("guid"),
+        "license": (data.get("license") or {}).get("name"),
+        "source_code": sources[0] if sources else None,
+    }
+    return {k: v for k, v in found.items() if v}
+
+
+def _release(link, version, tries, timeout):
+    """The API's entry for one release of a mod, with its dependencies; the catalog's newest one when it has no `version`."""
+    newest = (catalog_entry(link) or {}).get("version")
+    for ver in dict.fromkeys(v for v in (version, newest) if v):
+        found = api_get(
+            f"/mod/{mod_id_from_link(link)}/versions?include=dependencies,virus_total_links&filter[version]={urllib.parse.quote(ver, safe='')}",
+            timeout=timeout, tries=tries,
+        )
+        if found:
+            return found[0]
+    return {}
 
 
 def fetch_mod_dependencies_sync(mod_info, errors=None, tries=1, timeout=10):
-    """Scrape a mod page and return [{"title","link","status","path","installed"}, ...].
+    """[{"title","link","status","path","installed"}, ...] that a mod's release ("version", or its newest) needs.
 
-    A page that can't be fetched yields [], so pass a list as `errors` to learn which ones failed (otherwise "no
-    dependencies" and "the Forge said 429" look identical). tries>1 backs off on rate limits; the UI-thread callers
-    keep tries=1 so a busy Forge never freezes the window.
-    """
-    deps = []
-    seen = set()
-    url = mod_info.get("link") if isinstance(mod_info, dict) else str(mod_info)
-    if not url:
-        return deps
-
+    A catalog entry (it has a "title") also gets the mod's description, license and so on filled in. An answer that can't
+    be fetched yields [], so pass a list as `errors` to learn which ones failed (otherwise "no dependencies" and "the
+    Forge said 429" look identical)."""
+    link = mod_info.get("link")
+    if mod_id_from_link(link) is None:
+        return []
     try:
-        raw_html = urlopen_retry(url, timeout=timeout, tries=tries).read().decode("utf-8")
-
-        _enrich_mod_info(mod_info, raw_html)
-
-        for m in re.finditer(
-            r"<a[^>]+href=[\"'](https://sp-mod\.com/mod/\d+/[^\"']+)[\"'][^>]*>(.*?)</a>",
-            raw_html,
-            re.DOTALL,
-        ):
-            link = m.group(1)
-            inner = m.group(2)
-            if link not in seen and link != url:
-                title_m = re.search(
-                    r"class=[\"'][^\"']*truncate[^\"']*[\"'][^>]*>\s*(.*?)\s*</p>", inner, re.DOTALL
-                ) or re.search(r"alt=[\"']([^\"']+)[\"']", inner)
-                if title_m:
-                    # The match runs on to the next </p>, past the name into the card's other markup; the name is the
-                    # text before the first tag.
-                    clean_title = " ".join(html.unescape(title_m.group(1).split("<", 1)[0]).split())
-                    seen.add(link)
-                    status, path = check_dep_status(clean_title, link)
-                    deps.append(
-                        {
-                            "title": clean_title,
-                            "link": link,
-                            "status": status,
-                            "path": path,
-                            "installed": (status == "ENABLED"),
-                        }
-                    )
+        release = _release(link, mod_info.get("version"), tries, timeout)
+        if "title" in mod_info and "about" not in mod_info:
+            mod_info.update({"about": "", **fetch_about(link, tries, timeout)})
+            scans = [s["url"] for s in release.get("virus_total_links") or [] if str(s.get("url")).startswith("https://")]
+            if scans:
+                mod_info["virustotal"] = scans[0]
+        return [_dependency(d) for d in release.get("dependencies") or []]
     except Exception as e:
-        print(f"Sync dep fetch error for {url}: {e}")
+        print(f"Sync dep fetch error for {link}: {e}")
         if errors is not None:
-            errors.append(url)
-    return deps
+            errors.append(link)
+        return []
+
+
+def fetch_dependencies_of(mods, spt, tries=4, timeout=15):
+    """The dependencies of many installed mods in one request: {(mod id, version): [dependency, ...]} for `mods`, a list of
+    those pairs. A pair the Forge has no release for is left out. Raises when the Forge can't be asked."""
+    pairs = {f"{mod_id}:{ver}": (mod_id, ver) for mod_id, ver in mods}
+    asked = ",".join(urllib.parse.quote(p, safe=":") for p in pairs)
+    data = api_get(f"/mods/dependencies?mods={asked}&spt_version={spt}", timeout=timeout, tries=tries)
+    return {pairs[p]: [_dependency(d) for d in deps] for p, deps in (data or {}).items() if p in pairs}

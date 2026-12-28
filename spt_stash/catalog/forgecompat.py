@@ -76,6 +76,14 @@ def iter_pages(url, stop, timeout=4, delay=0, on_wait=None):
         raise ValueError("incomplete answer from the Forge")
 
 
+def api_get(path, timeout=8, tries=1):
+    """The `data` of one API answer that is not a list in pages. Raises when it failed or is not what the API sends."""
+    body = json.loads(urlopen_retry(f"{API}{path}", timeout=timeout, tries=tries).read().decode("utf-8"))
+    if not isinstance(body, dict) or body.get("success") is not True:
+        raise ValueError("unexpected answer from the Forge")
+    return body["data"]
+
+
 def _pages(url, stop):
     return [item for items, _ in iter_pages(url, stop) for item in items]
 

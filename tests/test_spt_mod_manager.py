@@ -416,6 +416,9 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertTrue(version.spt_compatible("SPT 4.1.6", e["spt_version"]) and version.spt_compatible("SPT 5.0.1", e["spt_version"]))
         self.assertEqual((e["favorites"], e["endorsements"]), (2, 9))
         self.assertEqual(e["description"], "<p>Tea &amp; &lt;b&gt;3&lt;/b&gt;</p>")  # shown as text, never as markup
+        self.assertEqual((e["author_url"], e["fika_status"]), ("https://sp-mod.com/user/1/tester", "Unknown"))
+        gap = W.api_entry(self._api_mod(3, spt="4.1.4 || 4.1.5"), known)  # versions missing from the Forge's own list
+        self.assertEqual((gap["spt_version"], gap["spt_versions"]), ("SPT 4.1.5", ["4.1.4", "4.1.5"]))
         self.assertIsNone(W.api_entry(self._api_mod(3, versions=[]), known))  # nothing to install
         self.assertIsNone(W.api_entry(self._api_mod(3, detail_url="https://evil.example/mod/3/x"), known))
         bad = self._api_mod(3)
@@ -518,6 +521,10 @@ class TestSPTModManagerCore(unittest.TestCase):
             saved["4.1.6"]["full"] -= (W.FULL_REFRESH_DAYS + 1) * 86400
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
             self.assertEqual(len(self._load("4.1.6")["page"]), 3)  # due again
+            saved = json.loads((Path(d) / "catalog_scopes.json").read_text())
+            del saved["4.1.6"]["format"]  # as 1.6.3 saved it: its entries lack author links and Fika
+            (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
+            self.assertEqual((len(self._load("4.1.6")["page"]), len(self._load("4.1.6")["page"])), (3, 0))  # once
             # an unknown installed version gets the newest one the Forge has
             forge["5.0.1"] = [self._api_mod(20)]
             self._load(None)
@@ -574,14 +581,14 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual(catalog_entry("https://sp-mod.com/mod/5/old-name")["title"], "A")
             self.assertIsNone(catalog_entry(""))
 
-    def test_the_api_is_told_who_is_asking(self):
+    def test_the_forge_is_told_who_is_asking(self):
         from spt_stash.catalog import http
 
         sent = []
         with mock.patch.object(http.urllib.request, "urlopen", lambda req, **kw: sent.append(req.headers)):
             http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
-        self.assertEqual(sent[0]["User-agent"], f"SPT-Stash/{version.__version__}")
-        self.assertNotIn("Referer", sent[0])
+            http.urlopen_with_certs("https://sp-mod.com/mod/download/1/x/1.0.0")
+        self.assertEqual([h for h in sent], [{"User-agent": f"SPT-Stash/{version.__version__}"}] * 2)
 
     def test_urlopen_retry_backs_off_on_429(self):
         import io
@@ -640,11 +647,18 @@ class TestSPTModManagerCore(unittest.TestCase):
     def test_dependency_status_uses_the_forge_link_and_clean_titles(self):
         from spt_stash.catalog import dependencies as D
 
-        card = (
-            '<a href="https://sp-mod.com/mod/2310/wtt-commonlib"><p class="truncate">WTT - CommonLib</span>\n'
-            '<span class="shrink-0"><!--[if BLOCK]><![endif]--></span></p></a>'
-        )
-        page = '<a href="https://sp-mod.com/mod/1/self">x</a>' + card
+        need = {"id": 2310, "name": "WTT - CommonLib", "slug": "wtt-commonlib", "detail_url": "https://sp-mod.com/mod/2310/wtt-commonlib"}
+        asked = []
+
+        def api(path, **kw):
+            asked.append(path)
+            if path.startswith("/mods/dependencies"):
+                return {"1:1.0.0+b": [need]}  # 7:2.0.0 is not a release the Forge has
+            if "/versions" in path:
+                return [{"dependencies": [need], "virus_total_links": [{"url": "https://www.virustotal.com/x"}]}]
+            return {"description": "<p onclick='x()'>Hi<img src='https://e.example/a.png'></p>", "guid": "a.b", "license": {"name": "MIT"},
+                    "source_code_links": [{"url": "javascript:x"}, {"url": "https://github.com/a/b"}]}
+
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             old = (paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR)
@@ -660,10 +674,18 @@ class TestSPTModManagerCore(unittest.TestCase):
                     live.mkdir(parents=True)
                     links.create_relative_symlink(side / name, live / name)
                 D._index_cache = (0.0, {})
-                with mock.patch.object(D, "urlopen_retry", lambda *a, **k: mock.Mock(read=lambda: page.encode())), \
-                        mock.patch.object(D, "find_spt_root", lambda: root):
-                    deps = D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/1/self"})
-                self.assertEqual([x["title"] for x in deps], ["WTT - CommonLib"])  # no leftover markup in the title
+                with mock.patch.object(D, "api_get", api), mock.patch.object(D, "find_spt_root", lambda: root):
+                    deps = D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/1/self", "version": "1.0.0+b"})
+                    self.assertEqual(len(asked), 1)  # only what it needs, for a mod that is just being turned on
+                    self.assertTrue(asked[0].endswith("filter[version]=1.0.0%2Bb"))
+                    entry = {"title": "Self", "link": "https://sp-mod.com/mod/1/self", "version": "1.0.0+b"}
+                    D.fetch_mod_dependencies_sync(entry)
+                    many = D.fetch_dependencies_of([(1, "1.0.0+b"), (7, "2.0.0")], "4.1.6")
+                self.assertEqual((entry["about"], entry["guid"], entry["license"], entry["source_code"], entry["virustotal"]),
+                                 ("<p>Hi</p>", "a.b", "MIT", "https://github.com/a/b", "https://www.virustotal.com/x"))
+                self.assertEqual({k: [x["title"] for x in v] for k, v in many.items()}, {(1, "1.0.0+b"): ["WTT - CommonLib"]})
+                self.assertIn("mods=1:1.0.0%2Bb,7:2.0.0&spt_version=4.1.6", asked[-1])
+                self.assertEqual([x["title"] for x in deps], ["WTT - CommonLib"])
                 self.assertEqual(deps[0]["status"], "ENABLED")  # found by Forge id, not by guessing the folder name
                 self.assertEqual(D.check_dep_status("Something Else", "https://sp-mod.com/mod/9999/nope")[0], "MISSING")
                 (paths.CLIENT_MODS_DIR / "WTT-ClientCommonLib").unlink()
@@ -674,6 +696,33 @@ class TestSPTModManagerCore(unittest.TestCase):
                 paths.STAGED_DIR, paths.STAGED_CLIENT, paths.STAGED_SERVER, paths.CLIENT_MODS_DIR, paths.SERVER_MODS_DIR = old
                 D._index_cache = (0.0, {})
 
+    def test_author_description_is_cleaned(self):
+        from spt_stash.catalog.authorhtml import clean_author_html as clean
+
+        for raw, want in (
+            (None, ""), ("a < b & c", "a &lt; b &amp; c"),
+            ("<script>x()</script><style>p{}</style><p style='color:red' onclick='x()'>ok</p>", "<p>ok</p>"),
+            ("<img src='https://e.example/x.png'><a href='https://x.example/?a=1&b=2'>go</a>", "<a href='https://x.example/?a=1&amp;b=2'>go</a>"),
+            ("<a href='javascript:x()'>no</a> <a href='file:///etc/passwd'>no</a>", "no no"),
+            ("<a href=\"https://x.example/'onx='\">q</a>", "<a href='https://x.example/&#x27;onx=&#x27;'>q</a>"),
+            ("<h1>Big</h1><div class='tab-title'>Tab</div>", "<h4>Big</h4><h4>Tab</h4>"),
+            ("<ul><li><p>one</p><p>two</p></li></ul>", "<ul><li>one<br/>two</li></ul>"),
+            ("<b><i>open</b> after", "<b><i>open</i></b> after"), ("</p>stray<b>x", "stray<b>x</b>"),
+        ):
+            self.assertEqual(clean(raw), want, raw)
+
+    def test_author_links(self):
+        from spt_stash.catalog import matching as M
+
+        self.assertEqual(M.author_url({"id": 7, "name": "Some One!"}), "https://sp-mod.com/user/7/some-one")
+        self.assertEqual(M.author_url({"id": 7, "name": "作者"}), "https://sp-mod.com/user/7/author")
+        self.assertEqual((M.author_url(None), M.author_url({"name": "x"})), ("", ""))
+        with mock.patch.object(M, "find_best_catalog_match_global", lambda n: {"link": "https://sp-mod.com/mod/5/x", "creator": "A B"}):
+            with mock.patch.object(M, "api_get", lambda path, **k: {"owner": {"id": 3, "name": "A B"}}):
+                self.assertEqual(M.resolve_author_profile_url({"name": "X"}), "https://sp-mod.com/user/3/a-b")
+            with mock.patch.object(M, "api_get", side_effect=OSError("offline")):
+                self.assertEqual(M.resolve_author_profile_url({"name": "X"}), "https://sp-mod.com/mods?query=A%20B")
+
     def test_failed_dependency_fetch_is_reported(self):
         import io
         import urllib.error
@@ -682,8 +731,8 @@ class TestSPTModManagerCore(unittest.TestCase):
 
         err = urllib.error.HTTPError("u", 429, "Too Many", {"Retry-After": "0"}, io.BytesIO(b""))
         errors = []
-        with mock.patch.object(D, "urlopen_retry", side_effect=err):
-            self.assertEqual(D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/5/x"}, errors=errors), [])
+        with mock.patch.object(D, "api_get", side_effect=err):
+            self.assertEqual(D.fetch_mod_dependencies_sync({"link": "https://sp-mod.com/mod/5/x", "version": "1.0"}, errors=errors), [])
         self.assertEqual(errors, ["https://sp-mod.com/mod/5/x"])  # caller can tell "Forge said no" from "no dependencies"
 
     def test_list_7z_paths_parses_the_machine_readable_listing(self):

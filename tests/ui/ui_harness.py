@@ -984,37 +984,28 @@ section("16. Audit Dependencies (issue #18): clean names, found by Forge id, hon
 from spt_stash.catalog import dependencies as D  # noqa: E402
 
 
-def dep_card(e):  # the real page puts more markup after the name inside the same <p>: that broke every name match
-    return (f'<a href="{e["link"]}"><div class="c"><p class="truncate">{e["title"]}</span>\n'
-            '<span class="shrink-0"><!--[if BLOCK]><![endif]--></span></p></div></a>')
-
-
-def page(deps):
-    return "<html><body><a href='https://sp-mod.com/mod/1/self'>x</a>" + "".join(dep_card(e) for e in deps) + "</body></html>"
-
-
-class _Resp:
-    def __init__(self, text):
-        self._t = text
-
-    def read(self):
-        return self._t.encode()
+def dep_node(e):
+    return {"id": int(e["link"].split("/")[4]), "name": e["title"], "slug": e["link"].rsplit("/", 1)[1], "detail_url": e["link"], "dependencies": []}
 
 
 REFUSE = set()
-PAGES = {PLUGINS[0]["link"]: page([BIGB, WAYP, COMMON, FIKA, FIKAS])}  # Test Plugin 01 needs five mods; the others need none
+P0_ID = PLUGINS[0]["link"].split("/")[4]
+NEEDS = {P0_ID: [BIGB, WAYP, COMMON, FIKA, FIKAS]}  # Test Plugin 01 needs five mods; the others need none
+DEP_ASKS = []
 
 
-def fake_retry(url, timeout=10, tries=1, on_wait=None):
-    if url in REFUSE:
+def fake_api(path, timeout=10, tries=1):
+    DEP_ASKS.append(path)
+    pairs = re.search(r"/mods/dependencies\?mods=([^&]+)", path).group(1).split(",")
+    if REFUSE:
         import io
         import urllib.error
 
-        raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b""))
-    return _Resp(PAGES.get(url, "<html></html>"))
+        raise urllib.error.HTTPError(path, 429, "Too Many Requests", {}, io.BytesIO(b""))
+    return {p_: [dep_node(e) for e in NEEDS.get(p_.split(":")[0], [])] for p_ in pairs}
 
 
-D.urlopen_retry = fake_retry
+D.api_get = fake_api
 D._index_cache = (0.0, {})
 w.remote_mods = list(CATALOG)
 go(0)
@@ -1025,6 +1016,7 @@ w.dep_issues = {}
 w.audit_installed_dependencies()
 pump(0.8)
 issues = w.dep_issues
+check("the audit asks about all mods in one request", len(DEP_ASKS) == 1, DEP_ASKS)
 check("audit found the one mod with problems", list(issues) == [PLUGINS[0]["title"]], list(issues))
 missing = sorted(d["title"] for d in issues.get(PLUGINS[0]["title"], {}).get("missing", []))
 check("only the two Fika mods are reported missing", missing == ["Project Fika", "Project Fika - Server"], missing)
@@ -1092,13 +1084,13 @@ for b in w.dep_popup.findChildren(QPushButton):
 pump(0.5)
 # Fika Server is still missing (the Install click above only queued a download, nothing was fetched), so the pill stays 'Needs 1'
 check("it can be ignored again (toggle works both ways)", load_config().get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
-REFUSE.add(PLUGINS[0]["link"])  # the Forge rate-limits the one page that matters
+REFUSE.add(P0_ID)  # the Forge rate-limits the app
 DIALOGS.clear()
 w.audit_installed_dependencies()
 pump(0.8)
 inc = [d for d in DIALOGS if "Incomplete" in d["title"] or "could not be checked" in d["text"]]
-check("a refused page is reported, never 'all dependencies satisfied'", bool(inc), [(d["title"], d["text"][:80]) for d in DIALOGS])
-check("no false 'all satisfied' message for the refused page", not any("All installed mods have their required" in d["text"] for d in DIALOGS))
+check("a refused audit is reported, never 'all dependencies satisfied'", bool(inc), [(d["title"], d["text"][:80]) for d in DIALOGS])
+check("no false 'all satisfied' message for the refused audit", not any("All installed mods have their required" in d["text"] for d in DIALOGS))
 ANSWER["question"] = None
 
 # ================================================================================================
@@ -2675,7 +2667,6 @@ if LIVE:
 
     from spt_stash.catalog.http import urlopen_retry  # noqa: E402
 
-    D.urlopen_retry = urlopen_retry
     live_cat = json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))
     check("the cache still loads", len(live_cat) > 50)
     go(2)
@@ -2999,23 +2990,20 @@ go(0)
 
 # ================================================================================================
 section("22. Issue #36: a slow Forge that refuses images never freezes the window")
-import urllib.error  # noqa: E402
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QTimer, Slot  # noqa: E402
-from PySide6.QtGui import QImage, QWheelEvent  # noqa: E402
+from PySide6.QtGui import QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QStyle  # noqa: E402
 
 import spt_stash.staging.workers as _sw36  # noqa: E402
 import spt_stash.ui.tabs.browse as browse36  # noqa: E402
-import spt_stash.ui.widgets as widgets36  # noqa: E402
 from spt_stash.catalog import dependencies as deps36  # noqa: E402
 from spt_stash.catalog import matching as matching36  # noqa: E402
 from spt_stash.staging.metadata import save_mod_meta as save36  # noqa: E402
 
 UI_THREAD = threading.get_ident()
-NET = {"img": [], "page": [], "dl": [], "on_ui": []}  # every request made, and those made on the UI thread
-IMG_MODE = {"mode": "refuse"}
+NET = {"page": [], "dl": [], "on_ui": []}  # every request made, and those made on the UI thread
 STALL_OK = 0.25  # seconds; a stubbed request takes 0.4, so a blocking one can't pass
 
 
@@ -3047,32 +3035,14 @@ def net36(kind, url):
     time.sleep(0.4)
 
 
-def png36():
-    path = FX / "ok.png"
-    img = QImage(320, 180, QImage.Format_RGB32)
-    img.fill(0x3366CC)
-    img.save(str(path))
-    return path.read_bytes()
-
-
-PNG = png36()
-
-
-def image_host(url, timeout=5):
-    net36("img", url)
-    if IMG_MODE["mode"] == "refuse":
-        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b""))
-    if IMG_MODE["mode"] == "down":
-        raise OSError("timed out")
-    return io.BytesIO(PNG)
-
-
-PAGE36 = {}
-
-
-def mod_page(url, timeout=10, tries=1, on_wait=None, stop=None):
-    net36("page", url)
-    return io.BytesIO(PAGE36.get(url, "<html>License</h3> <a href='x'>MIT</a> Source Code</h3> <a href='https://github.com/tester/mod'>x</a></html>").encode())
+def api36(path, timeout=10, tries=1):
+    net36("page", path)
+    if path.startswith("/mods/dependencies"):
+        return {}
+    if "/versions" in path:
+        return [{"dependencies": [], "virus_total_links": []}]
+    return {"description": "<h2>Why</h2><p>Told by the author.<img src='https://files.sp-mod.com/a.png'></p>", "license": {"name": "MIT"},
+            "source_code_links": [{"url": "https://github.com/tester/mod"}], "owner": {"id": 77, "name": "tester"}}
 
 
 class Download36(io.BytesIO):
@@ -3089,15 +3059,8 @@ def download36(url, timeout=15, on_wait=None, **k):
     return Download36(buf.getvalue())
 
 
-def html36(url, timeout=6):  # matching.py: the author's profile link on a mod page
-    net36("page", url)
-    return io.BytesIO(b'<a href="https://sp-mod.com/user/77/tester">tester</a>')
-
-
-_saved36 = (widgets36.urlopen_with_certs, deps36.urlopen_retry, _sw36.urlopen_retry, matching36.urlopen_with_certs,
-            browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog)
-widgets36.urlopen_with_certs, deps36.urlopen_retry, _sw36.urlopen_retry = image_host, mod_page, download36
-matching36.urlopen_with_certs = html36
+_saved36 = (deps36.api_get, matching36.api_get, _sw36.urlopen_retry, browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog)
+deps36.api_get, matching36.api_get, _sw36.urlopen_retry = api36, api36, download36
 browse36.fetch_mod_dependencies_sync = deps36.fetch_mod_dependencies_sync
 
 
@@ -3112,8 +3075,7 @@ class Stage36:
 browse36.StageInstallDialog = Stage36
 M36 = [entry(7600 + i, f"pick-{i:02d}", f"Pick Mod {i:02d}", "1.0.0") for i in range(60)]
 for m_ in M36:
-    m_["image_url"] = f"https://files.sp-mod.com/mods/pick{m_['link'][-2:]}.png"
-    m_["description"] = f"<div><img src='{m_['image_url']}'/></div><h2>{m_['title']}</h2><p><a href='{m_['link']}'>Click here to open mod download page on sp-mod.com</a></p>"
+    m_["description"] = f"<div><img src='https://files.sp-mod.com/mods/x.png'/></div><h2>{m_['title']}</h2><p><a href='{m_['link']}'>Click here to open mod download page on sp-mod.com</a></p>"
 reset_sandbox()
 paths.ensure_dirs()
 for i in range(80):  # as many installed mods as a real stash
@@ -3153,37 +3115,13 @@ with Stall() as st:
     app.processEvents()
     at_once = sel36()
     pump(2.0)
-check("clicking a mod does not freeze the window (image refused, details slow)", st.worst < STALL_OK, f"{st.worst:.2f}s")
-check("...the clicked mod is selected at once and its details do arrive", at_once == ["Pick Mod 01"] and "MIT" in w.web_detail.toPlainText(), (at_once, w.web_detail.toPlainText()[-120:]))
+check("clicking a mod does not freeze the window (details slow)", st.worst < STALL_OK, f"{st.worst:.2f}s")
+check("...the clicked mod is selected at once and its details do arrive", at_once == ["Pick Mod 01"] and "MIT" in w.web_detail.toPlainText() and "Told by the author." in w.web_detail.toPlainText(), (at_once, w.web_detail.toPlainText()[-120:]))
 shot(w, "issue36_mod_page")
 with Stall() as st:
     click36(3)
     settled()
-check("another mod: no freeze, and Browse asks for no images", st.worst < STALL_OK and not NET["img"], (f"{st.worst:.2f}s", NET["img"]))
-
-# --- images in the details widget (the Installed popup still shows them)
-pic = widgets36.RemoteImageTextBrowser()
-pic.resize(500, 400)
-pic.show()
-
-
-def show_pic(*nums):
-    for n_ in nums:
-        pic.setHtml(f"<img src='https://files.sp-mod.com/mods/pick{n_:02d}.png'/>")
-        pump(0.05)
-
-
-with Stall() as st:
-    show_pic(1)
-    settled(0.8)
-    for _ in range(4):
-        pic.viewport().repaint()
-        pump(0.05)
-check("a refused image does not freeze, and is asked for once, not on every redraw", st.worst < STALL_OK and len(NET["img"]) == 1, (f"{st.worst:.2f}s", len(NET["img"])))
-with Stall() as st:
-    show_pic(3)
-    settled(0.8)
-check("a host that said 403 is left alone", st.worst < STALL_OK and len(NET["img"]) == 1, (f"{st.worst:.2f}s", len(NET["img"])))
+check("another mod: no freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
 
 # --- things that only repaint or show the page again
 with Stall() as st:
@@ -3299,7 +3237,7 @@ with Stall() as st:
 check("installing does not freeze the window", done_ and st.worst < STALL_OK, (done_, f"{st.worst:.2f}s", [d["text"][:80] for d in DIALOGS]))
 check("the mod stays selected after installing, even when you scrolled meanwhile", sel36() == pick_ and w.btn_download_mod.text() == "Disable", (pick_, sel36(), w.btn_download_mod.text()))
 check("and the list stays where you scrolled it", bar.value() == at_ and at_ > 0, (at_, bar.value()))
-check("the mod page is read once for the install, once to show it again and once by the Fika check, no more", len(NET["page"]) - n_page <= 3, NET["page"][n_page:])
+check("the install asks the Forge about the mod once, and once more to show it again", len(NET["page"]) - n_page <= 2, NET["page"][n_page:])
 
 # --- installing one mod, then picking another before it is done
 click36(row_ + 1)
@@ -3329,29 +3267,6 @@ pump(0.3)
 check("a filter that hides it clears the selection and its Install button", sel36() == [] and not w.detail_action_card.isVisible() and not w.btn_download_mod.isEnabled(), sel36())
 w.browse_search.setText("")
 pump(0.3)
-
-# --- images that do load, and ones that fail for a moment
-widgets36.RemoteImageTextBrowser._failed.clear() if hasattr(widgets36.RemoteImageTextBrowser, "_failed") else None
-IMG_MODE["mode"] = "ok"
-n_img = len(NET["img"])
-with Stall() as st:
-    show_pic(5)
-    settled(1.0)
-got_ = pic.document().resource(2, QUrl("https://files.sp-mod.com/mods/pick05.png"))
-c_ = pic.viewport().grab().toImage()
-blue = any(c_.pixelColor(x, y).name() == "#3366cc" for x in range(0, c_.width(), 10) for y in range(0, c_.height(), 10))
-check("an image that loads appears by itself, at its size, without a freeze", st.worst < STALL_OK and got_.width() == 320 and blue and len(NET["img"]) == n_img + 1, (f"{st.worst:.2f}s", got_, blue, len(NET["img"]) - n_img))
-show_pic(4)
-settled(0.8)
-show_pic(5)
-settled(0.5)
-check("and is not downloaded twice", len(NET["img"]) == n_img + 2, len(NET["img"]) - n_img)
-IMG_MODE["mode"] = "down"
-with Stall() as st:
-    show_pic(6, 7, 8)
-    settled(1.0)
-check("images while the image host is down do not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
-pic.close()
 
 # --- the mod page: it fits, whatever the mod and the window
 split_ = w.list_remote.parentWidget()
@@ -3439,11 +3354,12 @@ t_ = time.perf_counter()
 w.load_installed_mods()
 print(f"   reloading {len(w.all_installed_mods)} installed mods: {(time.perf_counter() - t_) * 1000:.0f} ms", flush=True)
 picked = next(m for m in w.all_installed_mods if m["name"].startswith("Pick"))
-IMG_MODE["mode"] = "refuse"
 with Stall() as st:
     installed_tab.show_installed_mod_detail(w, picked)
     pump(2.0)
 check("opening an installed mod's details does not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
+check("...and the author's own description arrives, without pictures", "Told by the author." in w.installed_detail.toPlainText() and "<img" not in w.installed_detail.toHtml(), w.installed_detail.toPlainText())
+shot(w._installed_detail_popup, "installed_details")
 find36 = installed_tab.find_best_catalog_match_global
 installed_tab.find_best_catalog_match_global = lambda name: {
     **(find36(name) or {}), "link": "https://sp-mod.com/mod/1/x",
@@ -3482,8 +3398,7 @@ with Stall() as st:
 check("the dependency audit keeps the window alive", st.worst < STALL_OK, f"{st.worst:.2f}s")
 check("no request of any kind was made on the UI thread", not NET["on_ui"], (len(NET["on_ui"]), NET["on_ui"][:3]))
 
-(widgets36.urlopen_with_certs, deps36.urlopen_retry, _sw36.urlopen_retry, matching36.urlopen_with_certs,
- browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog) = _saved36
+(deps36.api_get, matching36.api_get, _sw36.urlopen_retry, browse36.fetch_mod_dependencies_sync, browse36.StageInstallDialog) = _saved36
 w.load_installed_mods()
 idle()
 
@@ -3569,7 +3484,7 @@ GATE["hold"] = None
 settled()
 check("#41 then all six for your version are listed, newest first, and the message is gone", titles41() == nums(806, 805, 804, 803, 802, 801) and w.load_banner.isHidden(), titles41())
 check("#41 only your version was asked for", all("filter[spt_version]=4.1.6" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
-check("#41 the dropdown lists yours, the others newest first, then all", [w.combo_version.itemText(i) for i in range(w.combo_version.count())] == ["My SPT (4.1.6)", "SPT 5.0.1", "SPT 4.0.13", "SPT 3.11.4", "All versions (bigger download)"], [w.combo_version.itemText(i) for i in range(w.combo_version.count())])
+check("#41 the dropdown lists yours, then all, then the others newest first", [w.combo_version.itemText(i) for i in range(w.combo_version.count())] == ["My SPT (4.1.6)", "All versions (bigger download)", "SPT 5.0.1", "SPT 4.0.13", "SPT 3.11.4"], [w.combo_version.itemText(i) for i in range(w.combo_version.count())])
 SORTS = {"Newest": (806, 805, 804, 803, 802, 801), "Recently Updated": (801, 806, 805, 803, 804, 802), "Most Downloaded": (806, 805, 804, 803, 802, 801),
          "Most Favorited": (802, 803, 804, 805, 806, 801), "Most Endorsed": (801, 803, 804, 805, 806, 802)}
 for name_, want_ in SORTS.items():

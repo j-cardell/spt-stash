@@ -18,7 +18,6 @@ PRESETS_DIR = CONFIG_DIR / "presets"
 
 CACHE_DIR = Path.home() / ".cache" / "spt-mod-manager"
 CATALOG_CACHE_FILE = CACHE_DIR / "catalog.json"  # every mod seen so far; which ones fit which SPT is in catalog_scopes.json
-IMAGE_CACHE_DIR = CACHE_DIR / "images"
 DOWNLOADS_CACHE_DIR = CACHE_DIR / "downloads"
 SERVER_LOG = CACHE_DIR / "server.log"  # stdout/stderr of the server we start, so crashes are visible
 
@@ -122,7 +121,6 @@ def ensure_dirs() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     PRESETS_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     DOWNLOADS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     STAGED_CLIENT.mkdir(parents=True, exist_ok=True)
     STAGED_SERVER.mkdir(parents=True, exist_ok=True)

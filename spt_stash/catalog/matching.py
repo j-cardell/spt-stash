@@ -6,10 +6,9 @@ import re
 import urllib.parse
 
 from .. import paths
-from ..catalog.http import urlopen_with_certs
-from ..staging.metadata import save_mod_meta
+from ..staging.metadata import load_mod_meta
 from .aliases import ALIASES
-from .forgecompat import mod_id_from_link
+from .forgecompat import api_get, mod_id_from_link
 
 _catalog_cache = (None, [], {})
 
@@ -89,37 +88,26 @@ def find_exact_catalog_match(name, mods=None):
     return None
 
 
-def resolve_author_profile_url(mod_dict):
-    from ..staging.metadata import load_mod_meta
+def author_url(owner):
+    """The Forge page of a mod's owner ({"id", "name"} from the API), or "". The id decides; a wrong name part redirects."""
+    if not isinstance(owner, dict) or type(owner.get("id")) is not int:
+        return ""
+    slug = re.sub(r"[^a-z0-9]+", "-", str(owner.get("name") or "").lower()).strip("-")
+    return f"https://sp-mod.com/user/{owner['id']}/{slug or 'author'}"
 
+
+def resolve_author_profile_url(mod_dict):
     staged_p = mod_dict.get("staged_path")
     meta = (load_mod_meta(staged_p) or {}) if staged_p else {}
-    if meta.get("author_link"):
-        return meta.get("author_link")
-
-    matched = find_best_catalog_match_global(mod_dict["name"])
-    mod_url = meta.get("link") or (matched.get("link") if matched else None)
-
-    if mod_url:
+    matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod_dict["name"]) or {}
+    if matched.get("author_url"):
+        return matched["author_url"]
+    mod_id = mod_id_from_link(meta.get("link") or matched.get("link"))
+    if mod_id:
         try:
-            raw_html = urlopen_with_certs(mod_url, timeout=6).read().decode("utf-8")
-            user_links = re.findall(
-                r"href=[\\'\"](https?://sp-mod\.com/user/\d+/[^\\'\"]+|/user/\d+/[^\\'\"]+)[\\'\"]",
-                raw_html,
-            )
-            if user_links:
-                profile_url = user_links[0]
-                if profile_url.startswith("/"):
-                    profile_url = f"https://sp-mod.com{profile_url}"
-
-                meta["author_link"] = profile_url
-                if mod_dict.get("client_staged"):
-                    save_mod_meta(mod_dict["client_staged"], meta)
-                if mod_dict.get("server_staged"):
-                    save_mod_meta(mod_dict["server_staged"], meta)
-                return profile_url
+            url = author_url(api_get(f"/mod/{mod_id}", timeout=6).get("owner"))
+            if url:
+                return url
         except Exception:
             pass
-
-    author_str = meta.get("author") or (matched.get("creator") if matched else "Community")
-    return f"https://sp-mod.com/mods?query={urllib.parse.quote(author_str)}"
+    return f"https://sp-mod.com/mods?query={urllib.parse.quote(meta.get('author') or matched.get('creator') or 'Community')}"

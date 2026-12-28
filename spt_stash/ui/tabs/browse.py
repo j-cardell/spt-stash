@@ -37,7 +37,7 @@ from ...system.hardware import detect_installed_spt_version
 from ...version import spt_compatible
 from ..dialogs import StageInstallDialog
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
-from ..widgets import ModItemDelegate, RemoteImageTextBrowser, SearchField, ThemedComboBox, WrapLabel, _nav_pixmap
+from ..widgets import DetailBrowser, ModItemDelegate, SearchField, ThemedComboBox, WrapLabel, _nav_pixmap
 
 
 def setup_browse_tab(self):
@@ -166,7 +166,7 @@ def setup_browse_tab(self):
     self.detail_action_card.setVisible(False)
     right_layout.addWidget(self.detail_action_card)
 
-    self.web_detail = RemoteImageTextBrowser()
+    self.web_detail = DetailBrowser()
     self.web_detail.setOpenExternalLinks(True)
     self.web_detail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # Qt rounds the tile widths up to 1px too wide
     self.web_detail.setStyleSheet(
@@ -235,19 +235,19 @@ def _browse_scope(self):
 
 
 def _fill_versions(self):
-    """Fill the version dropdown (yours first, every version last) and select what this profile had chosen."""
+    """Fill the version dropdown (yours first, then all of them, then each) and select what this profile had chosen."""
     mine, known = forge_version(getattr(self, "installed_spt_ver", None)), spt_versions()
     if mine:
         first = f"My SPT ({mine})"
     else:
         first = f"Newest SPT ({known[0]}), yours is unknown" if known else "Your SPT version is unknown"
     self.listed_versions = known
-    items = [(first, "")] + [(f"SPT {v}", v) for v in known if v != mine] + [("All versions (bigger download)", ALL)]
+    items = [(first, ""), ("All versions (bigger download)", ALL)] + [(f"SPT {v}", v) for v in known if v != mine]
     chosen = config.load_config().get("browse_spt") or ""
     if chosen == mine:
         chosen = ""
     if chosen and chosen not in [v for _, v in items]:
-        items.insert(-1, (f"SPT {chosen}", chosen))  # chosen before; the Forge's own list is not here (yet)
+        items.append((f"SPT {chosen}", chosen))  # chosen before; the Forge's own list is not here (yet)
     combo = self.combo_version
     combo.blockSignals(True)
     combo.clear()
@@ -602,13 +602,13 @@ def render_mod_detail_html(self, mod):
         rows.append(("License", html.escape(mod["license"])))
     if mod.get("virustotal"):
         rows.append(("VirusTotal", link(mod["virustotal"], "View scan")))  # we never read the result, so no "clean"
-    if mod.get("has_ai"):
-        rows.append(("AI", "Includes AI-generated content"))
     if mod.get("guid"):
         rows.append(("GUID", f"<span style='font-family:monospace; color:{TEXT_MUTED};'>{html.escape(mod['guid'])}</span>"))
     if rows:
         out += _section("DETAILS") + "<table cellspacing='0' cellpadding='3' style='font-size:12px;'>"
         out += "".join(f"<tr><td width='80' style='color:{TEXT_MUTED};'>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
+    if mod.get("about"):
+        out += _section("ABOUT") + mod["about"]
     return out
 
 

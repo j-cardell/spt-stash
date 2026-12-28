@@ -18,10 +18,7 @@ def https_context():
 
 def urlopen_with_certs(url, timeout=8):
     """Open a URL using the certifi CA bundle; falls back to system defaults on SSL errors."""
-    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)", "Referer": "https://sp-mod.com/"}
-    if url.startswith("https://sp-mod.com/api/"):  # the API asks apps to say who they are
-        headers = {"User-Agent": f"SPT-Stash/{__version__}", "Accept": "application/json"}
-    req = urllib.request.Request(url, headers=headers)
+    req = urllib.request.Request(url, headers={"User-Agent": f"SPT-Stash/{__version__}"})  # the Forge asks apps to say who they are
     try:
         return urllib.request.urlopen(req, context=https_context(), timeout=timeout)
     except ssl.SSLError:

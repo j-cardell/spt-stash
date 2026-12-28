@@ -11,7 +11,6 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from .. import paths
-from ..catalog.dependencies import fetch_mod_dependencies_sync
 from ..catalog.http import urlopen_retry
 from ..catalog.matching import find_best_catalog_match_global, find_exact_catalog_match
 from ..paths import DOWNLOADS_CACHE_DIR
@@ -221,7 +220,6 @@ class ModInstallerThread(QThread):
                     "link": matched.get("link", ""),
                     "author": matched.get("creator", "Community"),
                     "version": version,
-                    "image_url": matched.get("image_url", ""),
                     "category": matched.get("category", "Other"),
                     "description": matched.get("description", ""),
                     "source": "local_archive_matched",
@@ -233,7 +231,6 @@ class ModInstallerThread(QThread):
                     "link": "",
                     "author": "Local Archive",
                     "version": version,
-                    "image_url": "",
                     "category": "Custom Local Mod",
                     "description": f"Locally installed archive package ({self.archive_path.name})",
                     "source": "local_archive_unlisted",
@@ -345,40 +342,6 @@ class ModInstallerThread(QThread):
 
             create_relative_symlink(target_staged, live_dir / item.name)
             self._save_staged_metadata(target_staged)
-
-
-class FikaSyncThread(QThread):
-    updated = Signal(str, str)
-
-    def __init__(self, mods_to_check, parent=None):
-        super().__init__(parent)
-        self.mods_to_check = mods_to_check
-
-    def run(self):
-        for mod in self.mods_to_check:
-            if self.isInterruptionRequested():  # the window is closing
-                return
-            name = mod.get("name")
-            if not name:
-                continue
-            staged_p = mod.get("staged_path")
-            matched = find_best_catalog_match_global(name)
-            if matched and matched.get("link"):
-                try:
-                    # Best effort and quick (short timeout, no backoff) so closing the window never waits long on it.
-                    fetch_mod_dependencies_sync(matched, timeout=3)
-                    self.msleep(500)  # one page per mod: pace it so this and the dependency audit don't trip the rate limit
-                    f_stat = matched.get("fika_status")
-                    if f_stat and f_stat != "Unknown":
-                        meta = load_mod_meta(staged_p) or {}
-                        meta["fika_status"] = f_stat
-                        if mod.get("client_staged"):
-                            save_mod_meta(mod["client_staged"], meta)
-                        if mod.get("server_staged"):
-                            save_mod_meta(mod["server_staged"], meta)
-                        self.updated.emit(name, f_stat)
-                except Exception as e:
-                    logger.warning("Failed to persist fika status for %s: %s", name, e)
 
 
 class ModDownloaderThread(QThread):
