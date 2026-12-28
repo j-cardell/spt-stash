@@ -95,7 +95,6 @@ for j, (title, author, ver, spt, dl, en, cat, desc) in enumerate(BROWSE):
                        "category": cat, "description": desc, "date": ""})
 BROWSE_IDS |= {100 + i for i in range(len(MODS))}
 json.dump(catalog, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
-(HOME / ".cache/spt-mod-manager/catalog.full").touch()
 json.dump({"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script": str(SPT / "SPT_Runtime/SPT.Server.Linux"),
            "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_mangohud": True,
            "enable_fsr4": True, "enable_dxvk_async": True, "enable_cpu_pinning": True, "enable_nvidia_opts": False,
@@ -173,7 +172,7 @@ w.remote_mods = json.load(open(HOME / ".cache/spt-mod-manager/catalog.json"))
 w.forge_ids = BROWSE_IDS  # what the Forge says fits 4.1.6
 w.nav_buttons[2].click()
 pump(0.8)
-w.chk_installed_version.setChecked(True)
+w.load_banner.hide()  # there is no Forge to load from in here
 w.browse_search.setText("")
 w.filter_remote_mods()
 pump(1.0)

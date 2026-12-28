@@ -7,10 +7,10 @@ import re
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
-    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ... import paths
+from ... import config, paths
 from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync
 from ...catalog.forgecompat import (
     compatible_mod_ids,
@@ -30,7 +30,7 @@ from ...catalog.forgecompat import (
     last_releases,
     mod_id_from_link,
 )
-from ...catalog.workers import ForgeQueryThread, RSSFetcherThread
+from ...catalog.workers import ALL, CatalogThread, ForgeQueryThread, scope_ids, spt_versions
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
@@ -63,29 +63,46 @@ def setup_browse_tab(self):
             "Sort: Newest",
             "Sort: Recently Updated",
             "Sort: Most Downloaded",
-            "Sort: Most Favourited",
+            "Sort: Most Favorited",
             "Sort: Most Endorsed",
         ]
     )
     self.combo_sort.currentTextChanged.connect(self.filter_remote_mods)
     filter_layout.addWidget(self.combo_sort)
 
-    self.chk_installed_version = QCheckBox()
-    self.chk_installed_version.setStyleSheet(f"font-weight: 600; color: {TEXT_MUTED};")
-    self.chk_installed_version.setChecked(True)
-    self.chk_installed_version.toggled.connect(self.filter_remote_mods)
-    filter_layout.addWidget(self.chk_installed_version)
+    self.combo_version = ThemedComboBox()
+    self.combo_version.setToolTip("Which SPT version to list mods for. The first time, another version is downloaded from the Forge")
+    self.combo_version.currentIndexChanged.connect(lambda _: _on_version_chosen(self))
+    filter_layout.addWidget(self.combo_version)
 
     btn_fetch = QPushButton("Refresh")
     btn_fetch.setIcon(QIcon(_nav_pixmap("refresh", size=14, color=TEXT_MUTED)))
     btn_fetch.setIconSize(QSize(14, 14))
     btn_fetch.setProperty("role", "ghost")
     btn_fetch.setProperty("size", "sm")
-    btn_fetch.setToolTip("Refresh catalog feed")
+    btn_fetch.setToolTip("Download this list from the Forge again")
     btn_fetch.clicked.connect(lambda: self.fetch_remote_mods(force_refresh=True))
     filter_layout.addWidget(btn_fetch)
 
     layout.addLayout(filter_layout)
+
+    self.load_banner = QFrame()
+    self.load_banner.setObjectName("loadBanner")
+    self.load_banner.setStyleSheet(f"QFrame#loadBanner {{ background-color: {SURFACE}; border: 1px solid {BORDER}; border-radius: 8px; }}")
+    banner_layout = QHBoxLayout(self.load_banner)
+    banner_layout.setContentsMargins(14, 8, 10, 8)
+    self.lbl_load = QLabel()
+    self.lbl_load.setWordWrap(True)
+    self.lbl_load.setTextFormat(Qt.RichText)
+    self.lbl_load.setStyleSheet(f"background: transparent; color: {TEXT_MUTED}; font-size: 12px;")
+    banner_layout.addWidget(self.lbl_load, 1)
+    self.btn_cancel_load = QPushButton("Cancel")
+    self.btn_cancel_load.setProperty("role", "ghost")
+    self.btn_cancel_load.setProperty("size", "sm")
+    self.btn_cancel_load.clicked.connect(lambda: _cancel_load(self))
+    banner_layout.addWidget(self.btn_cancel_load)
+    self.load_banner.hide()
+    layout.addWidget(self.load_banner)
 
     splitter = QSplitter(Qt.Horizontal)
     splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {BORDER}; width: 1px; }}")
@@ -162,21 +179,25 @@ def setup_browse_tab(self):
     splitter.setCollapsible(1, False)
     splitter.setSizes([430, 570])
 
-    layout.addWidget(splitter)
+    layout.addWidget(splitter, 1)  # the message above it takes only what its text needs
 
+    self.scope_ids, self.first_load = None, False  # the ids of the list shown; whether that list is still being loaded for the first time
+    self.previous_choice = None  # the version to go back to when a first load is canceled
     self.set_installed_spt_ver(detect_installed_spt_version())
     self.fetch_remote_mods(force_refresh=False)
 
 
 def set_installed_spt_ver(self, ver, refresh=True):
-    """Remember the installed SPT version (None = unreadable) and relabel the Browse filter.
+    """Remember the installed SPT version (None = unreadable), relabel the Browse dropdown and load that version's list.
 
     The Installed tab's update badges follow it; pass refresh=False when the caller reloads that tab right after."""
     self.installed_spt_ver = ver
-    self.chk_installed_version.setText(f"Filter for Installed ({ver})" if ver else "Filter for Installed")
-    self.chk_installed_version.setToolTip("Hides mods the Forge does not list as compatible with your SPT version")
-    self.forge_ids = None  # the Forge's exact list for this version; until it arrives the badge rule filters
-    if ver:
+    _fill_versions(self)
+    self.forge_ids = scope_ids(forge_version(ver))  # the Forge's exact list for this version; until it arrives the badge rule filters
+    if hasattr(self, "rss_thread") and _browse_scope(self) != self.loading_scope:
+        self.previous_choice = None
+        self.fetch_remote_mods()
+    if ver and self.forge_ids is None:
         run_forge(self, lambda stop: compatible_mod_ids(ver, stop=stop), lambda ids: _got_forge_ids(self, ver, ids))
     if hasattr(self, "remote_mods"):
         self.filter_remote_mods()
@@ -203,30 +224,150 @@ def _got_forge_ids(self, ver, ids):
     if ids is None or ver != getattr(self, "installed_spt_ver", None):
         return  # unknown, or the version changed while asking
     self.forge_ids = ids
-    if hasattr(self, "remote_mods") and self.chk_installed_version.isChecked():
+    if hasattr(self, "remote_mods") and _browse_scope(self) != ALL:
         self.filter_remote_mods()
 
 
-def fetch_remote_mods(self, force_refresh=False):
-    self.list_remote.clear()
-    self.web_detail.setHtml(f"<h3 style='color:{TEXT_MUTED}; text-align:center; margin-top:40px;'>Loading catalog...</h3>")
+def _browse_scope(self):
+    """The SPT version Browse lists: '4.1.6', ALL, or None when yours is unknown and the Forge was never asked."""
+    choice = self.combo_version.currentData()
+    return choice or forge_version(getattr(self, "installed_spt_ver", None)) or next(iter(spt_versions()), None)
 
-    self.rss_thread = RSSFetcherThread(self)
-    self.rss_thread.force_refresh = force_refresh
-    self.rss_thread.progress.connect(
-        lambda p: self.web_detail.setHtml(f"<h3 style='color:{TEXT_MUTED}; text-align:center; margin-top:40px;'>{p}</h3>")
-    )
-    self.rss_thread.fetched.connect(self.on_remote_mods_fetched)
-    self.rss_thread.error.connect(
-        lambda err: self.web_detail.setHtml(
-            f"<h3 style='color:{DANGER}; text-align:center; margin-top:40px;'>Error fetching catalog: {err}</h3>"
+
+def _fill_versions(self):
+    """Fill the version dropdown (yours first, every version last) and select what this profile had chosen."""
+    mine, known = forge_version(getattr(self, "installed_spt_ver", None)), spt_versions()
+    if mine:
+        first = f"My SPT ({mine})"
+    else:
+        first = f"Newest SPT ({known[0]}), yours is unknown" if known else "Your SPT version is unknown"
+    self.listed_versions = known
+    items = [(first, "")] + [(f"SPT {v}", v) for v in known if v != mine] + [("All versions (bigger download)", ALL)]
+    chosen = config.load_config().get("browse_spt") or ""
+    if chosen == mine:
+        chosen = ""
+    if chosen and chosen not in [v for _, v in items]:
+        items.insert(-1, (f"SPT {chosen}", chosen))  # chosen before; the Forge's own list is not here (yet)
+    combo = self.combo_version
+    combo.blockSignals(True)
+    combo.clear()
+    for text, value in items:
+        combo.addItem(text, value)
+    combo.setCurrentIndex([v for _, v in items].index(chosen))
+    combo.blockSignals(False)
+
+
+def _on_version_chosen(self):
+    if not self.first_load:  # else what was shown before is still the one to go back to
+        self.previous_choice = config.load_config().get("browse_spt") or ""
+    _save_choice(self, self.combo_version.currentData())
+    self.fetch_remote_mods()
+
+
+def _save_choice(self, choice):
+    cfg = config.load_config()
+    cfg["browse_spt"] = choice
+    config.save_config(cfg)
+
+
+def _cancel_load(self):
+    """Stop loading a list; one that was never here before is left again for the version shown before it."""
+    self.rss_thread.dropped = True
+    self.rss_thread.requestInterruption()
+    self.load_banner.hide()
+    if self.first_load:
+        _save_choice(self, self.previous_choice)
+        self.previous_choice = None
+        _fill_versions(self)
+        self.fetch_remote_mods()
+
+
+def _can_cancel(self):
+    return not self.first_load or self.previous_choice is not None
+
+
+def _show_load(self, title, line, cancel=False):
+    self.lbl_load.setText(f"<b style='color:{TEXT};'>{title}</b><br/>{line}")
+    self.btn_cancel_load.setVisible(cancel)
+    self.load_banner.show()
+
+
+def _on_catalog_page(self, mods, ids, total):
+    """Another page of a list that is being loaded: show what there is so far and how far it is."""
+    scope = _browse_scope(self)
+    name = "every SPT version" if scope == ALL else f"SPT {html.escape(scope or '')}"
+    if self.first_load:
+        slow = "a minute or so" if total > 1500 else "a little while"
+        line = (
+            f"This can take {slow}. The Forge only sends 50 mods at a time and limits apps to 300 requests a minute, so Stash paces "
+            "itself to stay well under that. You only have to wait for this once, and you can keep browsing while it loads."
         )
-    )
-    self.rss_thread.start()
+        self.scope_ids = ids
+    else:
+        line = "Downloading the whole list again. You can keep browsing while it loads."
+    _show_load(self, f"Loading mods for {name}", f"{line}<br/><b>{len(ids):,} of {total:,} loaded</b>", _can_cancel(self))
+    self.on_remote_mods_fetched(mods, refresh=False)
 
 
-def on_remote_mods_fetched(self, items):
+def fetch_remote_mods(self, force_refresh=False):
+    """Bring the list for the chosen SPT version up to date, showing what is saved of it at once."""
+    old = getattr(self, "rss_thread", None)
+    if old is not None and old.isRunning():
+        old.dropped = True  # what it still had to say is about another list
+        old.requestInterruption()
+    else:
+        old = None
+    self.loading_scope = scope = _browse_scope(self)
+    saved = scope_ids(scope)
+    self.first_load = saved is None
+    self.scope_ids = None if scope == ALL else saved
+    if self.first_load and scope != ALL and scope != forge_version(self.installed_spt_ver):
+        self.scope_ids = set()  # nothing yet: what is saved is for other versions
+    self.load_banner.hide()
+    if getattr(self, "remote_mods", None):
+        self.filter_remote_mods()
+    else:
+        self.web_detail.setHtml(f"<h3 style='color:{TEXT_MUTED}; text-align:center; margin-top:40px;'>Loading catalog...</h3>")
+
+    thread = self.rss_thread = CatalogThread(scope, self)
+    thread.after = old
+    thread.dropped = False
+    thread.force_refresh = force_refresh
+    thread.show_cache = not getattr(self, "remote_mods", None)
+
+    def current(slot):
+        return lambda *args: None if thread.dropped else slot(*args)
+
+    def loaded(mods):
+        self.load_banner.hide()
+        self.on_remote_mods_fetched(mods)
+
+    def failed(err):
+        if self.first_load and not self.scope_ids:
+            self.scope_ids = None  # the badge rule can still pick out some of what is saved
+            self.filter_remote_mods()
+        what = "What was saved before is still listed." if self.remote_mods else "There is nothing saved to show yet."
+        _show_load(self, "Couldn't load this list from the Forge", f"{what} Refresh tries again. ({html.escape(err)})")
+
+    thread.fetched.connect(current(loaded))
+    thread.page.connect(current(lambda mods, ids, total: _on_catalog_page(self, mods, ids, total)))
+    thread.waiting.connect(current(lambda s: _show_load(self, "The Forge asked us to slow down", f"Carrying on in {s}s.", _can_cancel(self))))
+    thread.error.connect(current(failed))
+    thread.start()
+
+
+def on_remote_mods_fetched(self, items, refresh=True):
     self.remote_mods = items
+    if self.listed_versions != spt_versions():
+        _fill_versions(self)  # the Forge's list of versions arrived
+    scope = _browse_scope(self)
+    saved = scope_ids(scope) if refresh else None
+    if saved is not None:
+        self.first_load = False
+        self.loading_scope = scope
+        self.scope_ids = None if scope == ALL else saved
+        if scope == forge_version(self.installed_spt_ver):
+            self.forge_ids = saved
 
     site_categories = [
         "Equipment",
@@ -245,6 +386,7 @@ def on_remote_mods_fetched(self, items):
     ]
     present_categories = set(m.get("category", "Other") for m in items)
 
+    chosen = self.combo_category.currentText()
     self.combo_category.blockSignals(True)
     self.combo_category.clear()
     self.combo_category.addItem("All Categories")
@@ -254,10 +396,11 @@ def on_remote_mods_fetched(self, items):
     for c in sorted(list(present_categories)):
         if c not in site_categories and c != "All Categories":
             self.combo_category.addItem(c)
+    self.combo_category.setCurrentIndex(max(0, self.combo_category.findText(chosen)))
     self.combo_category.blockSignals(False)
 
     self.filter_remote_mods()
-    if hasattr(self, "refresh_update_badges") and hasattr(self, "table_mods"):
+    if refresh and hasattr(self, "refresh_update_badges") and hasattr(self, "table_mods"):
         self.refresh_update_badges()  # a catalog that just synced may know newer releases
 
 
@@ -265,18 +408,19 @@ def filter_remote_mods(self):
     query = self.browse_search.text().lower().strip()
     cat = self.combo_category.currentText()
     sort_mode = self.combo_sort.currentText() if hasattr(self, "combo_sort") else "Sort: Newest"
-    only_compatible = self.chk_installed_version.isChecked() if hasattr(self, "chk_installed_version") else False
-    installed_ver = getattr(self, "installed_spt_ver", None)
-    forge_ids = getattr(self, "forge_ids", None)
+    scope = _browse_scope(self)
+    is_mine = scope == forge_version(getattr(self, "installed_spt_ver", None))
+    ids = self.forge_ids if is_mine and self.forge_ids is not None else self.scope_ids
+    partial = is_mine and self.first_load and self.forge_ids is None  # some of your list: the badge rule fills in the rest
 
     filtered = []
     for mod in self.remote_mods:
-        if only_compatible:
+        if scope and scope != ALL:
             mod_id = mod_id_from_link(mod.get("link"))
-            if forge_ids is not None and mod_id is not None:
-                if mod_id not in forge_ids:
+            if ids is None or mod_id is None or (partial and mod_id not in ids):
+                if not spt_compatible(scope, mod.get("spt_version", "")):
                     continue
-            elif not spt_compatible(installed_ver, mod.get("spt_version", "")):
+            elif mod_id not in ids:
                 continue
         if cat != "All Categories" and mod["category"] != cat:
             continue
@@ -287,8 +431,14 @@ def filter_remote_mods(self):
     # Apply sorting
     if sort_mode == "Sort: Most Downloaded":
         filtered.sort(key=lambda x: x.get("downloads", 0), reverse=True)
-    elif sort_mode == "Sort: Most Endorsed" or sort_mode == "Sort: Most Favourited":
+    elif sort_mode == "Sort: Most Endorsed":
         filtered.sort(key=lambda x: x.get("endorsements", 0), reverse=True)
+    elif sort_mode == "Sort: Most Favorited":
+        filtered.sort(key=lambda x: x.get("favorites", 0), reverse=True)
+    elif sort_mode == "Sort: Recently Updated":
+        filtered.sort(key=lambda x: x.get("updated", ""), reverse=True)
+    else:
+        filtered.sort(key=lambda x: x.get("date", ""), reverse=True)  # stable: without dates the catalog's order stays
 
     if filtered and self.list_remote.count() == len(filtered) and filtered == self.shown_mods:
         self.list_remote.viewport().update()  # same mods: only their installed state may differ
@@ -316,8 +466,10 @@ def filter_remote_mods(self):
     # Reset detail pane to empty state when the selected mod is no longer listed.
     self.on_remote_mod_selected()
     title, line = "No mod selected", "Select a mod from the list to view details, dependencies, and install options."
-    if only_compatible and installed_ver and self.remote_mods and not filtered and not query and cat == "All Categories":
-        title, line = "Nothing to show", f'No mods are listed for {html.escape(installed_ver)} yet. Untick "Filter for Installed" to see everything.'
+    if scope and scope != ALL and self.remote_mods and not filtered and not query and cat == "All Categories":
+        title, line = "Loading...", f"Getting the mods for SPT {html.escape(scope)} from the Forge."
+        if not (self.first_load and self.scope_ids is not None and not self.scope_ids):
+            title, line = "Nothing to show", f"No mods are listed for SPT {html.escape(scope)} yet. Pick another SPT version above to see more."
     self.web_detail.setHtml(f"""
         <div style='color:{TEXT_MUTED}; text-align:center; padding:48px 24px; font-size:14px;'>
             <div style='font-size:28px; margin-bottom:12px;'></div>
@@ -340,7 +492,7 @@ def _look_up_your_release(self, mod):
     """Ask the Forge, once, which release fits when this mod's page badge is not your SPT version, then redraw the card."""
     ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(mod.get("link"))
     badge = forge_version(mod.get("spt_version", ""))
-    if not ver or mod_id is None or not badge or badge == forge_version(ver) or last_releases(mod_id, ver) is not None:
+    if not ver or mod_id is None or not badge or forge_version(ver) in (mod.get("spt_versions") or [badge]) or last_releases(mod_id, ver) is not None:
         return  # a release badged for exactly your SPT fits, and an answer we already hold needs no request
 
     def show(rel):
@@ -362,7 +514,7 @@ def _section(title):
 
 
 def _bar_row(color, left, right=""):
-    """A full-width row with a coloured edge. Qt's rich text has no borders or radii on a div, so it is a table."""
+    """A full-width row with a colored edge. Qt's rich text has no borders or radii on a div, so it is a table."""
     right_td = f"<td bgcolor='{SURFACE_2}' align='right' style='padding:9px 12px; font-size:12px; color:{color};'>{right}</td>" if right else ""
     return (
         f"<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:6px;'><tr><td width='4' bgcolor='{color}'></td>"
@@ -371,7 +523,7 @@ def _bar_row(color, left, right=""):
 
 
 def _stat_tiles(tiles):
-    """[(value, label, colour)] as a row of tiles, all the way across."""
+    """[(value, label, color)] as a row of tiles, all the way across."""
     cells = []
     for value, label, color in tiles:
         width = " width='23%'" if len(cells) < len(tiles) - 1 else ""  # the last one takes what is left
@@ -401,7 +553,7 @@ def _summary(mod):
     """The one-line summary out of a catalog description, which wraps it in a heading, an image and a link."""
     body = re.split(r"<hr\s*/?>", mod.get("description", ""), maxsplit=1)[-1]
     body = re.sub(r"<p[^>]*>\s*<a[^>]*sp-mod\.com[^>]*>.*?</a>\s*</p>", "", body, flags=re.DOTALL)
-    return re.sub(r"<[^>]+>", "", body).strip()
+    return html.unescape(re.sub(r"<[^>]+>", "", body)).strip()
 
 
 def render_mod_detail_html(self, mod):
@@ -417,7 +569,7 @@ def render_mod_detail_html(self, mod):
         fika = ("Unknown", "works with Fika", TEXT_MUTED)
 
     spt, mine = mod.get("spt_version", ""), getattr(self, "installed_spt_ver", None)
-    exact = bool(mine) and forge_version(spt) == forge_version(mine)  # green only when listed for exactly your version
+    exact = bool(mine) and forge_version(mine) in (mod.get("spt_versions") or [forge_version(spt)])  # green only when listed for exactly your version
     out += _stat_tiles(
         [
             (_short_count(mod.get("downloads", 0)), "downloads", TEXT),
@@ -524,6 +676,8 @@ def on_dependencies_fetched(self, mod_info, deps):
         return
 
     mod_info["dependencies"] = deps
+    if not self.list_remote.selectedItems():
+        return  # another list came up meanwhile, without this mod
     self.web_detail.setHtml(self.render_mod_detail_html(mod_info))
 
 

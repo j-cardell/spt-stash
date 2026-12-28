@@ -265,7 +265,7 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertEqual(win.tabs.count(), 5)
         self.assertEqual(len(win.nav_buttons), 5)
         self.assertTrue(hasattr(win, "toast"))
-        self.assertTrue(win.server_dot.text().strip())  # the status dot must actually have a glyph to colour
+        self.assertTrue(win.server_dot.text().strip())  # the status dot must actually have a glyph to color
         # Test toast helper methods
         win.toast.info("Testing headless toast")
         win.close()
@@ -397,40 +397,191 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertFalse(version.is_version_newer("1.8.0", "1.8.0.0"))  # same version
         self.assertTrue(version.is_version_newer("1.8.1", "1.8.0.0"))
 
-    def test_catalog_parse_merge_and_sync(self):
+    @staticmethod
+    def _api_mod(i, updated="2026-01-01", ver="1.0.0", spt="4.1.6", name=None, **extra):
+        return {
+            "id": i, "name": name or f"Mod {i}", "detail_url": f"https://sp-mod.com/mod/{i}/m{i}", "teaser": f"Tea & <b>{i}</b>", "updated_at": updated,
+            "published_at": "2025-01-01", "downloads": 5, "favourites_count": 2, "endorsements_count": 9, "owner": {"id": 1, "name": "tester"},
+            "category": {"title": "Weapons"}, "thumbnail": "",
+            "versions": [{"version": ver, "link": f"https://sp-mod.com/mod/download/{i}/m{i}/{ver}/77", "spt_version_constraint": spt}], **extra,
+        }
+
+    def test_api_entry(self):
         from spt_stash.catalog import workers as W
 
-        def block(i, slug, title, ver):
-            return (
-                f'<a href="https://sp-mod.com/mod/{i}/{slug}"><span class="group-hover:underline">{title}</span>'
-                f'<span class="text-nowrap font-light text-gray-400">{ver}</span>Created by tester</a>'
-            )
+        known = ["5.0.1", "5.0.0", "4.1.7", "4.1.6", "4.0.13"]
+        e = W.api_entry(self._api_mod(3, spt="~5.0.0 || ~4.1.6"), known)
+        self.assertEqual((e["title"], e["creator"], e["category"], e["version"]), ("Mod 3", "tester", "Weapons", "1.0.0"))
+        self.assertEqual((e["spt_version"], e["spt_versions"]), ("SPT 4.1.7 / 5.0.1", ["4.1.6", "4.1.7", "5.0.0", "5.0.1"]))
+        self.assertTrue(version.spt_compatible("SPT 4.1.6", e["spt_version"]) and version.spt_compatible("SPT 5.0.1", e["spt_version"]))
+        self.assertEqual((e["favorites"], e["endorsements"]), (2, 9))
+        self.assertEqual(e["description"], "<p>Tea &amp; &lt;b&gt;3&lt;/b&gt;</p>")  # shown as text, never as markup
+        self.assertIsNone(W.api_entry(self._api_mod(3, versions=[]), known))  # nothing to install
+        self.assertIsNone(W.api_entry(self._api_mod(3, detail_url="https://evil.example/mod/3/x"), known))
+        bad = self._api_mod(3)
+        bad["versions"][0]["link"] = "https://evil.example/x.zip"
+        self.assertEqual(W.api_entry(bad, known)["download_url"], "")  # only the Forge's own links reach the downloader
 
-        page = "".join(block(i, f"m{i}", f"Mod {i}", "1.0.0") for i in (30, 29, 28))
-        entries = W.parse_listing(page)
-        self.assertEqual([e["title"] for e in entries], ["Mod 30", "Mod 29", "Mod 28"])
-        self.assertEqual(entries[0]["download_url"], "https://sp-mod.com/mod/download/30/m30/1.0.0")
+    def test_spt_versions_matching(self):
+        known = ["3.11.4", "4.0.0", "4.0.10", "4.0.13", "4.1.0", "4.1.1", "4.1.3", "4.1.6", "4.1.7", "5.0.0", "5.0.1"]
+        for text, want in (  # every one of these is written like this on the Forge
+            ("4.1.6", ["4.1.6"]), (" 4.0.10 ", ["4.0.10"]), ("", []), (None, []), ("whatever", []),
+            ("~4.1.3", ["4.1.3", "4.1.6", "4.1.7"]), ("~4.1. > 4.1.1", ["4.1.3", "4.1.6", "4.1.7"]),
+            ("~4.0 <4.1.0", ["4.0.0", "4.0.10", "4.0.13"]), ("~4 <4.1.0", ["4.0.0", "4.0.10", "4.0.13"]), (">=4.0 <4.1.0", ["4.0.0", "4.0.10", "4.0.13"]),
+            ("4.0.X", ["4.0.0", "4.0.10", "4.0.13"]), ("5.0.* || 4.0.*", ["4.0.0", "4.0.10", "4.0.13", "5.0.0", "5.0.1"]),
+            ("5.0.0 - 5.0.1", ["5.0.0", "5.0.1"]), (">=5.0.0 <=5.0.1", ["5.0.0", "5.0.1"]), ("~5.0.0 || ~4.1.6", ["4.1.6", "4.1.7", "5.0.0", "5.0.1"]),
+            ("4.1.6, 4.1.7", ["4.1.6", "4.1.7"]), ("^4.1.6", ["4.1.6", "4.1.7"]), ("4.0.0 - 4.1", known[1:9]), ("*", known), (">4.1.6 <4.1.6", []),
+        ):
+            self.assertEqual(version.spt_versions_matching(text, known), want, text)
+        self.assertEqual(version.spt_badge(["4.1.6"]), "SPT 4.1.6")
+        self.assertEqual(version.spt_badge([]), "")
 
-        cache = W.parse_listing(block(29, "m29", "Mod 29", "1.0.0") + block(28, "m28", "Mod 28", "1.0.0"))
-        merged, n_new, n_changed = W.merge_catalog(cache, W.parse_listing(page.replace("Mod 28</span><span class=\"text-nowrap font-light text-gray-400\">1.0.0", "Mod 28</span><span class=\"text-nowrap font-light text-gray-400\">1.1.0")))
-        self.assertEqual((n_new, n_changed), (1, 1))
-        self.assertEqual([m["title"] for m in merged][0], "Mod 30")
+    def _forge(self, d, mods, versions=("5.0.1", "4.1.6"), per=2):
+        """A stand-in for the Forge's API over `mods` (a dict: SPT version or 'all' -> its mods), and the URLs it was asked for."""
+        import urllib.parse
 
-        t = W.RSSFetcherThread()
         calls = []
 
-        def fake(url):
+        def fake(url, timeout=8, tries=4, on_wait=None, stop=None):
             calls.append(url)
-            return page if "order=updated" not in url else block(28, "m28", "Mod 28", "1.0.0")
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            if "/spt/versions" in url:
+                items = [{"version": v, "mod_count": 1} for v in versions]
+            else:
+                items = mods[q.get("filter[spt_version]", "all")]
+                if "filter[id]" in q:
+                    items = [m for m in items if str(m["id"]) in q["filter[id]"].split(",")]
+                if "query" in q:
+                    items = [m for m in items if q["query"].split()[0].lower() in m["name"].lower()]
+                items = sorted(items, key=lambda m: m["updated_at"], reverse=True)
+            n = int(q["page"])
+            body = {"success": True, "data": items[(n - 1) * per:n * per], "meta": {"last_page": max(1, -(-len(items) // per)), "total": len(items)}}
+            return mock.Mock(read=lambda: json.dumps(body).encode())
 
-        t._page = fake
-        with mock.patch.object(W.time, "sleep", lambda s: None):
-            merged, changed = t._sync(W.parse_listing(page))
-            self.assertFalse(changed)
-            self.assertEqual(len(calls), 3)  # newest page + two clean updated pages when nothing changed
+        from spt_stash.catalog import forgecompat as F
+        from spt_stash.catalog import workers as W
+
+        for p in (mock.patch.object(paths, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"), mock.patch.object(paths, "STAGED_CLIENT", Path(d) / "client"),
+                  mock.patch.object(paths, "STAGED_SERVER", Path(d) / "server"), mock.patch.object(F, "urlopen_retry", fake), mock.patch.object(W, "PAGE_DELAY", 0)):
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def _load(self, scope, **attrs):
+        from spt_stash.catalog import workers as W
+
+        t, out = W.CatalogThread(scope), {"fetched": [], "page": [], "error": []}
+        for k, v in attrs.items():
+            setattr(t, k, v)
+        t.fetched.connect(out["fetched"].append)
+        t.page.connect(lambda *a: out["page"].append(a))
+        t.error.connect(out["error"].append)
+        t.run()
+        return out
+
+    def test_catalog_load_sync_and_scopes(self):
+        from spt_stash.catalog import workers as W
+
+        ids = lambda mods: [W.mod_id_from_link(m["link"]) for m in mods]  # noqa: E731
+        with tempfile.TemporaryDirectory() as d:
+            forge = {"4.1.6": [self._api_mod(i, f"2026-01-{i:02d}") for i in range(1, 6)], "all": [self._api_mod(i, f"2026-01-{i:02d}") for i in range(1, 9)]}
+            calls = self._forge(d, forge)
+            self.assertIsNone(W.scope_ids("4.1.6"))
+            out = self._load("4.1.6")
+            self.assertEqual(out["error"], [])
+            self.assertEqual([(len(p[1]), p[2]) for p in out["page"]], [(2, 5), (4, 5), (5, 5)])  # shown as it loads, with the Forge's total
+            self.assertEqual(ids(out["fetched"][-1]), [5, 4, 3, 2, 1])
+            self.assertEqual(W.scope_ids("4.1.6"), {1, 2, 3, 4, 5})
+            self.assertEqual(W.spt_versions(), ["5.0.1", "4.1.6"])
+            self.assertTrue(all("filter[spt_version]=4.1.6" in u for u in calls if "/mods?" in u))
+            # nothing new: one page. An updated and a new mod: only as far as what was already here
             calls.clear()
-            t._page = lambda url: block(1, "a", "A", "1") + block(2, "b", "B", "1")  # ids ascending: site changed
-            self.assertIsNone(t._sync(W.parse_listing(page)))  # falls back to a full fetch
+            out = self._load("4.1.6")
+            self.assertEqual((len(calls), out["page"]), (1, []))
+            forge["4.1.6"][0] = self._api_mod(1, "2026-02-01", ver="2.0.0", name="Renamed", detail_url="https://sp-mod.com/mod/1/renamed")
+            forge["4.1.6"].append(self._api_mod(9, "2026-02-02"))
+            out = self._load("4.1.6")
+            self.assertEqual(ids(out["fetched"][-1]), [9, 5, 4, 3, 2, 1])
+            self.assertEqual([(m["title"], m["version"]) for m in out["fetched"][-1]][-1], ("Renamed", "2.0.0"))
+            self.assertEqual(W.scope_ids("4.1.6"), {1, 2, 3, 4, 5, 9})
+            # another version is a list of its own, and what was here stays
+            forge["all"] = forge["4.1.6"] + [self._api_mod(i, "2020-01-01", spt="3.11.4") for i in (6, 7)]
+            out = self._load(W.ALL)
+            self.assertEqual((W.scope_ids(W.ALL), W.scope_ids("4.1.6")), ({1, 2, 3, 4, 5, 6, 7, 9}, {1, 2, 3, 4, 5, 9}))
+            # a mod the Forge took down leaves the list with the next full load
+            del forge["4.1.6"][1]
+            self._load("4.1.6")
+            self.assertIn(2, W.scope_ids("4.1.6"))
+            self._load("4.1.6", force_refresh=True)
+            self.assertNotIn(2, W.scope_ids("4.1.6"))
+            saved = json.loads((Path(d) / "catalog_scopes.json").read_text())
+            saved["4.1.6"]["full"] -= (W.FULL_REFRESH_DAYS + 1) * 86400
+            (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
+            self.assertEqual(len(self._load("4.1.6")["page"]), 3)  # due again
+            # an unknown installed version gets the newest one the Forge has
+            forge["5.0.1"] = [self._api_mod(20)]
+            self._load(None)
+            self.assertEqual(W.scope_ids("5.0.1"), {20})
+
+    def test_catalog_load_that_does_not_finish_saves_nothing(self):
+        from spt_stash.catalog import forgecompat as F
+        from spt_stash.catalog import workers as W
+
+        with tempfile.TemporaryDirectory() as d:
+            self._forge(d, {"4.1.6": [self._api_mod(i, f"2026-01-{i:02d}") for i in range(1, 6)], "5.0.1": []})
+            real, n = F.urlopen_retry, []
+
+            def dies(url, **kw):
+                n.append(url)
+                if len(n) == 3:
+                    raise OSError("offline")
+                return real(url, **kw)
+
+            old = {"title": "Old", "link": "https://sp-mod.com/mod/50/old", "version": "1", "spt_version": ""}
+            paths.CATALOG_CACHE_FILE.write_text(json.dumps([old]))
+            with mock.patch.object(F, "urlopen_retry", dies):
+                out = self._load("4.1.6")
+            self.assertEqual((out["error"], [m["title"] for m in out["fetched"][0]]), (["offline"], ["Old"]))  # the saved list is still shown
+            self.assertEqual((W.scope_ids("4.1.6"), json.loads(paths.CATALOG_CACHE_FILE.read_text())), (None, [old]))
+            self.assertTrue(self._load("5.0.1")["error"])  # an empty answer is not taken for the list
+            self.assertIsNone(W.scope_ids("5.0.1"))
+            paths.CATALOG_CACHE_FILE.write_text("{broken")
+            self.assertEqual(len(self._load("4.1.6")["fetched"][-1]), 5)
+
+    def test_installed_mods_are_looked_up_whatever_the_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            other = [self._api_mod(70, spt="3.11.4"), self._api_mod(71, spt="3.11.4", name="Quest Tracker"), self._api_mod(72, spt="3.11.4", name="Quest Tracker Extended"),
+                     self._api_mod(73, spt="3.11.4")]
+            calls = self._forge(d, {"4.1.6": [self._api_mod(1)], "all": [self._api_mod(1), *other]}, per=50)
+            for name, meta in (("Linked", {"link": "https://sp-mod.com/mod/70/old-name"}), ("Drakia-QuestTracker", None), ("NotOnTheForge", None),
+                               ("Pinned", {"link": "https://sp-mod.com/mod/73/x", "check_updates": False}), ("Mod 1", None)):
+                (Path(d) / "client" / name).mkdir(parents=True)
+                if meta:
+                    metadata.save_mod_meta(Path(d) / "client" / name, meta)
+            titles = [m["title"] for m in self._load("4.1.6")["fetched"][-1]]
+            self.assertEqual(titles, ["Quest Tracker", "Mod 70", "Mod 1"])  # by id, by name (only an equal one), and the pinned one not at all
+            self.assertEqual(len([u for u in calls if "&query=" in u]), 2)
+            calls.clear()
+            self._load("4.1.6")
+            self.assertEqual([u for u in calls if "&query=" in u], [])  # a name with no answer is not asked again on every start
+
+    def test_catalog_entry_by_link(self):
+        from spt_stash.catalog.matching import catalog_entry
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
+            self.assertIsNone(catalog_entry("https://sp-mod.com/mod/5/a"))
+            paths.CATALOG_CACHE_FILE.write_text(json.dumps([{"title": "A", "link": "https://sp-mod.com/mod/5/new-name"}]))
+            self.assertEqual(catalog_entry("https://sp-mod.com/mod/5/old-name")["title"], "A")
+            self.assertIsNone(catalog_entry(""))
+
+    def test_the_api_is_told_who_is_asking(self):
+        from spt_stash.catalog import http
+
+        sent = []
+        with mock.patch.object(http.urllib.request, "urlopen", lambda req, **kw: sent.append(req.headers)):
+            http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
+        self.assertEqual(sent[0]["User-agent"], f"SPT-Stash/{version.__version__}")
+        self.assertNotIn("Referer", sent[0])
 
     def test_urlopen_retry_backs_off_on_429(self):
         import io
@@ -445,51 +596,7 @@ class TestSPTModManagerCore(unittest.TestCase):
             http.time, "sleep", lambda s: waits.append(s)
         ):
             self.assertEqual(http.urlopen_retry("u", on_wait=lambda w: None), "ok")
-        self.assertEqual(sum(waits), 2)  # honours Retry-After; slept in 0.25s slices so a stop request can cut in
-
-    def test_sync_walks_until_it_meets_a_cached_mod(self):
-        from spt_stash.catalog import workers as W
-
-        def block(i):
-            return (
-                f'<a href="https://sp-mod.com/mod/{i}/m{i}"><span class="group-hover:underline">Mod {i}</span>'
-                f'<span class="text-nowrap font-light text-gray-400">1.0.0</span></a>'
-            )
-
-        def page(n):  # 10 mods per page, ids 100 downwards
-            return "".join(block(100 - (n - 1) * 10 - k) for k in range(10))
-
-        cache = W.parse_listing("".join(block(i) for i in range(60, 0, -1)))  # has ids 60..1; ids 61..100 are new
-        calls = []
-        t = W.RSSFetcherThread()
-
-        def fake(url):
-            calls.append(url)
-            m = re.search(r"page=(\d+)", url)
-            return page(int(m.group(1))) if "order=updated" not in url else page(1)
-
-        t._page = fake
-        with mock.patch.object(W.time, "sleep", lambda s: None):
-            merged, changed = t._sync(cache)
-        new_pages = [u for u in calls if "order=updated" not in u]
-        self.assertEqual(len(merged), 100)  # all 40 new mods, however many pages that took
-        self.assertTrue(changed)
-        self.assertEqual(len(new_pages), 5)  # pages 1-4 are all new, page 5 reaches cached mods and stops
-
-    def test_full_refresh_due(self):
-        from spt_stash import paths as P
-        from spt_stash.catalog import workers as W
-
-        with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(P, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
-                t = W.RSSFetcherThread()
-                self.assertTrue(t._full_refresh_due())  # never fully refreshed
-                stamp = Path(d) / "catalog.full"
-                stamp.touch()
-                self.assertFalse(t._full_refresh_due())
-                old = time.time() - (W.FULL_REFRESH_DAYS + 1) * 86400
-                os.utime(stamp, (old, old))
-                self.assertTrue(t._full_refresh_due())
+        self.assertEqual(sum(waits), 2)  # honors Retry-After; slept in 0.25s slices so a stop request can cut in
 
     def test_manifest_round_trips_and_is_script_safe(self):
         preset = {
@@ -603,6 +710,7 @@ class TestSPTModManagerCore(unittest.TestCase):
     def test_catalog_thread_stops_when_asked(self):
         from PySide6.QtWidgets import QApplication
 
+        from spt_stash.catalog import forgecompat
         from spt_stash.catalog import workers as W
 
         self._qapp = QApplication.instance() or QApplication([])  # the window test shares this one: it must be a QApplication
@@ -610,14 +718,16 @@ class TestSPTModManagerCore(unittest.TestCase):
             cache = Path(d) / "catalog.json"
             cache.write_text(json.dumps([{"title": "A", "link": "https://sp-mod.com/mod/5/a", "version": "1", "spt_version": ""}]))
             with mock.patch.object(paths, "CATALOG_CACHE_FILE", cache):
-                t = W.RSSFetcherThread()
+                t = W.CatalogThread("4.1.6")
 
-                def slow_page(url):  # a listing request that is still in flight when the window closes
+                def slow_page(url, **kw):  # a request that is still in flight when the window closes
                     while not t.isInterruptionRequested():
                         time.sleep(0.01)
                     raise InterruptedError
 
-                t._page = slow_page
+                patched = mock.patch.object(forgecompat, "urlopen_retry", slow_page)
+                patched.start()
+                self.addCleanup(patched.stop)
                 t.start()
                 time.sleep(0.3)
                 t.requestInterruption()
@@ -1262,31 +1372,15 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertEqual(mismatch({"title": "H", "spt_version": "SPT 4.1.3"}, {9}), "SPT 4.1.3")  # no link: no id to look up, the badge rule
 
     def test_a_renamed_mod_is_one_catalog_entry(self):
-        from spt_stash import paths
         from spt_stash.catalog import workers as W
 
-        def e(i, slug, title, ver="1.0.0"):
-            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{slug}", "version": ver, "spt_version": "SPT 4.1.6", "download_url": "u"}
+        def e(i, slug, title):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{slug}", "version": "1.0.0"}
 
         old, new = e(3310, "world-mail-16", "World Mail -> 16 Translations"), e(3310, "world-mail-add-16", "World Mail -> Add 16 Translations")
-        merged, n_new, n_changed = W.merge_catalog([old, e(1, "a", "A")], [new])  # the Forge renamed the page: same mod id
-        self.assertEqual((n_new, n_changed), (0, 1))
-        self.assertEqual([m["title"] for m in merged], ["World Mail -> Add 16 Translations", "A"])  # replaced in place
-        self.assertEqual(W.merge_catalog(merged, [new])[1:], (0, 0))  # nothing left to do the second time
-        # a catalog saved before renames were told apart already holds both: the newest version stays, the earlier entry on a tie
-        a, b = e(7, "x-old", "X", "2.0.1"), e(7, "x-new", "X (new page)", "1.12.1")
-        self.assertEqual(W.dedupe_catalog([b, e(8, "y", "Y"), a]), [e(8, "y", "Y"), a])
-        self.assertEqual(W.dedupe_catalog([e(9, "p", "P"), e(9, "q", "Q")]), [e(9, "p", "P")])
-        self.assertEqual(W.dedupe_catalog([e(1, "a", "A"), e(2, "b", "B")]), [e(1, "a", "A"), e(2, "b", "B")])
-        # loading such a catalog cleans it, in what is shown and in the file
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
-            paths.CATALOG_CACHE_FILE.write_text(json.dumps([old, new, e(1, "a", "A")]))
-            t, shown = W.RSSFetcherThread(), []
-            t.fetched.connect(shown.append)
-            with mock.patch.object(W.RSSFetcherThread, "_sync", lambda self, cache: (cache, False)), mock.patch.object(W.RSSFetcherThread, "_full_refresh_due", lambda self: False):
-                t.run()
-            self.assertEqual([m["link"].split("/")[-2] for m in shown[0]], ["3310", "1"])
-            self.assertEqual(len(json.loads(paths.CATALOG_CACHE_FILE.read_text())), 2)
+        merged = W.merge_catalog([e(1, "a", "A"), old], [new])  # the Forge renamed the page: same mod id
+        self.assertEqual([m["title"] for m in merged], ["World Mail -> Add 16 Translations", "A"])
+        self.assertEqual(W.merge_catalog(merged, []), merged)
 
     def test_hidden_mod_is_offered_only_when_the_forge_has_a_newer_compatible_release(self):
         import types
@@ -1365,7 +1459,7 @@ class TestProfiles(unittest.TestCase):
         disk = self.disk()
         self.assertEqual(disk["active_profile"], "Default")
         prof = disk["profiles"]["Default"]
-        self.assertEqual({k: prof[k] for k in config.PROFILE_KEYS}, {k: flat[k] for k in config.PROFILE_KEYS})
+        self.assertEqual({k: prof.get(k) for k in config.PROFILE_KEYS}, {k: flat.get(k) for k in config.PROFILE_KEYS})
         self.assertEqual(prof["presets_slug"], "")  # the existing presets folder stays Default's
         self.assertIs(disk["enable_gamemode"], False)
         self.assertEqual(disk["proton_runner"], "GE")

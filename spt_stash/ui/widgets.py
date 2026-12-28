@@ -527,7 +527,7 @@ class ModItemDelegate(QStyledItemDelegate):
             sub_text += f"  •  {spt_ver}"
 
         sub_rect = rect.adjusted(12, 30, -150, -6)
-        elided_sub = metrics.elidedText(sub_text, Qt.ElideRight, max(50, sub_rect.width()))
+        elided_sub = painter.fontMetrics().elidedText(sub_text, Qt.ElideRight, max(50, sub_rect.width()))
         painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter, elided_sub)
 
         dl_cnt = mod.get("downloads", 0)

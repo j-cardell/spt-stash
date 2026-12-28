@@ -9,72 +9,82 @@ from .. import paths
 from ..catalog.http import urlopen_with_certs
 from ..staging.metadata import save_mod_meta
 from .aliases import ALIASES
+from .forgecompat import mod_id_from_link
 
-_catalog_cache = (None, [])
+_catalog_cache = (None, [], {})
+
+
+def _squash(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _names(mods):
+    """[(squashed title, squashed slug, title with dashes, link, mod)]: worked out once, not for every name looked up."""
+    return [
+        (_squash(m["title"]), _squash(m["link"].split("/")[-1]), re.sub(r"[^a-z0-9]", "-", m["title"].lower()), m["link"].lower(), m)
+        for m in mods
+    ]
 
 
 def _catalog():
-    """The saved catalog, parsed again only when the file changed. Callers get copies of its entries (they add to them)."""
+    """(names, {mod id: entry}) of the saved catalog, parsed again only when the file changed. Callers get copies of its
+    entries (they add to them)."""
     global _catalog_cache
     try:
         st = paths.CATALOG_CACHE_FILE.stat()
         key = (paths.CATALOG_CACHE_FILE, st.st_mtime_ns, st.st_size)
         if _catalog_cache[0] != key:
             with open(paths.CATALOG_CACHE_FILE, encoding="utf-8") as f:
-                _catalog_cache = (key, json.load(f))
-        return _catalog_cache[1]
+                mods = json.load(f)
+            _catalog_cache = (key, _names(mods), {mod_id_from_link(m["link"]): m for m in reversed(mods)})
+        return _catalog_cache[1:]
     except Exception:
-        return []
+        return [], {}
+
+
+def catalog_entry(link):
+    """The saved catalog's entry for a Forge link, by mod id (the name in the link changes with a rename), or None."""
+    entry = _catalog()[1].get(mod_id_from_link(link)) if link else None
+    return dict(entry) if entry else None
 
 
 def find_best_catalog_match_global(name):
-    catalog_mods = _catalog()
-    if not catalog_mods:
+    names = _catalog()[0]
+    if not names:
         return None
 
-    name_clean = re.sub(r"[^a-z0-9]", "", name.lower())
+    name_clean = _squash(name)
     for alias_k, alias_v in ALIASES.items():
         if alias_k in name_clean:
-            for m in catalog_mods:
-                if alias_v in m.get("link", "").lower() or alias_v in re.sub(
-                    r"[^a-z0-9]", "-", m.get("title", "").lower()
-                ):
+            for _, _, dashed, link, m in names:
+                if alias_v in link or alias_v in dashed:
                     return dict(m)
 
-    clean_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", name, flags=re.I))
-    target = re.sub(r"[^a-z0-9]", "", clean_name.lower())
-    target_stripped = re.sub(r"^[a-z0-9]+[\.\-_]", "", clean_name, flags=re.I)
-    target_stripped = re.sub(r"[^a-z0-9]", "", target_stripped.lower())
-
-    for m in catalog_mods:
-        m_clean = re.sub(r"[^a-z0-9]", "", m["title"].lower())
-        m_slug = re.sub(r"[^a-z0-9]", "", m["link"].split("/")[-1].lower())
-        if target in (m_clean, m_slug) or target_stripped in (m_clean, m_slug):
+    target, target_stripped = _targets(name)
+    for title, slug, _, _, m in names:
+        if target in (title, slug) or target_stripped in (title, slug):
             return dict(m)
 
-    for m in catalog_mods:
-        m_clean = re.sub(r"[^a-z0-9]", "", m["title"].lower())
-        m_slug = re.sub(r"[^a-z0-9]", "", m["link"].split("/")[-1].lower())
-        if len(target_stripped) >= 4 and (
-            target_stripped in m_clean or m_clean in target_stripped or target_stripped in m_slug
-        ):
-            return dict(m)
+    if len(target_stripped) >= 4:
+        for title, slug, _, _, m in names:
+            if target_stripped in title or title in target_stripped or target_stripped in slug:
+                return dict(m)
 
     return None
 
 
-def find_exact_catalog_match(name):
-    """Catalog entry whose title or slug equals `name` once normalised, or None. No fuzzy/substring guessing."""
-    catalog_mods = _catalog()
-    clean_name = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", name, flags=re.I))
-    target = re.sub(r"[^a-z0-9]", "", clean_name.lower())
-    stripped = re.sub(r"[^a-z0-9]", "", re.sub(r"^[a-z0-9]+[\.\-_]", "", clean_name, flags=re.I).lower())
-    wanted = {t for t in (target, stripped) if len(t) >= 4}
-    for m in catalog_mods:
-        if wanted & {
-            re.sub(r"[^a-z0-9]", "", m["title"].lower()),
-            re.sub(r"[^a-z0-9]", "", m["link"].split("/")[-1].lower()),
-        }:
+def _targets(name):
+    """'Tyfon.UIFixes.dll' -> ('tyfonuifixes', 'uifixes'): the whole name, and without what is in front of the first separator."""
+    clean = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", name, flags=re.I))
+    return _squash(clean), _squash(re.sub(r"^[a-z0-9]+[\.\-_]", "", clean, flags=re.I))
+
+
+def find_exact_catalog_match(name, mods=None):
+    """Catalog entry whose title or slug equals `name` once normalized, or None. No fuzzy/substring guessing.
+    Looks in `mods` when given, else in the saved catalog."""
+    wanted = {t for t in _targets(name) if len(t) >= 4}
+    for title, slug, _, _, m in _catalog()[0] if mods is None else _names(mods):
+        if wanted & {title, slug}:
             return dict(m)
     return None
 

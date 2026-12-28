@@ -966,7 +966,7 @@ def show_installed_mod_detail(self, mod):
     desc_html = re.sub(r'<div[^>]*>\s*</div>', '', desc_html, flags=re.IGNORECASE)
     desc_html = re.split(r'<hr\s*/?>', desc_html, maxsplit=1, flags=re.IGNORECASE)[-1]
     desc_html = re.sub(r'<p[^>]*>\s*<a[^>]*href=[^>]*sp-mod\.com[^>]*>.*?</a>\s*</p>', '', desc_html, count=1, flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(r"<[^>]+>", "", desc_html).strip()
+    text = html.unescape(re.sub(r"<[^>]+>", "", desc_html)).strip()
     self._detail_body = f"<p>{html.escape(text)}</p>" if text else ""
 
     mod_link = matched.get("link", "") if matched else ""
@@ -1235,7 +1235,7 @@ def _other_spt_note(names, why="not listed for your SPT version"):
     shown = ", ".join(names[:5]) + (f" +{len(names) - 5} more" if len(names) > 5 else "")
     return (
         f"Not offered, {why}: {shown}. "
-        'To install one by hand, untick "Filter for Installed" in Browse; it asks first.'
+        'To install one by hand, pick another SPT version in Browse; it asks first.'
     )
 
 

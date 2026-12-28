@@ -49,14 +49,14 @@ def clear_cache():
     _mem.clear()
 
 
-def _pages(url, stop):
-    """Every item of a paginated API list. Raises on a failed request, an unexpected shape (no integer last_page) or
-    fewer items than the answer's own meta.total says, so a truncated list is never taken for the whole one."""
-    items, page, last, total = [], 1, 1, None
+def iter_pages(url, stop, timeout=4, delay=0, on_wait=None):
+    """Each page of a paginated API list, as (items, total). Raises on a failed request, an unexpected shape (no integer
+    last_page) or fewer items than the answer's own meta.total says, so a truncated list is never taken for the whole one."""
+    n_items, page, last, total = 0, 1, 1, None
     while page <= last and page <= MAX_PAGES:
         if stop and stop():
             raise InterruptedError("stopped")
-        res = urlopen_retry(f"{url}{'&' if '?' in url else '?'}page={page}", timeout=4, tries=3, stop=stop)
+        res = urlopen_retry(f"{url}{'&' if '?' in url else '?'}page={page}", timeout=timeout, tries=3, on_wait=on_wait, stop=stop)
         try:
             body = json.loads(res.read().decode("utf-8"))
         finally:
@@ -67,11 +67,17 @@ def _pages(url, stop):
         last, total = meta.get("last_page"), meta.get("total")
         if type(last) is not int or last < 1 or (total is not None and type(total) is not int):
             raise ValueError("unexpected paging from the Forge")
-        items += body["data"]
+        n_items += len(body["data"])
         page += 1
-    if page <= last or (total is not None and len(items) < total):
+        yield body["data"], total
+        if page <= last:
+            time.sleep(delay)
+    if page <= last or (total is not None and n_items < total):
         raise ValueError("incomplete answer from the Forge")
-    return items
+
+
+def _pages(url, stop):
+    return [item for items, _ in iter_pages(url, stop) for item in items]
 
 
 def _ids_file(version):
@@ -105,7 +111,7 @@ def compatible_mod_ids(spt_version, stop=None):
             ids = None
         if not ids:
             try:
-                ids = {int(m["id"]) for m in _pages(f"{API}/mods?filter[spt_version]={ver}&per_page=100", stop)}
+                ids = {int(m["id"]) for m in _pages(f"{API}/mods?filter[spt_version]={ver}&per_page=100&fields=name", stop)}
             except Exception:
                 return None
             if not ids:
