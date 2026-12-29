@@ -274,6 +274,7 @@ def _cancel_load(self):
     """Stop loading a list; one that was never here before is left again for the version shown before it."""
     self.rss_thread.dropped = True
     self.rss_thread.requestInterruption()
+    self.show_activity()
     self.load_banner.hide()
     if self.first_load:
         _save_choice(self, self.previous_choice)
@@ -306,6 +307,7 @@ def _on_catalog_page(self, mods, ids, total):
     else:
         line = "Downloading the whole list again. You can keep browsing while it loads."
     _show_load(self, f"Loading mods for {name}", f"{line}<br/><b>{len(ids):,} of {total:,} loaded</b>", _can_cancel(self))
+    self.show_activity(f"Loading mods: {len(ids):,} of {total:,}", len(ids), total)
     self.on_remote_mods_fetched(mods, refresh=False)
 
 
@@ -352,9 +354,15 @@ def fetch_remote_mods(self, force_refresh=False):
 
     thread.fetched.connect(current(loaded))
     thread.page.connect(current(lambda mods, ids, total: _on_catalog_page(self, mods, ids, total)))
-    thread.waiting.connect(current(lambda s: _show_load(self, "The Forge asked us to slow down", f"Carrying on in {s}s.", _can_cancel(self))))
+    def waiting(s):
+        _show_load(self, "The Forge asked us to slow down", f"Carrying on in {s}s.", _can_cancel(self))
+        self.show_activity(f"The Forge asked us to wait {s}s")
+
+    thread.waiting.connect(current(waiting))
     thread.error.connect(current(failed))
+    thread.finished.connect(current(self.show_activity))
     thread.start()
+    self.show_activity()
 
 
 def on_remote_mods_fetched(self, items, refresh=True):
