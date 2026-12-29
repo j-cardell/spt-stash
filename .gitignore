@@ -42,7 +42,6 @@ spt_mod_manager.py.bak
 *.swp
 
 # Local agent / assistant files (never committed)
-AGENTS.md
 CLAUDE.md
 .claude/
 
