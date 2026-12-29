@@ -909,6 +909,58 @@ sd4.chk_start_server.setChecked(True)
 sd4.save_settings()
 check("ticking it in Settings and saving turns it back on", load_config().get("start_server_with_launch") is True, load_config().get("start_server_with_launch"))
 
+# --- C2: which launcher is opened (#46)
+RT = SPT / "SPT_Runtime"
+(RT / "SPT.Launcher.exe").write_bytes(b"MZ")
+(RT / "SPT.Launcher.exe").chmod(0o644)
+
+
+def launch_with(**settings):
+    reset_world()
+    DIALOGS.clear()
+    save_config({**load_config(), "start_server_with_launch": False, **settings})
+    w.btn_launch.click()
+    pump(1.0)
+    return LOG.read_text().strip() if LOG.exists() else ""
+
+
+write_launcher(life=1)
+got = launch_with(launcher_script=str(RT / "SPT.Launcher.exe"))
+check("a chosen SPT.Launcher.exe opens SPT's Linux launcher", got.startswith("launcher ") and not DIALOGS, (got, DIALOGS))
+got = launch_with(launcher_script=str(SPT / "launcher.sh"))
+check("the default launcher.sh, which SPT does not ship, falls back to SPT's Linux launcher", got.startswith("launcher ") and not DIALOGS, (got, DIALOGS))
+got = launch_with(launcher_script=str(RT / "gone.sh"))
+check("a chosen launcher that is missing is named, and nothing else is opened", got == "" and len(DIALOGS) == 1 and "gone.sh" in DIALOGS[0]["text"] and "launcher.sh" not in DIALOGS[0]["text"], (got, DIALOGS))
+(RT / "SPT.Launcher.Linux").chmod(0o644)
+got = launch_with(launcher_script=str(RT / "SPT.Launcher.Linux"))
+check("a launcher that is not executable says so", got == "" and len(DIALOGS) == 1 and "not marked as executable" in DIALOGS[0]["text"], (got, DIALOGS))
+(RT / "SPT.Launcher.Linux").write_text("#!/bin/bash\nexit 3\n")
+(RT / "SPT.Launcher.Linux").chmod(0o755)
+errors46, real_error = [], w.toast.error
+w.toast.error = lambda m, *a, **k: errors46.append(m)
+launch_with()
+check("a launcher that dies right away is reported", wait_for(lambda: errors46, 8) and "SPT.Launcher.Linux stopped right after starting (code 3)" in errors46[0], errors46)
+w.toast.error = real_error
+reset_world()
+DIALOGS.clear()
+(RT / "SPT.Server.exe").write_bytes(b"MZ")
+(RT / "SPT.Server.exe").chmod(0o755)  # executable, as SPT ships it
+write_server(f'echo "server $(date +%s.%N)" >> {LOG}\nsleep 300\n')
+save_config({**load_config(), "server_script": str(RT / "SPT.Server.exe"), "enable_cpu_pinning": True, "server_cpu_cores": "0"})
+w.btn_server_control.click()
+check("a chosen SPT.Server.exe starts SPT's Linux server, also with CPU pinning", wait_for(lambda: events() == ["server"] and mw.is_server_running(), 6) and not DIALOGS, (events(), DIALOGS))
+reset_world()
+save_config({**load_config(), "server_script": str(RT / "SPT.Server.Linux"), "enable_cpu_pinning": False})
+picked = []
+real_pick = QFileDialog.getOpenFileName
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: picked.append(a[3]) or ("", ""))
+sd46 = SettingsDialog(w)
+sd46.browse_launcher_script()
+sd46.browse_server_script()
+check("the file pickers list SPT's Linux programs", len(picked) == 2 and all("*.Linux" in f and ".exe" not in f for f in picked), picked)
+QFileDialog.getOpenFileName = real_pick
+save_config({**load_config(), "launcher_script": str(RT / "SPT.Launcher.Linux"), "start_server_with_launch": True})
+
 # --- D: a server that dies at startup is not followed by the launcher
 reset_world()
 write_server(f'echo "server $(date +%s.%N)" >> {LOG}\necho boom >&2\nexit 1\n')

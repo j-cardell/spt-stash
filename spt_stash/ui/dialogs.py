@@ -100,7 +100,7 @@ class SettingsDialog(QDialog):
         )
         _row(
             "SPT Installation Folder:",
-            "Root directory containing server.sh, launcher.sh, BepInEx, and SPT_Runtime (e.g. ~/Games/SPT).",
+            "Root directory containing BepInEx and SPT_Runtime (e.g. ~/Games/SPT).",
             self.txt_spt,
             self.browse_spt_folder,
         )
@@ -115,10 +115,10 @@ class SettingsDialog(QDialog):
         )
 
         self.txt_server = QLineEdit(self.cfg.get("server_script", ""))
-        self.txt_server.setToolTip("Executable path to server.sh or SPT.Server.exe.")
+        self.txt_server.setToolTip("The program or script that starts the SPT server, usually SPT_Runtime/SPT.Server.Linux.")
         _row(
             "Start Server Script Path:",
-            "Path to server.sh (or SPT.Server.exe) used to launch the SPT server process.",
+            "Usually SPT_Runtime/SPT.Server.Linux, which is also what starts if you pick SPT.Server.exe.",
             self.txt_server,
             self.browse_server_script,
         )
@@ -134,10 +134,10 @@ class SettingsDialog(QDialog):
         )
 
         self.txt_launcher = QLineEdit(self.cfg.get("launcher_script", ""))
-        self.txt_launcher.setToolTip("Executable path to launcher.sh or SPT.Launcher.exe.")
+        self.txt_launcher.setToolTip("The program or script that starts the SPT launcher.")
         _row(
             "Launch SPT / Launcher Script Path:",
-            "Path to launcher.sh (or SPT.Launcher.exe) used to launch the game.",
+            "Usually SPT_Runtime/SPT.Launcher.Linux, which is also what opens if you pick SPT.Launcher.exe.",
             self.txt_launcher,
             self.browse_launcher_script,
         )
@@ -365,7 +365,7 @@ class SettingsDialog(QDialog):
 
     def browse_server_script(self):
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Select Server Script", self.txt_server.text(), "Scripts (*.sh *.exe);;All Files (*)"
+            self, "Select Server Script", self.txt_server.text(), "Programs and scripts (*.Linux *.sh);;All Files (*)"
         )
         if file_path:
             self.txt_server.setText(file_path)
@@ -377,7 +377,7 @@ class SettingsDialog(QDialog):
 
     def browse_launcher_script(self):
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Select Launcher Script", self.txt_launcher.text(), "Scripts (*.sh *.exe);;All Files (*)"
+            self, "Select Launcher Script", self.txt_launcher.text(), "Programs and scripts (*.Linux *.sh);;All Files (*)"
         )
         if file_path:
             self.txt_launcher.setText(file_path)
