@@ -41,6 +41,7 @@ from ...catalog.matching import (
 from ...catalog.workers import spt_versions
 from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
 from ...staging.links import (
+    SPT_CORE_PLUGINS,
     adopt_unmanaged_mods,
     create_relative_symlink,
     purge_mod_files_and_symlinks,
@@ -333,7 +334,7 @@ def load_installed_mods(self):
     adopt_unmanaged_mods(paths.STAGED_SERVER, paths.SERVER_MODS_DIR)
     mods_map = {}
 
-    client_items = list(paths.STAGED_CLIENT.iterdir()) if paths.STAGED_CLIENT.exists() else []
+    client_items = [i for i in paths.STAGED_CLIENT.iterdir() if i.name not in SPT_CORE_PLUGINS] if paths.STAGED_CLIENT.exists() else []
     server_items = list(paths.STAGED_SERVER.iterdir()) if paths.STAGED_SERVER.exists() else []
 
     def get_mod_group_key(item):

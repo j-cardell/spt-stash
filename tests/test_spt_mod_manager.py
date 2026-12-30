@@ -285,6 +285,24 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertFalse((live / "spt").is_symlink())
             self.assertEqual(links.adopt_unmanaged_mods(staged, live), 0)
 
+    def test_spt_core_plugins_are_never_mods(self):
+        with tempfile.TemporaryDirectory() as d:
+            live, staged = Path(d) / "live", Path(d) / "staged"
+            core, taken = live / "sptushonka", staged / "sptushonka"
+            core.mkdir(parents=True)
+            (core / "core.dll").write_text("x")
+            self.assertEqual(links.adopt_unmanaged_mods(staged, live), 0)
+            for enabled in (True, False):  # an older version took it, and it may have been switched off since
+                core.rename(taken)
+                if enabled:
+                    links.create_relative_symlink(taken, core)
+                links.adopt_unmanaged_mods(staged, live)
+                self.assertFalse(core.is_symlink() or taken.exists())
+                self.assertEqual((core / "core.dll").read_text(), "x")
+            taken.mkdir()  # SPT was unpacked again since: its own copy wins
+            links.adopt_unmanaged_mods(staged, live)
+            self.assertTrue((core / "core.dll").exists())
+
     def test_apply_spt_root_is_seen_by_consumers(self):
         from spt_stash.catalog import dependencies  # reads paths.STAGED_DIR at call time
 
