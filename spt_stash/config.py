@@ -12,7 +12,7 @@ from . import paths
 from .paths import CONFIG_FILE, find_spt_root
 
 # What differs per install lives in a profile; everything else in config.json stays global.
-PROFILE_KEYS = ("spt_path", "staged_dir", "server_script", "launcher_script", "wine_prefix", "ignored_deps", "browse_spt")
+PROFILE_KEYS = ("spt_path", "staged_dir", "server_script", "launcher_script", "wine_prefix", "ignored_deps", "browse_spt", "ignored_spt")
 _META_KEYS = ("profiles", "active_profile")
 DEFAULT_PROFILE = "Default"
 MAX_NAME_LEN = 40

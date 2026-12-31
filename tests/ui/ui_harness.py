@@ -1023,6 +1023,44 @@ check("button appears with the version", w.btn_update.isVisible() and "v9.9.9" i
 OPENED.clear()
 w.btn_update.click()
 check("clicking it opens the release page", OPENED and "v9.9.9" in OPENED[-1], OPENED)
+versions_file, releases_file = paths.CACHE_DIR / "spt_versions.json", paths.CACHE_DIR / "spt_releases.json"
+old_versions = versions_file.read_text() if versions_file.exists() else None
+real_ver = w.installed_spt_ver
+SPT_PAGE = "https://github.com/SP-Tushonka/build/releases/tag/"
+versions_file.write_text(json.dumps(["5.0.1", "5.0.0", "4.1.7", "4.1.6"]))
+releases_file.write_text(json.dumps({v: SPT_PAGE + v for v in ("5.0.1", "5.0.0", "4.1.7", "4.1.6")}))
+w.installed_spt_ver = "SPT 5.0.0"
+w.show_spt_update()
+pump(0.3)
+check("an SPT update for this install shows, with both versions", w.spt_banner.isVisible() and "5.0.1" in w.btn_spt_update.text() and "5.0.0" in w.btn_spt_update.text(), w.btn_spt_update.text())
+check("it sits right above the SPT Stash one, and both texts fit", 0 < w.update_banner.y() - w.spt_banner.geometry().bottom() < 16
+      and all(b.sizeHint().width() <= b.width() for b in (w.btn_spt_update, w.btn_update)), (w.spt_banner.geometry(), w.update_banner.geometry()))
+shot(w, "update_banners")
+OPENED.clear()
+w.btn_spt_update.click()
+check("clicking it opens that SPT release", OPENED == [SPT_PAGE + "5.0.1"], OPENED)
+w.btn_spt_ignore.click()
+pump(0.2)
+check("the x hides that version and leaves the SPT Stash banner", not w.spt_banner.isVisible() and w.update_banner.isVisible() and load_config().get("ignored_spt") == "5.0.1")
+versions_file.write_text(json.dumps(["5.0.2", "5.0.1", "5.0.0", "4.1.7", "4.1.6"]))
+w.show_spt_update()
+check("the next version shows again", w.spt_banner.isVisible() and "5.0.2" in w.btn_spt_update.text(), w.btn_spt_update.text())
+w.installed_spt_ver = "SPT 4.1.7"
+w.show_spt_update()
+check("4.1 is never told to move to 5.0", not w.spt_banner.isVisible())
+w.installed_spt_ver = None
+w.show_spt_update()
+check("nothing shows when the SPT version is unknown", not w.spt_banner.isVisible())
+w.installed_spt_ver = real_ver
+releases_file.unlink()
+if old_versions is None:
+    versions_file.unlink()
+else:
+    versions_file.write_text(old_versions)
+cfg = load_config()
+cfg.pop("ignored_spt", None)
+mw.config.save_config(cfg)
+w.show_spt_update()
 w.show_download_progress("(2/5) Some Mod: Downloading... 40%", 40)
 pump(0.2)
 check("download strip shows a determinate bar", w.dl_frame.isVisible() and w.dl_bar.maximum() == 100 and w.dl_bar.value() == 40)

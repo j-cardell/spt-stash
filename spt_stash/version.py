@@ -129,6 +129,15 @@ def spt_versions_matching(constraint, known):
     return sorted(found, key=version_key)
 
 
+def newer_spt_patch(installed, known):
+    """The newest of the `known` SPT versions that updates the installed one in place, or None.
+
+    Only within the same line (4.1.6 -> 4.1.7): 4.1 -> 5.0 is another game build, so another install with other mods."""
+    have = spt_versions_in(installed)
+    fits = [v for v in known if have and parse_version_tuple(v)[:2] == have[0][:2] and parse_version_tuple(v) > have[0]]
+    return max(fits, key=parse_version_tuple, default=None)
+
+
 def spt_badge(versions):
     """What the lists show for a release: its highest SPT version of each major ('SPT 4.1.7', 'SPT 4.1.7 / 5.0.1')."""
     top = {v.split(".")[0]: v for v in versions}  # sorted, so the last one of a major wins

@@ -461,6 +461,22 @@ class TestSPTModManagerCore(unittest.TestCase):
         self.assertEqual(version.spt_badge(["4.1.6"]), "SPT 4.1.6")
         self.assertEqual(version.spt_badge([]), "")
 
+    def test_spt_updates_stay_in_the_installed_line(self):
+        known = ["5.0.1", "5.0.0", "4.1.10", "4.1.7", "4.1.6", "4.0.14"]
+        for have, want in (("SPT 5.0.0", "5.0.1"), ("SPT 5.0.1", None), ("SPT 4.1.6", "4.1.10"), ("SPT 4.1.10", None),
+                           ("SPT 4.0.9", "4.0.14"), ("SPT 3.11.4", None), (None, None)):
+            self.assertEqual(version.newer_spt_patch(have, known), want, have)
+        self.assertIsNone(version.newer_spt_patch("SPT 4.1.6", []))
+
+    def test_spt_release_link_comes_from_the_forge_and_only_goes_to_github(self):
+        from spt_stash.catalog import workers as W
+
+        every = "https://github.com/SP-Tushonka/build/releases"
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(paths, "CATALOG_CACHE_FILE", Path(d) / "catalog.json"):
+            self.assertEqual(W.spt_release_url("5.0.1"), every)
+            (Path(d) / "spt_releases.json").write_text(json.dumps({"5.0.1": every + "/tag/5.0.1", "5.0.0": "https://evil.example/x", "4.1.6": None}))
+            self.assertEqual([W.spt_release_url(v) for v in ("5.0.1", "5.0.0", "4.1.6")], [every + "/tag/5.0.1", every, every])
+
     def _forge(self, d, mods, versions=("5.0.1", "4.1.6"), per=2):
         """A stand-in for the Forge's API over `mods` (a dict: SPT version or 'all' -> its mods), and the URLs it was asked for."""
         import urllib.parse

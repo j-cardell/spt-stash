@@ -192,6 +192,7 @@ def set_installed_spt_ver(self, ver, refresh=True):
 
     The Installed tab's update badges follow it; pass refresh=False when the caller reloads that tab right after."""
     self.installed_spt_ver = ver
+    self.show_spt_update()
     _fill_versions(self)
     self.forge_ids = scope_ids(forge_version(ver))  # the Forge's exact list for this version; until it arrives the badge rule filters
     if hasattr(self, "rss_thread") and _browse_scope(self) != self.loading_scope:
@@ -369,6 +370,7 @@ def on_remote_mods_fetched(self, items, refresh=True):
     self.remote_mods = items
     if self.listed_versions != spt_versions():
         _fill_versions(self)  # the Forge's list of versions arrived
+        self.show_spt_update()
     scope = _browse_scope(self)
     saved = scope_ids(scope) if refresh else None
     if saved is not None:

@@ -28,7 +28,8 @@
 - **Performance tab**: MangoHud, FSR 4, DXVK async, NVIDIA options, GameMode, and CPU core pinning with `taskset`. The settings are applied every time you start the server or launch SPT. Your launch scripts are never rewritten.
 - **Greed.exe (SVM)**: run the official Server Value Modifier configurator under Proton or Wine, in a prefix you choose.
 - **Fika compatibility badges** and clickable author profile links.
-- **Update notice**: on startup the app asks GitHub for the latest SPT Stash release. If it is newer than the one you're running, an "Update available" button appears in the sidebar and opens the release page. Nothing is downloaded or replaced automatically. To turn the check off, set `"check_app_updates": false` in `config.json`.
+- **Update notice**: on startup the app asks GitHub for the latest SPT Stash release. If it is newer than the one you're running, a banner appears at the bottom of the sidebar and opens the release page. Nothing is downloaded or replaced automatically. To turn the check off, set `"check_app_updates": false` in `config.json`.
+- **SPT updates**: a second banner above it says when there is a newer SPT you can extract over the install you're using, such as 4.1.7 for 4.1.6. It never suggests moving from 4.1 to 5.0, which needs a separate install. The ✕ hides that version for the active profile; the next one shows again.
 
 ---
 
