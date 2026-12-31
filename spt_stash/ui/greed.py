@@ -13,6 +13,7 @@ from ..config import load_config
 from ..paths import find_spt_root
 from ..system.hardware import find_umu_run, find_wine_prefix, get_available_proton_versions, prefix_proton
 from ..system.procenv import external_env
+from ..system.process import running_client_apps
 from ..system.svm import DOTNET_FAILED, find_svm, launch_command, missing_dotnet, needs_preset, refresh_greed
 
 HOW_TO = "In Greed, choose your settings, then click <b>Save Preset</b> and <b>Apply</b>."
@@ -24,6 +25,9 @@ def open_greed(parent, spt_root, svm_dir, prefix_setting="", runner="auto"):
     global _open
     if _open is not None and _open.poll() is None:
         QMessageBox.information(parent, "Greed.exe", "Greed.exe is already open or starting.")
+        return None
+    if "Escape From Tarkov" in running_client_apps():
+        QMessageBox.warning(parent, "Close the Game First", "Greed.exe runs in the same prefix as the game. Close <b>Escape From Tarkov</b>, then try again.")
         return None
     prefix = find_wine_prefix(spt_root, prefix_setting)
     umu = find_umu_run()

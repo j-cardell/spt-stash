@@ -132,6 +132,7 @@ SPT Stash runs the official [Server Value Modifier](https://sp-mod.com/mod/236/s
 - **First setup:** SVM does nothing until you apply a preset, so SPT Stash offers to open Greed.exe after installing it. Choose your settings, then **Save Preset** and **Apply**. On SPT 5 the server can't start while SVM is on without a preset: SPT Stash says so and offers to open Greed.exe or switch SVM off.
 - **.NET:** Greed.exe needs the .NET Desktop Runtime. If the prefix doesn't have it, SPT Stash asks and installs it with winetricks (included with GE-Proton).
 - **Proton:** auto-detect uses the Proton that made the prefix, or the newest GE-Proton for a new one. You can also pick a build or use system Wine.
+- Close the game before you open Greed.exe, since both use the same prefix. SPT Stash reminds you if it's still running.
 - Greed.exe runs without DXVK, which garbles its text, and with Windows 8.1 as its reported version. Neither changes the game.
 
 ### Where things are stored
