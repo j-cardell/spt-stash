@@ -7,6 +7,7 @@ import urllib.parse
 
 from .. import paths
 from ..paths import find_spt_root
+from ..staging.links import SPT_CORE_PLUGINS
 from ..staging.metadata import load_mod_meta
 from .authorhtml import clean_author_html
 from .forgecompat import api_get, mod_id_from_link
@@ -79,7 +80,7 @@ def check_dep_status(dep_title, dep_link=None):
                 if p.name.startswith("."):
                     continue
                 p_clean = re.sub(r"[^a-z0-9]", "", p.name.lower())
-                if not p_clean or p.name.lower() == "spt":  # never match SPT's own core plugin folder
+                if not p_clean or p.name.lower() in SPT_CORE_PLUGINS:  # never match SPT's own core plugin folder
                     continue
                 if not target_alphanumeric or not (target_alphanumeric in p_clean or p_clean in target_alphanumeric):
                     continue
