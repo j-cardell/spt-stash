@@ -137,7 +137,7 @@ def get_available_proton_versions():
     results = []
     best_name = found[0].name if found else "GE-Proton11-6"
     results.append({
-        "label": f"🤖 Auto-Detect (Recommended: {best_name})",
+        "label": f"🤖 Auto-Detect ({best_name})",
         "id": "auto",
         "path": str(found[0]) if found else str(Path.home() / ".steam" / "steam" / "compatibilitytools.d" / "GE-Proton11-6"),
     })

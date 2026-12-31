@@ -720,6 +720,14 @@ check("prefix saved", load_config().get("wine_prefix") == "/tmp/my-prefix")
 from spt_stash.system.hardware import find_wine_prefix  # noqa: E402
 
 check("configured prefix wins over auto-detect", str(find_wine_prefix(SPT, "/tmp/my-prefix")) == "/tmp/my-prefix")
+old_proton, made_pfx = HOME / "protons/GE-Proton9-1", HOME / "made-pfx"
+(old_proton).mkdir(parents=True)
+(old_proton / "proton").touch()
+(made_pfx / "drive_c").mkdir(parents=True)
+(made_pfx / "config_info").write_text(f"GE-Proton9-1\n{old_proton}/files/share/fonts/\n")
+check("auto names the newest Proton for a prefix that isn't there yet", sd.newest_proton in sd.combo_proton.itemText(0) and "made your prefix" not in sd.combo_proton.itemText(0), sd.combo_proton.itemText(0))
+sd.txt_prefix.setText(str(made_pfx))
+check("...and the Proton that made the prefix for one that is", "GE-Proton9-1, which made your prefix" in sd.combo_proton.itemText(0), sd.combo_proton.itemText(0))
 sd.txt_spt.setText("")
 n = len(DIALOGS)
 sd.save_settings()

@@ -28,7 +28,7 @@ from ..catalog.dependencies import is_dependency_installed
 from ..config import load_config, profile_using_spt, profile_using_staged_dir, save_config
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..staging.links import create_relative_symlink
-from ..system.hardware import get_available_proton_versions
+from ..system.hardware import find_wine_prefix, get_available_proton_versions, prefix_proton
 from ..system.procenv import external_env
 from .format import human_size
 from .greed import open_greed, watch_greed
@@ -170,6 +170,10 @@ class SettingsDialog(QDialog):
         idx = self.combo_proton.findData(saved_proton)
         if idx >= 0:
             self.combo_proton.setCurrentIndex(idx)
+        self.newest_proton = Path(available_protons[0]["path"]).name  # the first entry is auto
+        for field in (self.txt_spt, self.txt_prefix):
+            field.textChanged.connect(self._label_auto_proton)
+        self._label_auto_proton()
 
         layout.addWidget(lbl_proton)
         layout.addWidget(help_proton)
@@ -230,6 +234,12 @@ class SettingsDialog(QDialog):
             )
         except Exception as e:
             QMessageBox.critical(self, "Error Creating Shortcut", f"Failed to create desktop shortcut: {e}")
+
+    def _label_auto_proton(self):
+        """Name the Proton that auto uses for Greed.exe: the one that made the prefix, else the newest."""
+        made_by = prefix_proton(find_wine_prefix(self.txt_spt.text().strip() or None, self.txt_prefix.text()))
+        text = f"{made_by.name}, which made your prefix" if made_by else self.newest_proton
+        self.combo_proton.setItemText(self.combo_proton.findData("auto"), f"🤖 Auto-Detect ({text})")
 
     def launch_greed_exe(self):
         spt_root = Path(self.txt_spt.text()).resolve()
