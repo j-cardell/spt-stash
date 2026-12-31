@@ -136,18 +136,7 @@ def setup_performance_tab(self):
     )
     grid.addWidget(card_fsr4, 0, 1)
 
-    # Card 3: DXVK Async & RADV (1, 0)
-    self.chk_perf_dxvk = ToggleSwitch()
-    self.chk_perf_dxvk.setChecked(cfg.get("enable_dxvk_async", False))
-    dxvk_desc = (
-        "Compiles graphics shaders asynchronously in background threads to eliminate scope-in micro-stutters (DXVK_ASYNC=1, RADV_PERFTEST=gpl)."
-        if gpu_info["vendor"] == "AMD"
-        else "Compiles graphics shaders asynchronously in background threads to eliminate scope-in micro-stutters (DXVK_ASYNC=1)."
-    )
-    card_dxvk = _create_perf_card("DXVK Async & Shader Caching", dxvk_desc, self.chk_perf_dxvk)
-    grid.addWidget(card_dxvk, 1, 0)
-
-    # Card 4: CPU Core Isolation (1, 1)
+    # Card 3: CPU Core Isolation (1, 0)
     self.chk_perf_cpu = ToggleSwitch()
     self.chk_perf_cpu.setChecked(cfg.get("enable_cpu_pinning", False))
 
@@ -196,19 +185,9 @@ def setup_performance_tab(self):
         self.chk_perf_cpu,
         extra_widget=cpu_extra,
     )
-    grid.addWidget(card_cpu, 1, 1)
+    grid.addWidget(card_cpu, 1, 0)
 
-    # Card 5: NVIDIA NVAPI (2, 0)
-    self.chk_perf_nvidia = ToggleSwitch()
-    self.chk_perf_nvidia.setChecked(cfg.get("enable_nvidia_opts", False))
-    card_nvidia = _create_perf_card(
-        "NVIDIA Drivers & Threaded Optimizations",
-        "Enables PROTON_ENABLE_NVAPI=1, DXVK_ENABLE_NVAPI=1, and __GL_THREADED_OPTIMIZATIONS=1 for NVIDIA GPUs.",
-        self.chk_perf_nvidia,
-    )
-    grid.addWidget(card_nvidia, 2, 0)
-
-    # Card 6: Feral GameMode (2, 1)
+    # Card 4: Feral GameMode (1, 1)
     self.chk_perf_gamemode = ToggleSwitch()
     self.chk_perf_gamemode.setChecked(cfg.get("enable_gamemode", False) and deps["gamemode"])
     card_gamemode = _create_perf_card(
@@ -216,7 +195,7 @@ def setup_performance_tab(self):
         "Requests the Linux kernel to apply maximum CPU governor performance, I/O priorities, and process niceness (gamemoderun).",
         self.chk_perf_gamemode,
     )
-    grid.addWidget(card_gamemode, 2, 1)
+    grid.addWidget(card_gamemode, 1, 1)
 
     layout.addLayout(grid)
     layout.addStretch()
@@ -236,9 +215,7 @@ def save_and_apply_performance_settings(self):
     cfg = load_config()
     cfg["enable_mangohud"] = self.chk_perf_mangohud.isChecked()
     cfg["enable_fsr4"] = self.chk_perf_fsr4.isChecked()
-    cfg["enable_dxvk_async"] = self.chk_perf_dxvk.isChecked()
     cfg["enable_cpu_pinning"] = self.chk_perf_cpu.isChecked()
-    cfg["enable_nvidia_opts"] = self.chk_perf_nvidia.isChecked()
     cfg["enable_gamemode"] = self.chk_perf_gamemode.isChecked()
     cfg["server_cpu_cores"] = self.txt_server_cores.text().strip() or "0-7"
     cfg["client_cpu_cores"] = self.txt_client_cores.text().strip() or "8-31"

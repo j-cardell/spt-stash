@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from .. import config, paths
 from ..catalog import dependencies
 from ..catalog.updates import AppUpdateChecker
+from ..catalog.workers import spt_release_url, spt_versions
 from ..config import load_config
 from ..paths import apply_spt_root, ensure_dirs, find_app_icon, find_spt_root
 from ..staging.winpaths import create_backslash_aliases, find_backslash_failures
@@ -44,7 +45,7 @@ from ..system.process import (
     server_accepts_connections,
     stop_server,
 )
-from ..version import __version__
+from ..version import __version__, newer_spt_patch
 from .dialogs import SettingsDialog
 from .styles import get_app_stylesheet
 from .tabs import browse as browse_tab
@@ -52,7 +53,20 @@ from .tabs import installed as installed_tab
 from .tabs import installer as installer_tab
 from .tabs import performance as performance_tab
 from .tabs import presets as presets_tab
-from .theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE_2, TEXT, TEXT_MUTED, TOAST_BG, TOAST_BORDER, TOAST_TEXT
+from .theme import (
+    ACCENT,
+    BG,
+    BORDER,
+    DANGER,
+    SUCCESS,
+    SUCCESS_DIM,
+    SURFACE_2,
+    TEXT,
+    TEXT_MUTED,
+    TOAST_BG,
+    TOAST_BORDER,
+    TOAST_TEXT,
+)
 from .toast import ToastManager
 from .widgets import ThemedComboBox, _nav_pixmap
 
@@ -93,10 +107,45 @@ class SPTModManagerWindow(QMainWindow):
         self.update_checker.start()
 
     def _on_app_update_found(self, tag, url):
-        self.btn_update.setText(f"Update available: {tag}")
+        self.btn_update.setText(f"SPT Stash {tag} is out\nYou have v{__version__}")
         self.btn_update.setToolTip(f"You have v{__version__}. Click to open the {tag} release page.")
         self.btn_update.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
-        self.btn_update.show()
+        self.update_banner.show()
+
+    def show_spt_update(self):
+        """Show the banner when SPT has an update for this install that the user didn't ignore."""
+        ver = getattr(self, "installed_spt_ver", None)
+        new = newer_spt_patch(ver, spt_versions())
+        self.new_spt = new
+        if new:
+            self.btn_spt_update.setText(f"SPT {new} is out\nYou have {ver.removeprefix('SPT ')}")
+            self.btn_spt_update.setToolTip(f"It goes over your current install. Click to open the SPT {new} release page.")
+        self.spt_banner.setVisible(bool(new) and new != load_config().get("ignored_spt"))
+
+    def ignore_spt_update(self):
+        cfg = load_config()
+        cfg["ignored_spt"] = self.new_spt
+        config.save_config(cfg)
+        self.show_spt_update()
+
+    def _sidebar_banner(self):
+        """A hidden banner that opens a page when clicked: (the banner, its button, its layout)."""
+        banner = QFrame()
+        banner.setObjectName("updateBanner")
+        banner.setStyleSheet(
+            f"QFrame#updateBanner {{ background: {SUCCESS_DIM}; border: 1px solid {SUCCESS}; border-radius: 8px; }} "
+            f"QFrame#updateBanner QPushButton {{ background: transparent; border: none; color: {SUCCESS}; font-size: 11.5px; "
+            "font-weight: 600; text-align: left; padding: 7px 8px; } "
+            f"QFrame#updateBanner QPushButton:hover, QFrame#updateBanner QPushButton:focus {{ color: {TEXT}; }}"
+        )
+        row = QHBoxLayout(banner)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        button = QPushButton("")
+        button.setCursor(Qt.PointingHandCursor)
+        row.addWidget(button, 1)
+        banner.hide()
+        return banner, button, row
 
     def init_ui(self):
         main_widget = QWidget()
@@ -207,13 +256,21 @@ class SPTModManagerWindow(QMainWindow):
         self.activity.hide()
         sidebar_layout.addWidget(self.activity)
 
-        # Shown only when a newer release exists on GitHub (see _check_for_app_update)
-        self.btn_update = QPushButton("")
-        self.btn_update.setProperty("role", "ghost")
-        self.btn_update.setProperty("size", "sm")
-        self.btn_update.setStyleSheet(f"color: {SUCCESS};")
-        self.btn_update.hide()
-        sidebar_layout.addWidget(self.btn_update)
+        # A newer SPT for this install (see show_spt_update), and a newer SPT Stash (see _check_for_app_update)
+        self.new_spt = None
+        self.spt_banner, self.btn_spt_update, row = self._sidebar_banner()
+        self.btn_spt_update.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(spt_release_url(self.new_spt))))
+        self.btn_spt_ignore = QPushButton("\u2715")
+        self.btn_spt_ignore.setToolTip("Don't show this version again for this profile")
+        self.btn_spt_ignore.setAccessibleName("Ignore this SPT version")
+        self.btn_spt_ignore.setFixedWidth(30)
+        self.btn_spt_ignore.setCursor(Qt.PointingHandCursor)
+        self.btn_spt_ignore.clicked.connect(lambda: self.ignore_spt_update())
+        row.addWidget(self.btn_spt_ignore)
+        self.update_banner, self.btn_update, _ = self._sidebar_banner()
+        sidebar_layout.addWidget(self.spt_banner)
+        sidebar_layout.addSpacing(2)
+        sidebar_layout.addWidget(self.update_banner)
 
         # Server Control Panel at bottom of sidebar
         server_panel = QFrame()

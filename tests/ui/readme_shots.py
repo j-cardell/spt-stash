@@ -103,7 +103,7 @@ BROWSE_IDS |= {100 + i for i in range(len(MODS))}
 json.dump(catalog, open(HOME / ".cache/spt-mod-manager/catalog.json", "w"))
 json.dump({"spt_path": str(SPT), "staged_dir": str(SPT / ".staged"), "server_script": str(SPT / "SPT_Runtime/SPT.Server.Linux"),
            "launcher_script": str(SPT / "SPT_Runtime/SPT.Launcher.Linux"), "check_app_updates": False, "enable_mangohud": True,
-           "enable_fsr4": True, "enable_dxvk_async": True, "enable_cpu_pinning": True, "enable_nvidia_opts": False,
+           "enable_fsr4": True, "enable_cpu_pinning": True,
            "enable_gamemode": True, "server_cpu_cores": "0-7", "client_cpu_cores": "8-31"},
           open(HOME / ".config/spt-mod-manager/config.json", "w"))
 FX.mkdir(exist_ok=True)

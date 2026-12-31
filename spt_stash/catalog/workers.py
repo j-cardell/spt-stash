@@ -52,6 +52,16 @@ def spt_versions():
     return _read_json(_versions_file(), [])
 
 
+def _releases_file():
+    return paths.CATALOG_CACHE_FILE.with_name("spt_releases.json")
+
+
+def spt_release_url(version):
+    """The release page of an SPT version, as the Forge links it, else the page with every release."""
+    link = str(_read_json(_releases_file(), {}).get(version) or "")
+    return link if link.startswith("https://github.com/") else "https://github.com/SP-Tushonka/build/releases"
+
+
 def scope_ids(scope):
     """The mod ids the Forge lists for an SPT version (or ALL), or None when that list was never fully loaded."""
     saved = _read_json(_scopes_file(), {}).get(scope)
@@ -128,6 +138,7 @@ class CatalogThread(QThread):
         if not names:
             raise ValueError("the Forge sent no SPT versions")
         saved = sorted(names, key=version_key, reverse=True)
+        _write_json(_releases_file(), {v["version"]: v.get("link") for v in found if v.get("version") in names})
         _write_json(f, saved)
         return saved
 
