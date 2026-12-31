@@ -33,12 +33,8 @@ def perf_launch_spec(cfg, role):
         prefix += ["taskset", "-c", str(cfg.get("client_cpu_cores") or "8-31")]
     if cfg.get("enable_gamemode") and shutil.which("gamemoderun"):
         prefix.append("gamemoderun")
-    if cfg.get("enable_dxvk_async"):
-        env.update({"DXVK_ASYNC": "1", "RADV_PERFTEST": "gpl"})
     if cfg.get("enable_fsr4"):
         env["PROTON_FSR4_UPGRADE"] = "1"  # what the tab's description promises (Proton-GE)
-    if cfg.get("enable_nvidia_opts"):
-        env.update({"PROTON_ENABLE_NVAPI": "1", "DXVK_ENABLE_NVAPI": "1", "__GL_THREADED_OPTIMIZATIONS": "1"})
     return prefix, env
 
 

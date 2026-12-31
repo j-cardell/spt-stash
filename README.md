@@ -25,7 +25,7 @@
 - **Presets**: save the set of enabled mods as a preset, apply it later (missing mods are downloaded for you), and export or import presets (JSON, or the HTML manifest) to share them with another profile or another person.
 - **Local archive installer**: install a `.zip` or `.7z` you already have, by dropping it on the page or with **Choose file...**. Windows-style paths are handled.
 - **Server control**: start and stop the server from the sidebar, with a live status badge read from `http.json`. If the launcher or game is still open when you stop the server, you get a warning first. **Launch SPT** also starts the server for you and stops it again a few seconds after the launcher and game close (a setting, on by default; see [Settings](#settings)).
-- **Performance tab**: MangoHud, FSR 4, DXVK async, NVIDIA options, GameMode, and CPU core pinning with `taskset`. The settings are applied every time you start the server or launch SPT. Your launch scripts are never rewritten.
+- **Performance tab**: MangoHud, FSR 4, GameMode, and CPU core pinning with `taskset`. The settings are applied every time you start the server or launch SPT. Your launch scripts are never rewritten.
 - **Greed.exe (SVM)**: run the official Server Value Modifier configurator under Proton or Wine, in a prefix you choose.
 - **Fika compatibility badges** and clickable author profile links.
 - **Update notice**: on startup the app asks GitHub for the latest SPT Stash release. If it is newer than the one you're running, a banner appears at the bottom of the sidebar and opens the release page. Nothing is downloaded or replaced automatically. To turn the check off, set `"check_app_updates": false` in `config.json`.

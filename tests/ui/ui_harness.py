@@ -689,7 +689,7 @@ check("whole-stash manifest exports", stash_out.exists() and stash_out.stat().st
 # ================================================================================================
 section("12. Performance tab")
 go(4)
-w.chk_perf_dxvk.setChecked(True)
+w.chk_perf_fsr4.setChecked(True)
 w.chk_perf_gamemode.setChecked(True)
 w.chk_perf_cpu.setChecked(True)
 w.txt_server_cores.setText("0-3")
@@ -697,12 +697,12 @@ w.txt_client_cores.setText("4-7")
 w.save_and_apply_performance_settings()
 pump(0.4)
 saved = json.load(open(HOME / ".config/spt-mod-manager/config.json"))
-check("settings saved to config", saved.get("enable_dxvk_async") and saved.get("enable_gamemode") and saved.get("server_cpu_cores") == "0-3", saved)
+check("settings saved to config", saved.get("enable_fsr4") and saved.get("enable_gamemode") and saved.get("server_cpu_cores") == "0-3", saved)
 check("no launch scripts or binaries were rewritten", not (SPT / "launcher.sh").exists() and not (SPT / "server.sh").exists())
 from spt_stash.system.process import perf_launch_spec  # noqa: E402
 
 _, env = perf_launch_spec(load_config(), "client")
-check("launch spec carries the env vars", env.get("DXVK_ASYNC") == "1" and env.get("RADV_PERFTEST") == "gpl", env)
+check("launch spec carries the env vars", env == {"PROTON_FSR4_UPGRADE": "1"}, env)
 w.auto_detect_cpu_allocation_ui()
 pump(0.3)
 check("auto-detect fills the core fields", bool(w.txt_server_cores.text()) and bool(w.txt_client_cores.text()))
