@@ -419,6 +419,8 @@ class SPTModManagerWindow(QMainWindow):
         spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
         server_script = Path(cfg.get("server_script", str(spt_root / "server.sh")))
         server_binary = spt_root / "SPT_Runtime" / "SPT.Server.Linux"
+        if server_script.suffix.lower() == ".exe" and server_binary.exists():
+            server_script = server_binary
 
         env = os.environ.copy()
         env.pop("LD_LIBRARY_PATH", None)
@@ -449,7 +451,7 @@ class SPTModManagerWindow(QMainWindow):
             self.toast.success("Starting SPT Server...")
             self._watch_server_start(proc)
         else:
-            self.show_missing_script_dialog("server.sh", server_script)
+            self.show_missing_script_dialog(server_script.name, server_script)
 
         QTimer.singleShot(1500, self.check_server_status)
         return proc if launched else None
@@ -556,12 +558,31 @@ class SPTModManagerWindow(QMainWindow):
     def _open_launcher(self, cfg):
         spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
         launcher_script = Path(cfg.get("launcher_script", str(spt_root / "launcher.sh")))
-        if launcher_script.exists():
-            pfx, env = perf_launch_spec(cfg, "client")
-            launch_spt_launcher(launcher_script, env_overrides=env, cmd_prefix=pfx)
-            self.toast.success(f"Launching SPT via {launcher_script.name}...")
-        else:
-            self.show_missing_script_dialog("launcher.sh", launcher_script)
+        native = spt_root / "SPT_Runtime" / "SPT.Launcher.Linux"
+        unset = launcher_script.resolve() == spt_root / "launcher.sh" and not launcher_script.exists()  # SPT does not ship one
+        if (unset or launcher_script.suffix.lower() == ".exe") and native.exists():
+            launcher_script = native
+        if not launcher_script.is_file():
+            self.show_missing_script_dialog(launcher_script.name, launcher_script)
+            return
+        pfx, env = perf_launch_spec(cfg, "client")
+        try:
+            if not os.access(launcher_script, os.X_OK):  # behind mangohud or taskset this would fail without a word
+                raise PermissionError("The file is not marked as executable.")
+            proc = launch_spt_launcher(launcher_script, env_overrides=env, cmd_prefix=pfx)
+        except OSError as e:
+            QMessageBox.warning(
+                self,
+                "Launcher Could Not Be Started",
+                f"<code>{html.escape(str(launcher_script))}</code><br><br>{html.escape(e.strerror or str(e))}",
+            )
+            return
+        self.toast.success(f"Launching SPT via {launcher_script.name}...")
+        QTimer.singleShot(5000, lambda: self._check_launcher_started(proc, launcher_script.name))
+
+    def _check_launcher_started(self, proc, name):
+        if proc.poll():  # still running, or closed normally: nothing to say
+            self.toast.error(f"{name} stopped right after starting (code {proc.returncode})")
 
     def open_settings_dialog(self):
         dialog = SettingsDialog(self)

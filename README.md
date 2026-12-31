@@ -99,8 +99,8 @@ Click **Settings** in the sidebar to configure paths:
 | :--- | :--- | :--- |
 | **SPT Installation Folder** | Root of your SPT install, the folder containing `BepInEx` and `SPT_Runtime`. Do not pick your Wine/Proton prefix. | `~/Games/SPT` |
 | **Mod Staging Stash Directory** | Where SPT Stash keeps your mods. Enabled mods are symlinked from here into the game. | `~/Games/SPT/.staged` |
-| **Start Server Script Path** | The program or script that starts the SPT server. | `~/Games/SPT/SPT_Runtime/SPT.Server.Linux` |
-| **Launch SPT / Launcher Script Path** | The program or script that starts the SPT launcher. | `~/Games/SPT/SPT_Runtime/SPT.Launcher.Linux` |
+| **Start Server Script Path** | The program or script that starts the SPT server. If you pick `SPT.Server.exe`, the Linux server next to it is started instead. | `~/Games/SPT/SPT_Runtime/SPT.Server.Linux` |
+| **Launch SPT / Launcher Script Path** | The program or script that starts the SPT launcher. If you pick `SPT.Launcher.exe`, the Linux launcher next to it is opened instead. | `~/Games/SPT/SPT_Runtime/SPT.Launcher.Linux` |
 | **Wine / Proton Prefix** (optional) | An existing prefix to run `Greed.exe` in (for example one that already has the .NET Desktop Runtime), or a folder where a new one is created. Blank means auto-detect. | `~/Games/SPT-Prefix` |
 | **Proton / Compatibility Runner** | Which Proton or GE-Proton build, or system Wine, runs Windows tools. | `Auto-Detect (GE-Proton11-6)` |
 | **Start the SPT server when I click Launch SPT, and stop it when the launcher closes** | On by default. Launch SPT starts the server first (unless one is already running), waits until it accepts connections, then opens the launcher. When the launcher and the game are both closed it stops that server again, with the same graceful stop as the sidebar button. A server that was already running, or that you started yourself, is never stopped this way. Turn it off if your server runs on another machine or you start it yourself, and Launch SPT only opens the launcher. | checkbox |
