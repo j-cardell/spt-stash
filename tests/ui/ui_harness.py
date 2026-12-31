@@ -785,6 +785,96 @@ check("Stop Anyway stops the server", wait_for(lambda: not mw.is_server_running(
 launcher.kill()
 
 # ================================================================================================
+section("14a. SVM without a preset on SPT 5: the server isn't started, and Greed.exe gets what it needs")
+core_dll = SPT / "SPT_Runtime/SPTarkov.Server.Core.dll"
+old_dll = core_dll.read_bytes() if core_dll.exists() else None
+svm_staged = paths.STAGED_SERVER / "[SVM] Server Value Modifier"
+svm_live = SPT / "SPT_Runtime/user/mods" / svm_staged.name
+(svm_staged / "Loader").mkdir(parents=True)
+(svm_staged / "ServerValueModifier.dll").touch()
+(svm_staged / "Greed.exe").write_bytes(b'{"name": "Microsoft.WindowsDesktop.App", "version": "10.0.0"}')
+(svm_staged / "Loader/loader.json").write_text('{"CurrentlySelectedPreset":"null"}')
+svm_live.symlink_to(svm_staged)
+umu, umu_log = Path.home() / ".local/share/spt-additions/runtime/umu-run", Path("/tmp/ui_umu_log")
+umu.parent.mkdir(parents=True, exist_ok=True)
+umu.write_text(f'#!/bin/sh\necho "$WINEPREFIX $@" >> {umu_log}\n[ "$1" = winetricks ] && [ -e /tmp/ui_umu_fail ] && exit 1\nexit 0\n')
+umu.chmod(0o755)
+save_prefix = load_config().get("wine_prefix", "")
+cfg = load_config()
+cfg["wine_prefix"] = "/tmp/svm prefix"
+mw.config.save_config(cfg)
+
+
+def svm_start(click):
+    DIALOGS.clear()
+    CLICKS.append(click)
+    w.btn_server_control.click()
+    pump(0.5)
+    return [d["title"] for d in DIALOGS]
+
+
+core_dll.write_bytes(b"5.0.1-RELEASE+731d7a2\x00")
+check("an SPT 5 server with SVM and no preset asks first", svm_start("Cancel") == ["SVM Has No Preset"], DIALOGS)
+check("it offers Greed.exe and switching SVM off", ["Open Greed.exe", "Switch SVM Off", "Cancel"] == sorted(DIALOGS[0]["buttons"], key=["Open Greed.exe", "Switch SVM Off", "Cancel"].index), DIALOGS)
+check("Cancel doesn't start the server", not mw.is_server_running())
+CLICKS.append("Cancel")
+w.launch_spt()
+check("Launch SPT asks too, and isn't left waiting", not mw.is_server_running() and w.btn_launch.isEnabled())
+titles = svm_start("Open Greed")
+wait_for(lambda: umu_log.exists() and "Greed.exe" in umu_log.read_text().splitlines()[-1] and "reg" not in umu_log.read_text().splitlines()[-1], 10)
+calls = umu_log.read_text().splitlines() if umu_log.exists() else []
+check("Greed.exe asks before it installs .NET", titles == ["SVM Has No Preset", "Install .NET?"], titles)
+check("then .NET, the Windows version for Greed.exe only, and Greed.exe itself, all in the chosen prefix",
+      len(calls) == 3 and calls[0].endswith("winetricks -q dotnetdesktop10") and "AppDefaults" in calls[1] and calls[2].endswith(f"{SPT}/Greed.exe")
+      and all(c.startswith("/tmp/svm prefix ") for c in calls), calls)
+check("the server wasn't started", not mw.is_server_running())
+wait_for(lambda: False, 1)
+Path("/tmp/ui_umu_fail").touch()
+umu_log.unlink(missing_ok=True)
+svm_start("Open Greed")
+check("a failed .NET install is reported", wait_for(lambda: any("could not be installed" in d["text"] for d in DIALOGS), 10), DIALOGS)
+check("and Greed.exe isn't opened after it", len(umu_log.read_text().splitlines()) == 1, umu_log.read_text())
+Path("/tmp/ui_umu_fail").unlink()
+svm_start("Switch SVM Off")
+check("switching SVM off starts the server", wait_for(mw.is_server_running, 15) and not svm_live.is_symlink() and (svm_staged / "Greed.exe").exists())
+w._stop_server()
+wait_for(lambda: not mw.is_server_running(), 20)
+svm_live.symlink_to(svm_staged)
+(svm_staged / "Presets").mkdir()
+(svm_staged / "Presets/Mine.json").write_text("{}")
+(svm_staged / "Loader/loader.json").write_text('{"CurrentlySelectedPreset":"Mine"}')
+w.btn_server_control.click()
+check("with a preset the server starts without asking", wait_for(mw.is_server_running, 15), DIALOGS[-1:])
+w._stop_server()
+wait_for(lambda: not mw.is_server_running(), 20)
+(svm_staged / "Loader/loader.json").write_text('{"CurrentlySelectedPreset":"null"}')
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2\x00")
+DIALOGS.clear()
+w.btn_server_control.click()
+check("SPT 4 starts without a preset, as before", wait_for(mw.is_server_running, 15) and not DIALOGS, DIALOGS)
+w._stop_server()
+wait_for(lambda: not mw.is_server_running(), 20)
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.No
+w.on_remote_mod_installed(True, "", {"title": "Server Value Modifier [SVM]"})
+w.on_remote_mod_installed(True, "", {"title": "Some Other Mod"})
+ANSWER["question"] = None
+check("installing SVM offers to set it up, other mods don't", [d["title"] for d in DIALOGS] == ["Set Up SVM"], DIALOGS)
+svm_live.unlink()
+shutil.rmtree(svm_staged)
+shutil.rmtree(umu.parent.parent)
+(SPT / "Greed.exe").unlink()
+if old_dll is None:
+    core_dll.unlink()
+else:
+    core_dll.write_bytes(old_dll)
+cfg = load_config()
+cfg["wine_prefix"] = save_prefix
+mw.config.save_config(cfg)
+w.load_installed_mods()
+DIALOGS.clear()
+
+# ================================================================================================
 section("14b. Launch SPT starts the server (setting on by default) and stops it safely when the launcher closes")
 import socket  # noqa: E402
 import threading  # noqa: E402

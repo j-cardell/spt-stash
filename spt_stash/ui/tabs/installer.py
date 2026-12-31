@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from ...staging.workers import ModInstallerThread
 from ..format import human_size
+from ..greed import offer_setup
 from ..theme import ACCENT, BORDER, BORDER_HOVER, SURFACE, SURFACE_2, TEXT, TEXT_MUTED
 
 
@@ -230,6 +231,7 @@ def on_mod_installed(self, success, message):
         QMessageBox.information(self, "Success", message)
         self.clear_local_install()
         self.load_installed_mods()
+        offer_setup(self, message)
     else:
         QMessageBox.critical(self, "Error", message)
 

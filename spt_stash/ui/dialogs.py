@@ -3,8 +3,6 @@
 
 import html
 import logging
-import os
-import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -30,9 +28,10 @@ from ..catalog.dependencies import is_dependency_installed
 from ..config import load_config, profile_using_spt, profile_using_staged_dir, save_config
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..staging.links import create_relative_symlink
-from ..system.hardware import find_umu_run, find_wine_prefix, get_available_proton_versions
+from ..system.hardware import get_available_proton_versions
 from ..system.procenv import external_env
 from .format import human_size
+from .greed import open_greed, watch_greed
 from .theme import (
     ACCENT,
     BG,
@@ -128,7 +127,7 @@ class SettingsDialog(QDialog):
         _row(
             "Wine / Proton Prefix (optional):",
             "Existing prefix to run Greed.exe in (e.g. one that already has .NET Desktop Runtime), or a folder "
-            "where a new one will be created. Leave blank to auto-detect.",
+            "where a new one will be created. Leave blank to use the one set in SPT's launcher.",
             self.txt_prefix,
             self.browse_prefix_folder,
         )
@@ -195,7 +194,7 @@ class SettingsDialog(QDialog):
         self.btn_greed.setProperty("role", "ghost")
         self.btn_greed.setProperty("size", "sm")
         self.btn_greed.setToolTip(
-            "Launch Greed.exe (SVM Configurator) safely inside your SPT Wine Prefix (~/Games/SPT-Prefix)."
+            "Launch Greed.exe (SVM Configurator) in your SPT Wine/Proton prefix."
         )
         self.btn_greed.clicked.connect(self.launch_greed_exe)
         btn_box.addWidget(self.btn_greed)
@@ -252,18 +251,8 @@ class SettingsDialog(QDialog):
         if staged_svm.exists() and not live_svm.exists():
             create_relative_symlink(staged_svm, live_svm)
 
-        # 2. Ensure Greed.exe is in the root SPT folder
-        greed_root = spt_root / "Greed.exe"
-        if not greed_root.exists():
-            for c in (live_svm / "Greed.exe", staged_svm / "Greed.exe"):
-                if c.exists():
-                    try:
-                        shutil.copy2(c, greed_root)
-                    except Exception:
-                        pass
-                    break
-
-        if not greed_root.exists():
+        svm_dir = next((d for d in (staged_svm, live_svm) if d.exists()), None)
+        if not (svm_dir and (svm_dir / "Greed.exe").exists()) and not (spt_root / "Greed.exe").exists():
             reply = QMessageBox.question(
                 self,
                 "SVM Not Installed",
@@ -280,78 +269,27 @@ class SettingsDialog(QDialog):
                         parent.browse_search.setText("Server Value Modifier")
             return
 
-        prefix_path = find_wine_prefix(spt_root, self.txt_prefix.text())
-        available_protons = get_available_proton_versions()
-        selected_runner = self.combo_proton.currentData() if hasattr(self, "combo_proton") else self.cfg.get("proton_runner", "auto")
-
-        proton_path = None
-        if selected_runner == "auto":
-            for p in available_protons:
-                if p["id"] == "auto":
-                    proton_path = Path(p["path"])
-                    break
-        elif selected_runner != "wine":
-            for p in available_protons:
-                if p["id"] == selected_runner:
-                    proton_path = Path(p["path"])
-                    break
-
-        umu_run = find_umu_run()
-
-        env = os.environ.copy()
-        env["WINEPREFIX"] = str(prefix_path)
-        if proton_path and proton_path.exists():
-            env["PROTONPATH"] = str(proton_path)
-        env["GAMEID"] = "umu-default"
-        env.pop("LD_LIBRARY_PATH", None)
-
-        try:
-            if selected_runner == "wine" or not (umu_run and umu_run.exists()):
-                cmd = ["wine", str(greed_root)]
+        started = open_greed(self, spt_root, svm_dir, self.txt_prefix.text(), self.combo_proton.currentData() or "auto")
+        if started:
+            proc, installing = started
+            if installing:
+                self._watch_greed_launch(proc, 900, "Installing .NET… (takes a minute or two)")
             else:
-                cmd = [str(umu_run), str(greed_root)]
+                self._watch_greed_launch(proc)
 
-            proc = subprocess.Popen(cmd, env=env, cwd=str(spt_root))
-            self._watch_greed_launch(proc)
-            parent = self.parent()
-            runner_name = selected_runner if selected_runner not in ("auto", "wine") else (proton_path.name if proton_path else "Proton")
-            if parent and hasattr(parent, "toast"):
-                parent.toast.success(f"Launching Greed.exe (SVM) [{runner_name}]...")
-            elif parent and hasattr(parent, "show_toast"):
-                parent.show_toast(f"Launching Greed.exe (SVM) [{runner_name}]...")
-            else:
-                QMessageBox.information(
-                    self,
-                    "Greed.exe Launched",
-                    f"<b>Greed.exe</b> launched under SPT root:\n\n<code>{spt_root}</code>",
-                )
-        except Exception as e:
-            QMessageBox.critical(self, "Error Launching Greed.exe", f"Failed to launch Greed.exe: {e}")
-
-    def _watch_greed_launch(self, proc, timeout_s=60):
-        """Show 'Launching...' while umu/Proton spins up; restore once Greed.exe is running (or on exit/timeout)."""
+    def _watch_greed_launch(self, proc, timeout_s=60, busy="Launching… (first start can take a while)"):
+        """Show what is happening on the button until Greed.exe runs, ends, or time is up."""
         label = "Launch Greed.exe (SVM)"
         self.btn_greed.setEnabled(False)
-        self.btn_greed.setText("Launching… (first start can take a while)")
-        waited = {"s": 0.0}
+        self.btn_greed.setText(busy)
 
-        def _done(text=label):
-            timer.stop()
-            self.btn_greed.setText(text)
+        def done(running):
+            self.btn_greed.setText("Greed.exe is running ✓" if running else label)
             self.btn_greed.setEnabled(True)
-
-        def _poll():
-            waited["s"] += 0.5
-            started = subprocess.run(["pgrep", "-x", "Greed.exe"], capture_output=True, env=external_env()).returncode == 0
-            if started:
-                _done("Greed.exe is running ✓")
+            if running:
                 QTimer.singleShot(3000, lambda: self.btn_greed.setText(label))
-            elif proc.poll() is not None or waited["s"] >= timeout_s:
-                _done()
 
-        timer = QTimer(self)
-        timer.timeout.connect(_poll)
-        timer.start(500)
+        watch_greed(self, proc, done, timeout_s)
 
     def browse_spt_folder(self):
         dir_path = QFileDialog.getExistingDirectory(self, "Select SPT Installation Folder", self.txt_spt.text())

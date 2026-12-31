@@ -1878,5 +1878,77 @@ class TestProfiles(unittest.TestCase):
         self.assertEqual((spt_major("SPT 4.1.6"), spt_major("5.0.0"), spt_major(""), spt_major(None), spt_major("unknown")), (4, 5, None, None, None))
 
 
+class TestSVM(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.svm = self.root / "SPT/SPT_Runtime/user/mods/[SVM] Server Value Modifier"
+        (self.svm / "Loader").mkdir(parents=True)
+        (self.svm / "ServerValueModifier.dll").touch()
+
+    def test_needs_a_preset_until_one_is_applied(self):
+        from spt_stash.system.svm import find_svm, needs_preset
+
+        self.assertEqual(find_svm(self.root / "SPT"), self.svm)
+        self.assertIsNone(find_svm(self.root / "nowhere"))
+        loader = self.svm / "Loader/loader.json"
+        for text in (None, "broken", "[]", '{"CurrentlySelectedPreset":"null"}', '{"CurrentlySelectedPreset":"Mine"}'):
+            if text is not None:
+                loader.write_text(text)
+            self.assertTrue(needs_preset(self.svm), text)
+        (self.svm / "Presets").mkdir()
+        (self.svm / "Presets/Mine.json").write_text("{}")
+        self.assertFalse(needs_preset(self.svm))
+
+    def test_greed_in_the_spt_folder_follows_svm_updates(self):
+        from spt_stash.system.svm import refresh_greed
+
+        spt = self.root / "SPT"
+        self.assertIsNone(refresh_greed(spt, self.svm))
+        for build in (b"one", b"two"):  # same size, so only the content tells them apart
+            (self.svm / "Greed.exe").write_bytes(build)
+            self.assertEqual(refresh_greed(spt, self.svm).read_bytes(), build)
+
+    def test_launch_command_installs_only_what_the_prefix_lacks(self):
+        from spt_stash.system.svm import launch_command, missing_dotnet
+
+        greed, prefix = self.root / "Greed.exe", self.root / "my prefix"
+        greed.write_bytes(b'\x00{"name": "Microsoft.WindowsDesktop.App",\r\n  "version": "10.0.0"}\x00')
+        shared = prefix / "drive_c/Program Files/dotnet/shared/Microsoft.WindowsDesktop.App"
+        (shared / "9.0.7").mkdir(parents=True)
+        self.assertEqual(missing_dotnet(greed, prefix), 10)
+        script = launch_command(greed, prefix, ["umu"], ["umu", "winetricks"], 10)[2].splitlines()
+        self.assertEqual(script[0], "umu winetricks -q dotnetdesktop10 || exit 3")
+        self.assertIn("reg add", script[1])
+        self.assertEqual(script[2], f"exec umu {greed}")
+        (shared / "10.0.16").mkdir()
+        self.assertIsNone(missing_dotnet(greed, prefix))
+        (prefix / "user.reg").write_text('[Software\\\\Wine\\\\AppDefaults\\\\Greed.exe] 1787951530\n"Version"="win81"\n')
+        self.assertEqual(launch_command(greed, prefix, ["umu"], ["umu", "winetricks"])[2], f"exec umu {greed}")
+
+    def test_prefix_from_spts_launcher_and_the_proton_that_made_it(self):
+        from spt_stash.system.hardware import find_wine_prefix, prefix_proton
+
+        spt, prefix = self.root / "SPT", self.root / "game-prefix"
+        (self.root / "SPT-Prefix/drive_c").mkdir(parents=True)
+        self.assertEqual(find_wine_prefix(spt), (self.root / "SPT-Prefix").resolve())
+        settings = spt / "SPT_Runtime/user/Launcher/LauncherSettings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"LinuxSettings": {"PrefixPath": str(prefix)}}))
+        self.assertEqual(find_wine_prefix(spt), (self.root / "SPT-Prefix").resolve())  # it doesn't exist yet
+        (prefix / "drive_c").mkdir(parents=True)
+        self.assertEqual(find_wine_prefix(spt), prefix.resolve())
+        self.assertEqual(find_wine_prefix(spt, "/mine"), Path("/mine"))
+
+        proton = self.root / "GE-Proton11-14-x86_64"
+        self.assertIsNone(prefix_proton(prefix))
+        (prefix / "config_info").write_text(f"11.0-100\n{proton}/files/share/fonts/\n{proton}/files/lib/\n")
+        self.assertIsNone(prefix_proton(prefix))  # that Proton was removed
+        proton.mkdir()
+        (proton / "proton").touch()
+        self.assertEqual(prefix_proton(prefix), proton)
+
+
 if __name__ == "__main__":
     unittest.main()
