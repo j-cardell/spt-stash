@@ -2907,8 +2907,10 @@ w.toast.info = lambda m, *a, **k: TOASTS.append(m)
 w.rss_thread = None
 w.check_installed_mod_updates()
 check("an ordinary re-check is instant and offline: nothing new, no sync", TOASTS[-1] == "All mods with a known version are up to date" and not SYNC["created"], (TOASTS, len(SYNC["created"])))
-btn_ = next(b for b in w.findChildren(QPushButton) if b.text() == "Check Updates")
+btn_ = w.btn_check_updates
+check("with nothing running there is no activity shown", w.activity.isHidden() and btn_.isEnabled() and btn_.text() == "Check Updates", (w.activity.isHidden(), btn_.text()))
 btn_.click()
+check("a check shows as activity, and on the button", not w.activity.isHidden() and "Checking the Forge" in w.lbl_activity.text() and w.activity_bar.maximum() == 0 and not btn_.isEnabled() and btn_.text() == "Checking\u2026", (w.lbl_activity.text(), btn_.text()))
 check("the Check Updates button starts a catalog sync and says so", len(SYNC["created"]) == 1 and TOASTS[-1] == "Checking the Forge for new releases...", (len(SYNC["created"]), TOASTS))
 check("the sync finishes", wait_for(lambda: not SYNC["created"][0].isRunning(), 20))
 pump(0.8)
@@ -2918,16 +2920,29 @@ check("and the saved catalog has it", any(m["version"] == "1.1.0" for m in json.
 SYNC["hold"] = True
 w.fetch_remote_mods()
 n_ = len(SYNC["created"])
+check("a sync the app started itself shows too", not w.activity.isHidden() and btn_.text() == "Checking\u2026", btn_.text())
 btn_.click()
-check("while the catalog is still loading no second sync starts", len(SYNC["created"]) == n_ and "still loading" in TOASTS[-1], (n_, len(SYNC["created"]), TOASTS[-1]))
+check("while the catalog is still loading no second sync starts", len(SYNC["created"]) == n_, (n_, len(SYNC["created"])))
+w.tabs.setCurrentIndex(3)
+check("the activity is visible from another tab", w.activity.isVisible())
+w.tabs.setCurrentIndex(0)
+w.rss_thread.page.emit([SS_OLD] + list(CATALOG), {1, 2, 3}, 12)
+pump(0.1)
+check("a list that loads page by page shows how far it is", w.lbl_activity.text() == "Loading mods: 3 of 12" and (w.activity_bar.value(), w.activity_bar.maximum()) == (3, 12), w.lbl_activity.text())
+w.grab().save(str(OUT / "activity.png"))
+w.rss_thread.waiting.emit(20)
+pump(0.1)
+check("a pause the Forge asked for is shown", "wait 20s" in w.lbl_activity.text() and w.activity_bar.maximum() == 0, w.lbl_activity.text())
 SYNC["hold"] = False
 wait_for(lambda: not w.rss_thread.isRunning(), 20)
 pump(0.5)
+check("when it is done the activity goes away and the button is back", w.activity.isHidden() and btn_.isEnabled() and btn_.text() == "Check Updates", btn_.text())
 # the Forge is unreachable: say so, keep what the catalog knew
 SYNC["mode"] = "down"
 btn_.click()
 wait_for(lambda: not w.rss_thread.isRunning(), 20)
 pump(0.8)
+check("a check that failed does not stay busy", w.activity.isHidden() and btn_.isEnabled())
 check("with the Forge unreachable it says so and still reports what the catalog knew", TOASTS[-1].startswith("Couldn't reach the Forge, so this is what the catalog already knew. ") and "1 update(s) available" in TOASTS[-1], TOASTS[-1])
 browse_tab.CatalogThread = real_sync
 SYNC["mode"] = "new"

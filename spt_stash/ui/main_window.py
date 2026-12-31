@@ -186,6 +186,27 @@ class SPTModManagerWindow(QMainWindow):
 
         sidebar_layout.addStretch()
 
+        # What is being asked of the Forge right now, visible from every tab (see show_activity)
+        self.activity = QWidget()
+        self.activity.setStyleSheet("background: transparent;")
+        activity_layout = QVBoxLayout(self.activity)
+        activity_layout.setContentsMargins(6, 0, 6, 8)
+        activity_layout.setSpacing(6)
+        self.lbl_activity = QLabel("")
+        self.lbl_activity.setWordWrap(True)
+        self.lbl_activity.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; background: transparent;")
+        activity_layout.addWidget(self.lbl_activity)
+        self.activity_bar = QProgressBar()
+        self.activity_bar.setTextVisible(False)
+        self.activity_bar.setFixedHeight(4)
+        self.activity_bar.setStyleSheet(
+            f"QProgressBar {{ background: {BORDER}; border: none; border-radius: 2px; }} "
+            f"QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}"
+        )
+        activity_layout.addWidget(self.activity_bar)
+        self.activity.hide()
+        sidebar_layout.addWidget(self.activity)
+
         # Shown only when a newer release exists on GitHub (see _check_for_app_update)
         self.btn_update = QPushButton("")
         self.btn_update.setProperty("role", "ghost")
@@ -313,6 +334,18 @@ class SPTModManagerWindow(QMainWindow):
 
     def hide_download_progress(self):
         self.dl_frame.hide()
+
+    def show_activity(self, text="Checking the Forge for updates\u2026", done=0, total=0):
+        """Say what the Forge is being asked, or hide it when nothing is. Without a total the bar just moves."""
+        thread = getattr(self, "rss_thread", None)
+        syncing = thread is not None and thread.isRunning() and not thread.dropped
+        busy = syncing or getattr(self, "forge_refining", False)
+        self.lbl_activity.setText(text)
+        self.activity_bar.setRange(0, total)
+        self.activity_bar.setValue(done)
+        self.activity.setVisible(busy)
+        self.btn_check_updates.setEnabled(not busy)
+        self.btn_check_updates.setText("Checking\u2026" if busy else "Check Updates")
 
     def check_server_status(self):
         running = is_server_running()
@@ -575,6 +608,7 @@ class SPTModManagerWindow(QMainWindow):
             t.requestInterruption()  # the thread removes itself when it ends
         self.forge_refining = False
         self.forge_refine_again = False
+        self.show_activity()
         self.install_lookup = None
         self.enabling = set()
 

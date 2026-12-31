@@ -98,12 +98,12 @@ def setup_installed_tab(self):
 
     top_row.addStretch()
 
-    btn_updates = QPushButton("Check Updates")
-    btn_updates.setProperty("size", "sm")
-    btn_updates.setProperty("role", "ghost")
-    btn_updates.setToolTip("Look for new releases on the Forge and compare your mods against them. Updates also show up on their own.")
-    btn_updates.clicked.connect(lambda: self.check_installed_mod_updates(sync=True))
-    top_row.addWidget(btn_updates)
+    self.btn_check_updates = QPushButton("Check Updates")
+    self.btn_check_updates.setProperty("size", "sm")
+    self.btn_check_updates.setProperty("role", "ghost")
+    self.btn_check_updates.setToolTip("Look for new releases on the Forge and compare your mods against them. This also happens on its own when the app starts.")
+    self.btn_check_updates.clicked.connect(lambda: self.check_installed_mod_updates(sync=True))
+    top_row.addWidget(self.btn_check_updates)
 
     btn_audit = QPushButton("Audit Dependencies")
     btn_audit.setProperty("size", "sm")
@@ -1173,6 +1173,7 @@ def _start_forge_refine(self):
         self.forge_refine_again = True  # something changed while asking: look again when it is done
         return
     self.forge_refining = True
+    self.show_activity()
 
     def ask(stop):
         for mod_id in pending:
@@ -1192,6 +1193,7 @@ def _start_forge_refine(self):
             bar.setValue(pos)
         if self.__dict__.pop("forge_refine_again", False):
             _start_forge_refine(self)
+        self.show_activity()
 
     self.run_forge(ask, done)
 
@@ -1223,10 +1225,6 @@ def _updates_message(self):
 def check_installed_mod_updates(self, *args, sync=False):
     """Say which updates are available. When the user asked for it (sync), first read the Forge's newest listing pages:
     the catalog only knows the releases it last synced, and updates are judged against it."""
-    thread = getattr(self, "rss_thread", None)
-    if sync and thread is not None and thread.isRunning():
-        self.toast.info("The catalog is still loading from the Forge. Updates are re-checked when it arrives")
-        return
     if not getattr(self, "all_installed_mods", None):
         self.load_installed_mods()
     else:
