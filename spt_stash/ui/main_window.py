@@ -33,6 +33,7 @@ from ..catalog.updates import AppUpdateChecker
 from ..catalog.workers import spt_release_url, spt_versions
 from ..config import load_config
 from ..paths import apply_spt_root, ensure_dirs, find_app_icon, find_spt_root
+from ..presetfiles import spt_major
 from ..staging.winpaths import create_backslash_aliases, find_backslash_failures
 from ..system.hardware import detect_installed_spt_version
 from ..system.process import (
@@ -47,6 +48,7 @@ from ..system.process import (
 )
 from ..version import __version__, newer_spt_patch
 from .dialogs import SettingsDialog
+from .greed import ready_for_server
 from .styles import get_app_stylesheet
 from .tabs import browse as browse_tab
 from .tabs import installed as installed_tab
@@ -471,13 +473,15 @@ class SPTModManagerWindow(QMainWindow):
             self.start_server()
 
     def start_server(self):
-        """Start the SPT server. Returns the process, or None if the script was missing (a dialog says so)."""
+        """Start the SPT server. Returns the process, or None if it wasn't started (a dialog says why)."""
         cfg = load_config()
         spt_root = Path(cfg.get("spt_path", str(find_spt_root()))).resolve()
         server_script = Path(cfg.get("server_script", str(spt_root / "server.sh")))
         server_binary = spt_root / "SPT_Runtime" / "SPT.Server.Linux"
         if server_script.suffix.lower() == ".exe" and server_binary.exists():
             server_script = server_binary
+        if not ready_for_server(self, spt_root, spt_major(detect_installed_spt_version(spt_root))):
+            return None
 
         env = os.environ.copy()
         env.pop("LD_LIBRARY_PATH", None)
@@ -558,7 +562,7 @@ class SPTModManagerWindow(QMainWindow):
         if cfg.get("start_server_with_launch", True) and not is_server_running():
             proc = self.start_server()
             if proc is None:
-                return  # the missing-script dialog is already up
+                return  # a dialog already said why
             self._launch_pending = True
             self.btn_launch.setEnabled(False)
             self.btn_launch.setText("Starting server...")

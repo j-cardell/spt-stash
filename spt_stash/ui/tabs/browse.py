@@ -36,6 +36,7 @@ from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
 from ...version import spt_compatible
 from ..dialogs import StageInstallDialog
+from ..greed import offer_setup
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
 from ..widgets import DetailBrowser, ModItemDelegate, SearchField, ThemedComboBox, WrapLabel, _nav_pixmap
 
@@ -1087,6 +1088,7 @@ def on_remote_mod_installed(self, success, message, mod_info):
         self.toast.success(f"Installed {mod_info['title']} successfully!")
     else:
         QMessageBox.information(self, "Installation Complete", f"Mod installed successfully: {message}")
+    offer_setup(self, mod_info["title"])
 
 
 def open_mod_in_browser(self):

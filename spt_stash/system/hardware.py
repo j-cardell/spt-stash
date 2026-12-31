@@ -2,6 +2,7 @@
 """SPT Stash — CPU/GPU/driver detection from Linux sysfs. Zero subprocess for hardware."""
 
 import glob
+import json
 import os
 import re
 import shutil
@@ -136,7 +137,7 @@ def get_available_proton_versions():
     results = []
     best_name = found[0].name if found else "GE-Proton11-6"
     results.append({
-        "label": f"🤖 Auto-Detect (Recommended: {best_name})",
+        "label": f"🤖 Auto-Detect ({best_name})",
         "id": "auto",
         "path": str(found[0]) if found else str(Path.home() / ".steam" / "steam" / "compatibilitytools.d" / "GE-Proton11-6"),
     })
@@ -157,14 +158,36 @@ def get_available_proton_versions():
     return results
 
 
+def prefix_proton(prefix):
+    """The folder of the Proton that made a prefix (it records paths inside itself), or None if unknown or removed."""
+    try:
+        m = re.search(r"^(/.+?)/files/", (Path(prefix) / "config_info").read_text(encoding="utf-8"), re.M)
+    except (OSError, ValueError):
+        return None
+    return Path(m.group(1)) if m and (Path(m.group(1)) / "proton").exists() else None
+
+
+def launcher_prefix(spt_root):
+    """The prefix set in SPT's own launcher, which is the one the game runs in, or None."""
+    try:
+        text = (Path(spt_root) / "SPT_Runtime" / "user" / "Launcher" / "LauncherSettings.json").read_text(encoding="utf-8-sig")
+        found = []
+        json.loads(text, object_hook=lambda d: found.append(d.get("PrefixPath")) or d)
+    except (OSError, ValueError):
+        return None
+    path = next((p for p in found if p and isinstance(p, str)), None)
+    return Path(path).expanduser() if path else None
+
+
 def find_wine_prefix(spt_root=None, override=None):
-    """Return the user-configured prefix if set, else auto-detect one for the SPT installation."""
+    """The prefix set in Settings, else the one SPT's launcher uses, else auto-detect one for the SPT installation."""
     if override and str(override).strip():
         return Path(str(override).strip()).expanduser().resolve()
     root = Path(spt_root).resolve() if spt_root else find_spt_root().resolve()
 
-    # 1. Sibling and child paths based on spt_root
+    from_launcher = launcher_prefix(root)
     candidates = [
+        *([from_launcher] if from_launcher else []),
         root.parent / f"{root.name}-Prefix",
         root.parent / f"{root.name}_prefix",
         root.parent / "SPT-Prefix",

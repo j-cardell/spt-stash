@@ -102,7 +102,7 @@ Click **Settings** in the sidebar to configure paths:
 | **Mod Staging Stash Directory** | Where SPT Stash keeps your mods. Enabled mods are symlinked from here into the game. | `~/Games/SPT/.staged` |
 | **Start Server Script Path** | The program or script that starts the SPT server. If you pick `SPT.Server.exe`, the Linux server next to it is started instead. | `~/Games/SPT/SPT_Runtime/SPT.Server.Linux` |
 | **Launch SPT / Launcher Script Path** | The program or script that starts the SPT launcher. If you pick `SPT.Launcher.exe`, the Linux launcher next to it is opened instead. | `~/Games/SPT/SPT_Runtime/SPT.Launcher.Linux` |
-| **Wine / Proton Prefix** (optional) | An existing prefix to run `Greed.exe` in (for example one that already has the .NET Desktop Runtime), or a folder where a new one is created. Blank means auto-detect. | `~/Games/SPT-Prefix` |
+| **Wine / Proton Prefix** (optional) | An existing prefix to run `Greed.exe` in (for example one that already has the .NET Desktop Runtime), or a folder where a new one is created. Blank means the one set in SPT's launcher, or auto-detect if there is none. | `~/Games/SPT-Prefix` |
 | **Proton / Compatibility Runner** | Which Proton or GE-Proton build, or system Wine, runs Windows tools. | `Auto-Detect (GE-Proton11-6)` |
 | **Start the SPT server when I click Launch SPT, and stop it when the launcher closes** | On by default. Launch SPT starts the server first (unless one is already running), waits until it accepts connections, then opens the launcher. When the launcher and the game are both closed it stops that server again, with the same graceful stop as the sidebar button. A server that was already running, or that you started yourself, is never stopped this way. Turn it off if your server runs on another machine or you start it yourself, and Launch SPT only opens the launcher. | checkbox |
 | **Launch Greed.exe (SVM)** | Starts `Greed.exe` from your SPT folder. The button shows "Launching..." while umu starts. If SVM is not installed it offers to open the Forge tab with the search filled in. | button |
@@ -129,8 +129,12 @@ Older builds of SPT Stash don't know about profiles. If you go back to one, it w
 SPT Stash runs the official [Server Value Modifier](https://sp-mod.com/mod/236/server-value-modifier-svm) configurator instead of reimplementing it:
 
 - It runs from your SPT folder, so it sees all your installed server mods.
-- If `Greed.exe` is in the staged SVM mod, it is copied to the SPT root and the mod is linked into `user/mods`.
-- Pick a specific Proton build, auto-detect the newest GE-Proton, or use system Wine. Point it at an existing prefix if you already have one set up.
+- `Greed.exe` is copied from the SVM mod to the SPT folder, and again after an SVM update.
+- **First setup:** SVM does nothing until you apply a preset, so SPT Stash offers to open Greed.exe after installing it. Choose your settings, then **Save Preset** and **Apply**. On SPT 5 the server can't start while SVM is on without a preset: SPT Stash says so and offers to open Greed.exe or switch SVM off.
+- **.NET:** Greed.exe needs the .NET Desktop Runtime. If the prefix doesn't have it, SPT Stash asks and installs it with winetricks (included with GE-Proton).
+- **Proton:** auto-detect uses the Proton that made the prefix, or the newest GE-Proton for a new one. You can also pick a build or use system Wine.
+- Close the game before you open Greed.exe, since both use the same prefix. SPT Stash reminds you if it's still running.
+- Greed.exe runs without DXVK, which garbles its text, and with Windows 8.1 as its reported version. Neither changes the game.
 
 ### Where things are stored
 
