@@ -265,10 +265,11 @@ Start external programs with `external_env()`. Without it, programs started from
 ## Forge rules
 
 - Use the official API (`https://sp-mod.com/api/v0`, documented at `https://sp-mod.com/developers`). Do not read mod data from its web pages.
-- Send every request through `catalog/http.py`. It identifies the app honestly, waits when asked to and sends nothing during a long pause.
-- The limit is 300 requests a minute. Ask for several mods in one request where the API allows it, keep the delay between pages and cache answers.
+- Send every request through `catalog/http.py`. It identifies the app honestly, keeps every running copy under the limits below, and sends nothing during a block or ban.
+- The Forge blocks an address for an hour over 100 requests in a minute, and bans it for a day or more over 2,500 in 24 hours ([rate limits](https://sp-mod.com/docs/#rate-limits)). Ignore its `X-RateLimit` headers.
+- Ask for several mods in one request where the API allows it, keep the delay between pages and cache answers.
 - Do not request mod images. The Forge's image host refuses requests from apps, and working around that is not acceptable.
-- Tests must not contact the Forge. Only `tests/ui/run.sh --live` does, and only when it is really needed.
+- Tests must not contact the Forge. Only `tests/ui/run.sh --live` does, and only when it is really needed: it counts against the user's own address, so ask first.
 
 ## Testing
 

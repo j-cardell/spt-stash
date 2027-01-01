@@ -199,8 +199,10 @@ def set_installed_spt_ver(self, ver, refresh=True):
     if hasattr(self, "rss_thread") and _browse_scope(self) != self.loading_scope:
         self.previous_choice = None
         self.fetch_remote_mods()
-    if ver and self.forge_ids is None:
-        run_forge(self, lambda stop: compatible_mod_ids(ver, stop=stop), lambda ids: _got_forge_ids(self, ver, ids))
+    # While the same list is being loaded (or is about to be, at startup), it brings the ids: don't read it twice.
+    loading = not hasattr(self, "rss_thread") or self.rss_thread.isRunning()
+    if not (loading and _browse_scope(self) == forge_version(ver)):
+        _look_up_ids(self)
     if hasattr(self, "remote_mods"):
         self.filter_remote_mods()
     if refresh and getattr(self, "all_installed_mods", None) and hasattr(self, "refresh_update_badges"):
@@ -220,6 +222,13 @@ def run_forge(self, fn, on_done):
     t.finished.connect(gone)  # also runs for a stopped lookup, which never emits done
     t.start()
     return t
+
+
+def _look_up_ids(self):
+    """Ask the Forge which mods work with the installed SPT, if that isn't known yet."""
+    ver = self.installed_spt_ver
+    if ver and self.forge_ids is None:
+        run_forge(self, lambda stop: compatible_mod_ids(ver, stop=stop), lambda ids: _got_forge_ids(self, ver, ids))
 
 
 def _got_forge_ids(self, ver, ids):
@@ -302,8 +311,8 @@ def _on_catalog_page(self, mods, ids, total):
     if self.first_load:
         slow = "a minute or so" if total > 1500 else "a little while"
         line = (
-            f"This can take {slow}. The Forge only sends 50 mods at a time and limits apps to 300 requests a minute, so Stash paces "
-            "itself to stay well under that. You only have to wait for this once, and you can keep browsing while it loads."
+            f"This can take {slow}. The Forge only sends 50 mods at a time and allows 100 requests a minute, so Stash paces "
+            "itself to stay under that. You only have to wait for this once, and you can keep browsing while it loads."
         )
         self.scope_ids = ids
     else:
@@ -351,8 +360,10 @@ def fetch_remote_mods(self, force_refresh=False):
             self.scope_ids = None  # the badge rule can still pick out some of what is saved
             self.filter_remote_mods()
         what = "You're seeing the list saved earlier." if self.remote_mods else "There is no saved list to show yet."
-        advice = err if err.startswith("The Forge asked") else f"Check your connection, then press Refresh. ({err})"
+        advice = err if err.startswith(("The Forge ", "SPT Stash ")) else f"Check your connection, then press Refresh. ({err})"
         _show_load(self, "Couldn't refresh the mod list", f"{what} {html.escape(advice)}")
+        if scope == forge_version(self.installed_spt_ver):
+            _look_up_ids(self)  # a smaller request that can still tell which of the saved mods fit
 
     thread.fetched.connect(current(loaded))
     thread.page.connect(current(lambda mods, ids, total: _on_catalog_page(self, mods, ids, total)))

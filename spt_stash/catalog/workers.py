@@ -14,10 +14,11 @@ from .. import paths
 from ..staging.metadata import load_mod_meta
 from ..version import spt_badge, spt_versions_matching, version_key
 from .forgecompat import API, iter_pages, mod_id_from_link
+from .http import this_thread
 from .matching import _names, _targets, author_url, find_exact_catalog_match
 
 LIST_URL = f"{API}/mods?per_page=50&sort=-updated_at&include=versions,category"  # 50 is the most the Forge sends
-PAGE_DELAY = 0.4  # seconds between pages, to stay well under the Forge's 300 requests a minute
+PAGE_DELAY = 1.0  # seconds between pages, so a long load leaves room for other requests (see http.PER_MINUTE)
 FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
 VERSIONS_TTL = 24 * 3600
 MAX_SEARCHES = 20  # names looked up on the Forge per run; the rest have their turn the next time
@@ -181,6 +182,7 @@ class CatalogThread(QThread):
         return found
 
     def run(self):
+        this_thread.stop = self.isInterruptionRequested
         try:
             if self.after:
                 self.after.wait()
@@ -241,6 +243,7 @@ class ForgeQueryThread(QThread):
         self.fn = fn
 
     def run(self):
+        this_thread.stop = self.isInterruptionRequested
         try:
             result = self.fn(self.isInterruptionRequested)
         except Exception:
