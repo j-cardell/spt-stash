@@ -402,7 +402,7 @@ class ModItemDelegate(QStyledItemDelegate):
     """Custom list-item painter for the mod catalog (V4 tokens)."""
 
     def sizeHint(self, option, index):
-        return QSize(option.rect.width(), 64)
+        return QSize(option.rect.width(), 84 if index.data(Qt.UserRole + 1) else 64)
 
     def paint(self, painter, option, index):
         painter.save()
@@ -441,6 +441,13 @@ class ModItemDelegate(QStyledItemDelegate):
         painter.setPen(QPen(border_color, 1.0))
         painter.drawRoundedRect(rect, 8, 8)
 
+        near = index.data(Qt.UserRole + 1)  # listed for another patch of this SPT line: said on a line of its own
+        if near:
+            painter.setFont(QFont("Ubuntu", 9, QFont.Bold))
+            painter.setPen(QPen(QColor(WARNING)))
+            painter.drawText(rect.adjusted(12, 50, -12, -6), Qt.AlignLeft | Qt.AlignVCenter, near)
+        full, rect = rect, rect.adjusted(0, 0, 0, -20 if near else 0)
+
         font_title = QFont("Ubuntu", 11, QFont.Bold)
         painter.setFont(font_title)
         painter.setPen(QPen(QColor(TEXT)))
@@ -462,7 +469,7 @@ class ModItemDelegate(QStyledItemDelegate):
         sub_text = f"by {author}"
         if ver:
             sub_text += f"  •  v{ver}"
-        if spt_ver:
+        if spt_ver and not near:
             sub_text += f"  •  {spt_ver}"
 
         sub_rect = rect.adjusted(12, 30, -150, -6)
@@ -480,7 +487,7 @@ class ModItemDelegate(QStyledItemDelegate):
         if stats_str:
             painter.setFont(QFont("Ubuntu", 9, QFont.Bold))
             painter.setPen(QPen(QColor(TEXT_MUTED)))
-            painter.drawText(rect.adjusted(-12, 0, -12, 0), Qt.AlignRight | Qt.AlignVCenter, stats_str.strip())
+            painter.drawText(full.adjusted(-12, 0, -12, 0), Qt.AlignRight | Qt.AlignVCenter, stats_str.strip())
 
         painter.restore()
 

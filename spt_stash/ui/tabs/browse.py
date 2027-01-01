@@ -30,11 +30,11 @@ from ...catalog.forgecompat import (
     last_releases,
     mod_id_from_link,
 )
-from ...catalog.workers import ALL, CatalogThread, ForgeQueryThread, scope_ids, spt_versions
+from ...catalog.workers import ALL, CatalogThread, ForgeQueryThread, near_ids, scope_ids, spt_versions
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
-from ...version import spt_compatible
+from ...version import same_spt_line, spt_compatible
 from ..dialogs import StageInstallDialog
 from ..greed import offer_setup
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
@@ -108,14 +108,36 @@ def setup_browse_tab(self):
     splitter = QSplitter(Qt.Horizontal)
     splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {BORDER}; width: 1px; }}")
 
-    self.shown_mods = []  # what list_remote shows
+    self.shown_mods, self.shown_near = [], {}  # what list_remote shows, and the label of each mod listed for another 5.0.x
     self.list_remote = QListWidget()
     self.list_remote.setSpacing(4)
     self.list_remote.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     self.list_remote.setItemDelegate(ModItemDelegate(self.list_remote))
     self.list_remote.viewport().setMouseTracking(True)  # the hover highlight needs it
     self.list_remote.itemSelectionChanged.connect(self.on_remote_mod_selected)
-    splitter.addWidget(self.list_remote)
+    left_widget = QWidget()
+    left_layout = QVBoxLayout(left_widget)
+    left_layout.setContentsMargins(0, 0, 0, 0)
+    left_layout.addWidget(self.list_remote)
+    self.no_match = QWidget()
+    no_match_layout = QVBoxLayout(self.no_match)
+    no_match_layout.setContentsMargins(16, 24, 16, 16)
+    no_match_layout.setSpacing(12)
+    self.lbl_no_match = QLabel()
+    self.lbl_no_match.setTextFormat(Qt.PlainText)
+    self.lbl_no_match.setWordWrap(True)
+    self.lbl_no_match.setAlignment(Qt.AlignCenter)
+    self.lbl_no_match.setStyleSheet(f"color: {TEXT}; font-size: 13px;")
+    no_match_layout.addWidget(self.lbl_no_match)
+    self.btn_all_versions = QPushButton("Search all versions (bigger download)")
+    self.btn_all_versions.setProperty("role", "ghost")
+    self.btn_all_versions.setProperty("size", "sm")
+    self.btn_all_versions.clicked.connect(lambda: self.combo_version.setCurrentIndex(self.combo_version.findData(ALL)))
+    no_match_layout.addWidget(self.btn_all_versions, 0, Qt.AlignHCenter)
+    no_match_layout.addStretch(1)
+    self.no_match.hide()
+    left_layout.addWidget(self.no_match)
+    splitter.addWidget(left_widget)
 
     right_widget = QWidget()
     right_layout = QVBoxLayout(right_widget)
@@ -182,6 +204,7 @@ def setup_browse_tab(self):
 
     layout.addWidget(splitter, 1)  # the message above it takes only what its text needs
 
+    self.near_ids = set()
     self.scope_ids, self.first_load = None, False  # the ids of the list shown; whether that list is still being loaded for the first time
     self.previous_choice = None  # the version to go back to when a first load is canceled
     self.set_installed_spt_ver(detect_installed_spt_version())
@@ -306,7 +329,7 @@ def _show_load(self, title, line, cancel=False):
 
 def _on_catalog_page(self, mods, ids, total):
     """Another page of a list that is being loaded: show what there is so far and how far it is."""
-    scope = _browse_scope(self)
+    scope, count = _browse_scope(self), sum(map(len, ids))
     name = "every SPT version" if scope == ALL else f"SPT {html.escape(scope or '')}"
     if self.first_load:
         slow = "a minute or so" if total > 1500 else "a little while"
@@ -314,11 +337,11 @@ def _on_catalog_page(self, mods, ids, total):
             f"This can take {slow}. The Forge only sends 50 mods at a time and allows 100 requests a minute, so Stash paces "
             "itself to stay under that. You only have to wait for this once, and you can keep browsing while it loads."
         )
-        self.scope_ids = ids
+        self.scope_ids, self.near_ids = ids
     else:
         line = "Downloading the whole list again. You can keep browsing while it loads."
-    _show_load(self, f"Loading mods for {name}", f"{line}<br/><b>{len(ids):,} of {total:,} loaded</b>", _can_cancel(self))
-    self.show_activity(f"Loading mods: {len(ids):,} of {total:,}", len(ids), total)
+    _show_load(self, f"Loading mods for {name}", f"{line}<br/><b>{count:,} of {total:,} loaded</b>", _can_cancel(self))
+    self.show_activity(f"Loading mods: {count:,} of {total:,}", count, total)
     self.on_remote_mods_fetched(mods, refresh=False)
 
 
@@ -333,7 +356,7 @@ def fetch_remote_mods(self, force_refresh=False):
     self.loading_scope = scope = _browse_scope(self)
     saved = scope_ids(scope)
     self.first_load = saved is None
-    self.scope_ids = None if scope == ALL else saved
+    self.scope_ids, self.near_ids = None if scope == ALL else saved, near_ids(scope)
     if self.first_load and scope != ALL and scope != forge_version(self.installed_spt_ver):
         self.scope_ids = set()  # nothing yet: what is saved is for other versions
     self.load_banner.hide()
@@ -388,7 +411,7 @@ def on_remote_mods_fetched(self, items, refresh=True):
     if saved is not None:
         self.first_load = False
         self.loading_scope = scope
-        self.scope_ids = None if scope == ALL else saved
+        self.scope_ids, self.near_ids = None if scope == ALL else saved, near_ids(scope)
         if scope == forge_version(self.installed_spt_ver):
             self.forge_ids = saved
 
@@ -436,20 +459,27 @@ def filter_remote_mods(self):
     ids = self.forge_ids if is_mine and self.forge_ids is not None else self.scope_ids
     partial = is_mine and self.first_load and self.forge_ids is None  # some of your list: the badge rule fills in the rest
 
-    filtered = []
+    filtered, near = [], {}
     for mod in self.remote_mods:
+        label = None
         if scope and scope != ALL:
             mod_id = mod_id_from_link(mod.get("link"))
             if ids is None or mod_id is None or (partial and mod_id not in ids):
-                if not spt_compatible(scope, mod.get("spt_version", "")):
+                fits = mod_id not in self.near_ids and spt_compatible(scope, mod.get("spt_version", ""))
+            else:
+                fits = mod_id in ids
+            if not fits:
+                if mod_id not in self.near_ids:
                     continue
-            elif mod_id not in ids:
-                continue
+                listed = same_spt_line(mod.get("spt_all"), scope)
+                label = f"Marked for {listed[-1] if listed else 'another patch of this SPT'}, may work"
         if cat != "All Categories" and mod["category"] != cat:
             continue
         if query and query not in mod["title"].lower() and query not in mod["creator"].lower():
             continue
         filtered.append(mod)
+        if label:
+            near[mod["link"]] = label
 
     # Apply sorting
     if sort_mode == "Sort: Most Downloaded":
@@ -463,10 +493,20 @@ def filter_remote_mods(self):
     else:
         filtered.sort(key=lambda x: x.get("date", ""), reverse=True)  # stable: without dates the catalog's order stays
 
-    if filtered and self.list_remote.count() == len(filtered) and filtered == self.shown_mods:
+    filtered.sort(key=lambda x: x.get("link") in near)  # stable: what is listed for this version comes first
+
+    searching = bool(query) or cat != "All Categories"
+    self.no_match.setVisible(searching and not filtered and bool(self.remote_mods) and not self.first_load)
+    self.list_remote.setVisible(self.no_match.isHidden())
+    if not filtered:
+        what = f'No mods match "{self.browse_search.text().strip()}"' if query else "No mods"
+        self.lbl_no_match.setText(what + (f" in {cat}" if cat != "All Categories" else "") + (f" for SPT {scope}." if scope and scope != ALL else "."))
+        self.btn_all_versions.setVisible(scope != ALL)
+
+    if filtered and self.list_remote.count() == len(filtered) and (filtered, near) == (self.shown_mods, self.shown_near):
         self.list_remote.viewport().update()  # same mods: only their installed state may differ
         return
-    self.shown_mods = filtered
+    self.shown_mods, self.shown_near = filtered, near
     selected = [i.data(Qt.UserRole) for i in self.list_remote.selectedItems()]
     self.list_remote.blockSignals(True)
     self.list_remote.clear()
@@ -474,6 +514,7 @@ def filter_remote_mods(self):
     for mod in filtered:
         item = QListWidgetItem()
         item.setData(Qt.UserRole, mod)
+        item.setData(Qt.UserRole + 1, near.get(mod.get("link")))
         self.list_remote.addItem(item)
         if selected and mod.get("link") == selected[0].get("link"):
             kept = item
@@ -511,6 +552,14 @@ def _your_release_row(self, mod):
     return _bar_row(ACCENT, f"<b style='color:{TEXT};'>For your SPT:</b> {text}")
 
 
+def near_yours(self, mod):
+    """The patches of your SPT line this mod is listed for (['5.0.0'] when you have 5.0.1), or [] when yours is listed too."""
+    mine, mod_id, listed = forge_version(getattr(self, "installed_spt_ver", None)), mod_id_from_link(mod.get("link")), mod.get("spt_all") or []
+    if not mine or mine in listed or mod_id in (getattr(self, "forge_ids", None) or ()) or last_releases(mod_id, mine):
+        return []
+    return same_spt_line(listed, mine)
+
+
 def _look_up_your_release(self, mod):
     """Ask the Forge, once, which release fits when this mod's page badge is not your SPT version, then redraw the card."""
     ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(mod.get("link"))
@@ -521,6 +570,8 @@ def _look_up_your_release(self, mod):
     def show(rel):
         if rel and (getattr(self, "current_selected_remote_mod", None) or {}).get("link") == mod.get("link"):  # still the selected one
             self.web_detail.setHtml(self.render_mod_detail_html(mod))
+            if not getattr(self, "installing", None) and not getattr(self, "install_lookup", None):
+                _install_idle(self)  # it does have a release for yours: no "anyway"
 
     run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), show)
 
@@ -604,6 +655,9 @@ def render_mod_detail_html(self, mod):
         ]
     )
     out += _your_release_row(self, mod)
+    near = near_yours(self, mod)
+    if near:
+        out += _bar_row(WARNING, f"The author hasn't marked this for SPT {html.escape(forge_version(mine))}, only for {html.escape(', '.join(near))}. It may still work.")
 
     deps = mod.get("dependencies", [])
     if deps:
@@ -649,7 +703,9 @@ def _install_idle(self):
     self.installing = None
     mod = getattr(self, "current_selected_remote_mod", None) or {}
     status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
-    text, role = {"ENABLED": ("Disable", "danger"), "STAGED_DISABLED": ("Enable", "success")}.get(status, ("Install", "success"))
+    text, role = {"ENABLED": ("Disable", "danger"), "STAGED_DISABLED": ("Enable", "success")}.get(
+        status, ("Install anyway" if near_yours(self, mod) else "Install", "success")
+    )
     self.btn_download_mod.setEnabled(True)
     self.btn_download_mod.setText(text)
     self.btn_download_mod.setProperty("role", role)
@@ -751,11 +807,21 @@ def start_mod_download(self):
     self.btn_download_mod.setEnabled(False)
     self.btn_download_mod.setText("Checking compatibility...")
     token = self.install_lookup = object()  # only the newest click's answer counts
-    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), lambda rel: _continue_install(self, mod, rel, token))
+    near, other = near_yours(self, mod), []
+
+    def ask(stop):
+        rel = compatible_releases(mod_id, ver, stop=stop)
+        if rel == [] and near and near[-1] not in (mod.get("spt_versions") or ()):  # its newest release is for another SPT line
+            other.extend(compatible_releases(mod_id, near[-1], stop=stop) or ())
+        return rel
+
+    run_forge(self, ask, lambda rel: _continue_install(self, mod, rel, token, other))
 
 
-def _continue_install(self, mod, releases, token=None):
-    """The rest of an Install click, once the Forge has said which releases fit (None = unknown, [] = none)."""
+def _continue_install(self, mod, releases, token=None, other=()):
+    """The rest of an Install click, once the Forge has said which releases fit (None = unknown, [] = none).
+
+    `other`: the releases for another patch of your SPT line, when none fits and the mod's newest is for another line."""
     if token is not None:
         if getattr(self, "install_lookup", None) is not token:
             return  # reselected, the list was rebuilt, or clicked again meanwhile: nothing to prompt for, button not ours
@@ -765,6 +831,8 @@ def _continue_install(self, mod, releases, token=None):
     mod_selected = mod
     _install_idle(self)
     no_release = releases == []
+    if no_release and other:
+        mod = dict(mod, download_url=other[0]["link"], version=other[0]["version"])
     if releases:  # install the newest release that works with this SPT, not the catalog's latest
         mod = dict(mod, download_url=releases[0]["link"], version=releases[0]["version"])
     consented = no_release or (releases is None and not spt_compatible(getattr(self, "installed_spt_ver", None), mod.get("spt_version")))

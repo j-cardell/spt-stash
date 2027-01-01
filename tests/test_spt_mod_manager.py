@@ -490,7 +490,8 @@ class TestSPTModManagerCore(unittest.TestCase):
             if "/spt/versions" in url:
                 items = [{"version": v, "mod_count": 1} for v in versions]
             else:
-                items = mods[q.get("filter[spt_version]", "all")]
+                line = q.get("filter[spt_version]", "all").strip("~")  # '~4.1.0' asks for the whole line
+                items = mods[line if line in mods else next(k for k in mods if k.split(".")[:2] == line.split(".")[:2])]
                 if "filter[id]" in q:
                     items = [m for m in items if str(m["id"]) in q["filter[id]"].split(",")]
                 if "query" in q:
@@ -531,11 +532,11 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertIsNone(W.scope_ids("4.1.6"))
             out = self._load("4.1.6")
             self.assertEqual(out["error"], [])
-            self.assertEqual([(len(p[1]), p[2]) for p in out["page"]], [(2, 5), (4, 5), (5, 5)])  # shown as it loads, with the Forge's total
+            self.assertEqual([(len(p[1][0]), p[2]) for p in out["page"]], [(2, 5), (4, 5), (5, 5)])  # shown as it loads, with the Forge's total
             self.assertEqual(ids(out["fetched"][-1]), [5, 4, 3, 2, 1])
             self.assertEqual(W.scope_ids("4.1.6"), {1, 2, 3, 4, 5})
             self.assertEqual(W.spt_versions(), ["5.0.1", "4.1.6"])
-            self.assertTrue(all("filter[spt_version]=4.1.6" in u for u in calls if "/mods?" in u))
+            self.assertTrue(all("filter[spt_version]=~4.1.0" in u for u in calls if "/mods?" in u))
             # nothing new: one page. An updated and a new mod: only as far as what was already here
             calls.clear()
             out = self._load("4.1.6")
@@ -565,9 +566,37 @@ class TestSPTModManagerCore(unittest.TestCase):
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
             self.assertEqual((len(self._load("4.1.6")["page"]), len(self._load("4.1.6")["page"])), (3, 0))  # once
             # an unknown installed version gets the newest one the Forge has
-            forge["5.0.1"] = [self._api_mod(20)]
+            forge["5.0.1"] = [self._api_mod(20, spt="5.0.1")]
             self._load(None)
             self.assertEqual(W.scope_ids("5.0.1"), {20})
+
+    def test_mods_for_another_patch_of_the_line_are_kept_apart(self):
+        from spt_stash.catalog import workers as W
+
+        self.assertEqual(version.same_spt_line(["4.1.6", "5.0.0", "5.0.1", "5.1.0"], "5.0.1"), ["5.0.0", "5.0.1"])
+        self.assertEqual(version.same_spt_line(None, "5.0.1"), [])
+        known = ("5.1.0", "5.0.1", "5.0.0", "4.1.6")
+        with tempfile.TemporaryDirectory() as d:
+            older = self._api_mod(3)  # the newest release is for 5.1 only, an older one for 5.0.0
+            older["versions"] = [{"version": v, "link": f"https://sp-mod.com/mod/download/3/m3/{v}/1", "spt_version_constraint": s} for v, s in (("2.0.0", "~5.1.0"), ("1.0.0", "5.0.0"))]
+            fits_old = self._api_mod(4)  # likewise, but the older one is for 5.0.1
+            fits_old["versions"] = [dict(older["versions"][0]), {**older["versions"][1], "spt_version_constraint": "~5.0.0"}]
+            forge = {"5.0.1": [self._api_mod(1, spt="~5.0.0"), self._api_mod(2, spt="5.0.0"), older, fits_old]}
+            self._forge(d, forge, versions=known)
+            out = self._load("5.0.1")
+            self.assertEqual(out["error"], [])
+            self.assertEqual((W.scope_ids("5.0.1"), W.near_ids("5.0.1")), ({1, 4}, {2, 3}))
+            self.assertEqual(sum(map(len, out["page"][-1][1])), 4)
+            entry = next(m for m in out["fetched"][-1] if W.mod_id_from_link(m["link"]) == 3)
+            self.assertEqual((entry["spt_versions"], entry["spt_all"]), (["5.1.0"], ["5.0.0", "5.1.0"]))
+            # the author marks it for 5.0.1 too: it moves over with the next short refresh
+            forge["5.0.1"][1] = self._api_mod(2, "2026-02-01", spt="~5.0.0")
+            self._load("5.0.1")
+            self.assertEqual((W.scope_ids("5.0.1"), W.near_ids("5.0.1")), ({1, 2, 4}, {3}))
+            # nothing is marked for your version yet, as on the day a patch comes out: still a list
+            forge["5.0.1"] = [self._api_mod(2, spt="5.0.0")]
+            self.assertEqual(self._load("5.0.1", force_refresh=True)["error"], [])
+            self.assertEqual((W.scope_ids("5.0.1"), W.near_ids("5.0.1"), W.near_ids("4.1.6")), (set(), {2}, set()))
 
     def test_catalog_load_that_does_not_finish_saves_nothing(self):
         from spt_stash.catalog import forgecompat as F

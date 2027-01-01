@@ -75,6 +75,7 @@ from ..widgets import (
     ToggleSwitch,
     _nav_pixmap,
 )
+from .browse import near_yours
 
 
 def setup_installed_tab(self):
@@ -538,6 +539,12 @@ def render_installed_mods(self, mods):
             chip = QLabel("Pinned")
             chip.setProperty("pill", "warn")
             chip.setToolTip("Not checked for updates. Right-click the mod to turn update checks back on.")
+            name_row.addWidget(chip)
+        near = near_yours(self, catalog_entry(meta.get("link")) or {})
+        if near:
+            chip = QLabel(f"For {near[-1]}")
+            chip.setProperty("pill", "warn")
+            chip.setToolTip(f"Its author hasn't marked it for SPT {forge_version(self.installed_spt_ver)}, only for {', '.join(near)}. It may still work.")
             name_row.addWidget(chip)
         dep_entry = getattr(self, "dep_issues", {}).get(mod["name"])
         if dep_entry:

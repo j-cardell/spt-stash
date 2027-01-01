@@ -3120,7 +3120,7 @@ check("while the catalog is still loading no second sync starts", len(SYNC["crea
 w.tabs.setCurrentIndex(3)
 check("the activity is visible from another tab", w.activity.isVisible())
 w.tabs.setCurrentIndex(0)
-w.rss_thread.page.emit([SS_OLD] + list(CATALOG), {1, 2, 3}, 12)
+w.rss_thread.page.emit([SS_OLD] + list(CATALOG), ({1, 2}, {3}), 12)
 pump(0.1)
 check("a list that loads page by page shows how far it is", w.lbl_activity.text() == "Loading mods: 3 of 12" and (w.activity_bar.value(), w.activity_bar.maximum()) == (3, 12), w.lbl_activity.text())
 w.grab().save(str(OUT / "activity.png"))
@@ -3478,7 +3478,7 @@ w.browse_search.setText("")
 pump(0.3)
 
 # --- the mod page: it fits, whatever the mod and the window
-split_ = w.list_remote.parentWidget()
+split_ = w.list_remote.parentWidget().parentWidget()
 panel_ = w.web_detail
 
 
@@ -3657,8 +3657,8 @@ def fake41(url, timeout=8, tries=1, on_wait=None, stop=None):
     if "/spt/versions" in url:
         rows_ = [{"version": v, "mod_count": 3} for v in ("4.0.13", "4.1.6", "5.0.1", "3.11.4")]
     elif "/mods?" in url:
-        m = re.search(r"filter\[spt_version\]=([\d.]+)", url)
-        rows_ = sorted(API41[m.group(1) if m else "all"], key=lambda x: x["updated_at"], reverse=True)
+        m = re.search(r"filter\[spt_version\]=~(\d+\.\d+)\.0", url)  # the whole line
+        rows_ = sorted(API41[next(k for k in API41 if k.startswith(m.group(1) + ".")) if m else "all"], key=lambda x: x["updated_at"], reverse=True)
     else:
         raise OSError("not here")
     return FakeApi({"success": True, "data": rows_[(page - 1) * 2:page * 2], "meta": {"last_page": -(-len(rows_) // 2), "total": len(rows_)}})
@@ -3707,10 +3707,10 @@ w.set_installed_spt_ver("SPT 4.1.6")
 w.fetch_remote_mods()
 w.set_installed_spt_ver("SPT 4.1.6")  # and again while it loads
 settled()
-pages_ = [u for u in GATE["urls"] if "/mods?" in u and "filter[spt_version]=4.1.6" in u]
+pages_ = [u for u in GATE["urls"] if "/mods?" in u and "filter[spt_version]=~4.1.0" in u]
 check("the list of your version is read once, not once more for its ids", len(pages_) == 3 and len(set(pages_)) == 3 and w.forge_ids == {801, 802, 803, 804, 805, 806}, (pages_, w.forge_ids))
 (paths.CACHE_DIR / "scopes.bak").unlink()
-check("#41 only your version was asked for", all("filter[spt_version]=4.1.6" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
+check("#41 only your version was asked for", all("filter[spt_version]=~4.1.0" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
 check("#41 the dropdown lists yours, then all, then the others newest first", [w.combo_version.itemText(i) for i in range(w.combo_version.count())] == ["My SPT (4.1.6)", "All versions (bigger download)", "SPT 5.0.1", "SPT 4.0.13", "SPT 3.11.4"], [w.combo_version.itemText(i) for i in range(w.combo_version.count())])
 SORTS = {"Newest": (806, 805, 804, 803, 802, 801), "Recently Updated": (801, 806, 805, 803, 804, 802), "Most Downloaded": (806, 805, 804, 803, 802, 801),
          "Most Favorited": (802, 803, 804, 805, 806, 801), "Most Endorsed": (801, 803, 804, 805, 806, 802)}
@@ -3771,6 +3771,102 @@ check("#41 a new mod turns up with the next look at the Forge", titles41()[0] ==
 w.set_installed_spt_ver(None)
 check("#41 with your version unknown the newest one is listed and named", w.combo_version.currentText() == "Newest SPT (5.0.1), yours is unknown", w.combo_version.currentText())
 settled()
+w.set_installed_spt_ver("SPT 4.1.6")
+settled()
+
+# Mods listed for another patch of the same line
+two41 = mod41(903, "~5.1.0", "2026-01-05", 0, 0)  # its newest release is for 5.1, the one before for 5.0.0
+two41["versions"][0]["version"] = "2.0.0"
+two41["versions"].append({"version": "1.0.0", "link": "https://sp-mod.com/mod/download/903/m903/1.0.0/1", "spt_version_constraint": "5.0.0"})
+API41["5.0.1"] = [mod41(901, "~5.0.0", "2026-01-01", 0, 0), mod41(902, "5.0.0", "2026-01-09", 0, 0), two41]
+RELS41 = {(903, "5.0.0"): ["1.0.0"]}
+
+
+def forge_near(url, **kw):
+    m = re.search(r"/mod/(\d+)/versions\?filter\[spt_version\]=([\d.]+)", url)
+    if not m:
+        return fake41(url, **kw)
+    GATE["urls"].append(url)
+    rows_ = [{"version": v, "link": f"https://sp-mod.com/mod/download/{m.group(1)}/m/{v}"} for v in RELS41.get((int(m.group(1)), m.group(2)), [])]
+    return FakeApi({"success": True, "data": rows_, "meta": {"last_page": 1, "total": len(rows_)}})
+
+
+def labels41():
+    return [w.list_remote.item(i).data(Qt.UserRole + 1) for i in range(w.list_remote.count())]
+
+
+FC.urlopen_retry = forge_near
+W41._write_json(W41._versions_file(), ["5.1.0", "5.0.1", "5.0.0", "4.1.6", "4.0.13", "3.11.4"])
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"5.0.1-RELEASE+731d7a2.20260918\x00")
+GATE["hold"] = 2
+w.set_installed_spt_ver("SPT 5.0.1")
+pick_spt("")
+may_ = "Marked for 5.0.0, may work"
+check("near: they are labeled from the first page on, also one whose newest release is for 5.1", wait_for(lambda: titles41() == nums(803, 903, 902), 10) and labels41() == [None, may_, may_], (titles41(), labels41()))
+GATE["hold"] = None
+settled()
+check("near: mods for 5.0.0 are listed on 5.0.1, after the ones marked for it, and say so", titles41() == nums(901, 903, 902) and labels41() == [None, may_, may_], (titles41(), labels41()))
+check("near: those rows are taller, for the extra line", w.list_remote.sizeHintForRow(1) > w.list_remote.sizeHintForRow(0))
+check("near: they don't count as fitting", w.forge_ids == {901}, w.forge_ids)
+go(2)
+w.list_remote.setCurrentRow(0)
+pump(0.3)
+check("near: a mod marked for yours keeps its plain Install", w.btn_download_mod.text() == "Install" and "hasn't marked" not in w.web_detail.toPlainText(), w.btn_download_mod.text())
+w.list_remote.setCurrentRow(1)
+pump(0.6)
+idle()
+check("near: the page explains it and the button says Install anyway", w.btn_download_mod.text() == "Install anyway" and "hasn't marked this for SPT 5.0.1, only for 5.0.0" in plain(w.web_detail.toPlainText()), (w.btn_download_mod.text(), plain(w.web_detail.toPlainText())))
+shot(w, "near_list")
+ANSWER["question"], ANSWER["seq"] = QMessageBox.No, []
+FETCHED.clear()
+DIALOGS.clear()
+w.start_mod_download()
+idle()
+pump(0.4)
+check("near: it asks first, and No installs nothing", any("Different SPT" in d["title"] for d in DIALOGS) and not FETCHED and w.btn_download_mod.text() == "Install anyway", ([d["title"] for d in DIALOGS], FETCHED))
+ANSWER["question"] = QMessageBox.Yes
+w.start_mod_download()
+wait_for(lambda: FETCHED, 20)
+check("near: Yes takes the release for 5.0.0, not the newest one, which is for 5.1", FETCHED == ["https://sp-mod.com/mod/download/903/m/1.0.0"], FETCHED)
+pump(1.5)
+RELS41[(902, "5.0.1")] = ["1.0.0"]  # an older release than the list shows does fit
+w.list_remote.setCurrentRow(2)
+check("near: the last one starts as Install anyway", w.btn_download_mod.text() == "Install anyway", w.btn_download_mod.text())
+pump(0.6)
+idle()
+pump(0.2)
+check("near: once the Forge names a release for yours it is a plain Install", w.btn_download_mod.text() == "Install" and "hasn't marked" not in w.web_detail.toPlainText(), w.btn_download_mod.text())
+pick_spt("5.0.0")
+settled()
+check("near: in the list for 5.0.0 they are ordinary rows", set(titles41()) == set(nums(901, 902, 903)) and labels41() == [None] * 3, (titles41(), labels41()))
+pick_spt("")
+settled()
+w.browse_search.setText("nothing like this")
+check("no results: the list says so instead of staying blank", w.no_match.isVisibleTo(w.tab_browse) and not w.list_remote.isVisibleTo(w.tab_browse) and w.lbl_no_match.text() == 'No mods match "nothing like this" for SPT 5.0.1.', w.lbl_no_match.text())
+pump(0.3)
+shot(w, "no_results")
+w.btn_all_versions.click()
+settled()
+check("no results: the button searches every version, where it is not offered again", w.combo_version.currentData() == "all" and w.no_match.isVisibleTo(w.tab_browse) and not w.btn_all_versions.isVisibleTo(w.no_match), w.lbl_no_match.text())
+w.browse_search.setText("")
+check("no results: clearing the search brings the list back", w.list_remote.isVisibleTo(w.tab_browse) and not w.no_match.isVisibleTo(w.tab_browse) and titles41())
+pick_spt("")
+settled()
+FC.clear_cache()
+for i_, folder_ in ((901, "MarkedMod"), (902, "NearMod")):
+    stage_mod({"title": f"Mod {i_}", "link": f"https://sp-mod.com/mod/{i_}/m{i_}"}, "1.0.0", folder=folder_)
+w.load_installed_mods()
+go(0)
+pump(0.5)
+pills_ = {n_["name"]: name_cell_pills(n_["name"]) for n_ in w.all_installed_mods}
+check("near: an installed mod that isn't marked for your SPT has a badge, the other has none", any("For 5.0.0" in p for n_, p in pills_.items() if "902" in n_ or "Near" in n_) and not any("For 5.0.0" in p for n_, p in pills_.items() if "901" in n_ or "Marked" in n_), pills_)
+shot(w, "near_installed")
+ANSWER["question"], ANSWER["seq"] = None, []
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
 w.set_installed_spt_ver("SPT 4.1.6")
 settled()
 FC.urlopen_retry = real41

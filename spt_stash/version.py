@@ -129,6 +129,12 @@ def spt_versions_matching(constraint, known):
     return sorted(found, key=version_key)
 
 
+def same_spt_line(versions, spt):
+    """Those of `versions` in the same line as `spt` ('5.0.1' -> every 5.0.x), in the order given."""
+    line = parse_version_tuple(spt)[:2]
+    return [v for v in versions or () if parse_version_tuple(v)[:2] == line]
+
+
 def newer_spt_patch(installed, known):
     """The newest of the `known` SPT versions that updates the installed one in place, or None.
 
