@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 
 from .. import paths
 from ..version import version_key
@@ -21,6 +22,7 @@ API = "https://sp-mod.com/api/v0"
 IDS_TTL = 6 * 3600  # the compatible-mods set changes a few times a day at most
 RELEASES_TTL = 2 * 3600  # the Forge sends the same answer for up to this long
 STALE_TTL = 24 * 3600  # an expired answer is still shown while it refreshes, but not for longer than this
+BATCH = 100  # installed mods per update request (63 went through in one)
 MAX_PAGES = 100  # runaway guard; the Forge caps a page at 50 mods (981 for 4.1.6 is 20 pages)
 
 _mem = {}  # ("ids", "4.1.6") / ("rel", 2530, "4.1.6") -> (time stored, value)
@@ -146,6 +148,54 @@ def last_releases(mod_id, spt_version):
 
     Not older than STALE_TTL: after that the offline result is better than a day-old claim."""
     return _fresh(("rel", mod_id, forge_version(spt_version)), STALE_TTL)
+
+
+def check_updates(installed, spt_version, stop=None):
+    """Ask the Forge about every installed mod ({mod id: version}) in one request. The ids it answered about, or None when it failed.
+
+    Read the answers with update_answer(). A mod the Forge left out (it doesn't know that release) has none.
+    shortcut: above BATCH mods the Forge can't see that an update breaks a mod in another batch; raise it if that matters."""
+    ver = forge_version(spt_version)
+    mods = [(i, v) for i, v in sorted(installed.items()) if re.fullmatch(r"[0-9A-Za-z][\w.+-]*", str(v))]  # a ',' or ':' would spoil the rest
+    if not ver or not mods:
+        return None
+    answered = set()
+    for n in range(0, len(mods), BATCH):
+        batch = dict(mods[n : n + BATCH])
+        query = urllib.parse.urlencode({"mods": ",".join(f"{i}:{v}" for i, v in batch.items()), "spt_version": ver})
+        found = {}
+        try:
+            body = json.loads(urlopen_retry(f"{API}/mods/updates?{query}", timeout=15, tries=3, stop=stop).read().decode("utf-8"))
+            if body.get("success") is not True:
+                return None
+            data = body["data"]
+            for u in data["updates"]:
+                new = u["recommended_version"]
+                if str(new.get("link", "")).startswith("https://sp-mod.com/"):  # handed to the downloader: only ever the Forge's own
+                    found[u["current_version"]["mod_id"]] = [{"version": str(new["version"]).strip(), "link": new["link"]}]
+            for u in data["blocked_updates"]:
+                by = [{"id": b["mod_id"], "name": str(b["mod_name"]), "version": b["current_version"]} for b in u.get("blocking_mods") or ()]
+                found[u["current_version"]["mod_id"]] = [{"version": str(u["latest_version"]["version"]).strip(), "link": "", "blocked_by": by}]
+            for m in data["up_to_date"]:
+                found[m["mod_id"]] = [{"version": str(m["version"]).strip(), "link": ""}]
+            for m in data["incompatible_with_spt"]:
+                found[m["mod_id"]] = []
+        except Exception:
+            return None
+        for i in found.keys() & batch.keys():
+            _mem[("upd", i, ver, batch[i])] = (time.time(), found[i])
+            answered.add(i)
+    return answered
+
+
+def update_answer(mod_id, current, spt_version, installed, fresh=False):
+    """What check_updates() learned about a mod at version `current`, in the shape of compatible_releases(), or None.
+
+    A blocked update is forgotten once a mod that blocked it was updated or removed. `fresh`: not an expired answer."""
+    rels = _fresh(("upd", mod_id, forge_version(spt_version), current), RELEASES_TTL if fresh else STALE_TTL)
+    if rels and any(version_key(installed.get(b["id"])) != version_key(b["version"]) for b in rels[0].get("blocked_by") or ()):
+        return None
+    return rels
 
 
 def compatible_releases(mod_id, spt_version, stop=None):

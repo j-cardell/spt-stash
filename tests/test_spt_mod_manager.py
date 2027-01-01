@@ -1595,6 +1595,60 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertIsNone(F.last_releases(5, "SPT 4.1.6"))  # a day later: the offline result is better
         F.clear_cache()
 
+    def test_batched_update_check(self):
+        import urllib.parse
+
+        from spt_stash.catalog import forgecompat as F
+
+        cur = lambda i, v: {"id": 1, "mod_id": i, "name": f"M{i}", "version": v}  # noqa: E731
+        new = lambda v, link: {"id": 2, "version": v, "link": link, "spt_versions": ["4.1.6"]}  # noqa: E731
+        data = {  # shaped like a real answer
+            "spt_version": "4.1.6",
+            "updates": [{"current_version": cur(1, "1.0.0"), "recommended_version": new("1.1.0", "https://sp-mod.com/mod/download/1/m/1.1.0/9"), "update_reason": "newer_version_available"},
+                        {"current_version": cur(6, "1.0.0"), "recommended_version": new("1.1.0", "https://evil.example/x")},
+                        {"current_version": cur(99, "1.0.0"), "recommended_version": new("1.1.0", "https://sp-mod.com/mod/download/99/m/1.1.0/9")}],
+            "blocked_updates": [{"current_version": cur(2, "1.0.0"), "latest_version": {"id": 3, "version": "3.0.0"}, "block_reason": "dependency_constraint_violation",
+                                 "blocking_mods": [{"mod_id": 3, "mod_name": "M3", "current_version": "2.0.0", "constraint": "^1.0.0"}]}],
+            "up_to_date": [cur(3, "2.0.0")],
+            "incompatible_with_spt": [{**cur(4, "1.0.0"), "reason": "no_version_for_spt", "latest_compatible_version": None}],
+        }
+        installed, calls = {1: "1.0.0", 2: "1.0.0", 3: "2.0.0", 4: "1.0.0", 5: "1.0.0", 6: "1.0.0", 7: "1,8:2"}, []
+
+        def forge(body):
+            return mock.patch.object(F, "urlopen_retry", lambda url, **k: calls.append(url) or mock.Mock(read=lambda: json.dumps(body).encode()))
+
+        ask = lambda i, have=installed, **k: F.update_answer(i, have.get(i), "SPT 4.1.6", have, **k)  # noqa: E731
+        F.clear_cache()
+        self.addCleanup(F.clear_cache)
+        with forge({"success": True, "data": data}):
+            self.assertEqual(F.check_updates(installed, "SPT 4.1.6"), {1, 2, 3, 4})
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(calls[0]).query))
+            self.assertEqual((len(calls), q), (1, {"mods": "1:1.0.0,2:1.0.0,3:2.0.0,4:1.0.0,5:1.0.0,6:1.0.0", "spt_version": "4.1.6"}))  # 7 would spoil the list
+            self.assertEqual(ask(1), [{"version": "1.1.0", "link": "https://sp-mod.com/mod/download/1/m/1.1.0/9"}])
+            self.assertEqual((ask(2)[0]["version"], ask(2)[0]["blocked_by"][0]["name"]), ("3.0.0", "M3"))
+            self.assertEqual((ask(3)[0]["version"], ask(4)), ("2.0.0", []))
+            self.assertEqual([ask(i) for i in (5, 6, 7)], [None] * 3)  # left out, a foreign link, never asked
+            self.assertIsNone(F.update_answer(99, "1.0.0", "SPT 4.1.6", installed))  # nobody asked about it
+            # an answer is for that version on that SPT; a blocked one only while the mod in the way is the same
+            self.assertIsNone(F.update_answer(1, "1.1.0", "SPT 4.1.6", installed))
+            self.assertIsNone(F.update_answer(1, "1.0.0", "SPT 5.0.1", installed))
+            self.assertIsNone(ask(2, {**installed, 3: "2.1.0"}))
+            self.assertIsNone(ask(2, {2: "1.0.0"}))
+            with mock.patch.object(F, "RELEASES_TTL", -1):
+                self.assertIsNone(ask(1, fresh=True))
+                self.assertIsNotNone(ask(1))
+            calls.clear()
+            self.assertIsNotNone(F.check_updates({i: "1.0.0" for i in range(1, 251)}, "SPT 4.1.6"))
+            self.assertEqual(len(calls), 3)  # 100 at a time
+            calls.clear()
+            self.assertEqual((F.check_updates({}, "SPT 4.1.6"), F.check_updates(installed, None)), (None, None))
+            self.assertEqual(calls, [])
+        F.clear_cache()
+        for bad in ({"success": False}, {"success": True, "data": {}}, {"success": True, "data": dict(data, updates=[{"nope": 1}])}, []):
+            with forge(bad):
+                self.assertIsNone(F.check_updates(installed, "SPT 4.1.6"))
+            self.assertIsNone(ask(1))
+
     def test_refined_update_compares_a_detected_version_on_its_numeric_core(self):
         import types
 

@@ -1784,6 +1784,7 @@ from PySide6.QtGui import QCloseEvent  # noqa: E402
 
 from spt_stash.catalog import forgecompat as FC  # noqa: E402
 from spt_stash.staging.metadata import save_mod_meta as save_meta  # noqa: E402
+from spt_stash.version import version_key  # noqa: E402
 
 FORGE = {"ids": {}, "rel": {}, "mode": "ok", "hold": False}  # ids: {"4.1.6": [mod ids]}, rel: {(mod id, "4.1.6"): [versions]}
 REQS = []
@@ -1797,6 +1798,30 @@ class FakeApi:
         return self._b
 
 
+def fake_updates(url):
+    """The Forge's answer about all installed mods at once, from the same FORGE["rel"] as the one per mod."""
+    import urllib.parse
+
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+    data = {"spt_version": q["spt_version"], "updates": [], "blocked_updates": [], "up_to_date": [], "incompatible_with_spt": []}
+    for i, v in (p.split(":") for p in q["mods"].split(",")):
+        i = int(i)
+        if i in FORGE.get("left_out", ()):
+            continue
+        cur = {"id": 1, "mod_id": i, "guid": f"g{i}", "name": f"m{i}", "version": v}
+        best = max(FORGE["rel"].get((i, q["spt_version"]), []), key=version_key, default=None)
+        if best is None:
+            data["incompatible_with_spt"].append({**cur, "reason": "no_version_for_spt", "latest_compatible_version": None})
+        elif version_key(best) <= version_key(v):
+            data["up_to_date"].append({**cur, "spt_versions": [q["spt_version"]]})
+        elif i in FORGE.get("blocked", {}):
+            data["blocked_updates"].append({"current_version": cur, "latest_version": {"id": 2, "version": best, "spt_versions": []}, "block_reason": "dependency_constraint_violation",
+                                            "blocking_mods": [FORGE["blocked"][i]]})
+        else:
+            data["updates"].append({"current_version": cur, "recommended_version": {"id": 2, "version": best, "link": f"https://sp-mod.com/mod/download/{i}/slug/{best}"}, "update_reason": "newer_version_available"})
+    return data
+
+
 def fake_forge(url, timeout=8, tries=1, on_wait=None, stop=None):
     REQS.append(url)
     time.sleep(FORGE.get("delay", 0))  # a slow socket: it does not look at `stop`
@@ -1808,6 +1833,8 @@ def fake_forge(url, timeout=8, tries=1, on_wait=None, stop=None):
         raise OSError("Forge unreachable")
     if FORGE["mode"] == "garbage":
         return FakeApi(b"<html>maintenance</html>")
+    if "/mods/updates?" in url:
+        return FakeApi({"success": True, "data": fake_updates(url)})
     page = int(re.search(r"[?&]page=(\d+)", url).group(1))
     m = re.search(r"/api/v0/mods\?filter\[spt_version\]=([\d.]+)&per_page=100", url)
     if m:
@@ -1840,6 +1867,10 @@ def idle():
 
 def n_version_reqs():
     return len([u for u in REQS if "/versions" in u])
+
+
+def n_update_reqs():
+    return len([u for u in REQS if "/mods/updates?" in u])
 
 
 def stage_mod(e_, version, folder=None):
@@ -1888,7 +1919,7 @@ check("a normal update targets the newest compatible release", w.update_info.get
 check("no compatible release: not offered, and named as not compatible", "Forge Beta" not in w.update_info and w.update_summary["no_compatible"] == ["Forge Beta"] and "not compatible with your SPT version: Forge Beta" in w.chip_updates.toolTip(), (list(w.update_info), w.update_summary.get("no_compatible"), w.chip_updates.toolTip()))
 check("newest compatible release is not newer than the installed one: not offered, not blamed on SPT either", "Forge Gamma" not in w.update_info and "Forge Gamma" not in w.chip_updates.toolTip(), (list(w.update_info), w.chip_updates.toolTip()))
 check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 2" and w.btn_update_all.text() == "Update All (2)", (w.chip_updates.text(), w.btn_update_all.text()))
-check("one versions request per candidate mod (4), the paged 4-release answer took 2 pages: 5 in all", n_version_reqs() == 5, REQS)
+check("one request for all four, none per mod", (n_update_reqs(), n_version_reqs()) == (1, 0), REQS)
 before, starts, _run_forge = len(REQS), [], w.run_forge
 w.run_forge = lambda *a, **k: (starts.append(1), _run_forge(*a, **k))[1]
 for _ in range(3):
@@ -1928,6 +1959,24 @@ wait_for(lambda: any("/7304/" in u for u in FETCHED), 30)
 pump(3)
 check("Update All downloads only the chosen release links (Delta 2.0.0), never Beta/Gamma, never a 3.0.0", any(u.endswith("/7304/slug/2.0.0") for u in FETCHED) and not any(("/7302/" in u or "/7303/" in u or "3.0.0" in u) for u in FETCHED), FETCHED)
 check("a refined update needs no further Forge request to download", len(REQS) == n0, REQS[n0:])
+
+# a mod the Forge leaves out of that answer is asked about by itself; an update that would break another mod is held back
+FORGE["left_out"], FORGE["blocked"] = {7301}, {7304: {"mod_id": 7303, "mod_name": "Forge Gamma", "current_version": "2.0.0", "constraint": "^1.0.0", "incompatible_with": "2.0.0"}}
+setup_updates("ok")
+idle()
+check("a mod left out of the answer gets its own lookup, only that one", n_update_reqs() == 1 and n_version_reqs() == 2 and all("/mod/7301/" in u for u in REQS if "/versions" in u) and w.update_info.get("Forge Alpha", {}).get("latest") == "2.0.0", REQS)
+held_ = "Held back: Forge Delta 2.0.0 would break Forge Gamma."
+check("an update that would break another mod is not offered, and the tooltip says which one", "Forge Delta" not in w.update_info and held_ in w.chip_updates.toolTip() and w.chip_updates.text().strip() == "Updates 1", (list(w.update_info), w.chip_updates.toolTip()))
+toasts.clear()
+w.check_installed_mod_updates()
+check("...and so does Check Updates", toasts and held_ in toasts[-1], toasts)
+n0 = len(REQS)
+FORGE["blocked"] = {}
+stage_mod(FG, "2.1.0")  # the mod in the way is another version now
+w.load_installed_mods()
+idle()
+check("once the mod in the way changes the Forge is asked again, and the update is offered", len(REQS) == n0 + 1 and w.update_info.get("Forge Delta", {}).get("latest") == "2.0.0" and "Held back" not in w.chip_updates.toolTip(), (REQS[n0:], list(w.update_info)))
+FORGE["left_out"] = set()
 
 # --- B: the Forge is down / answers rubbish: today's behavior, quietly
 for mode in ("down", "garbage"):
@@ -2246,7 +2295,7 @@ FC.RELEASES_TTL = -1  # everything has expired
 w.refresh_update_badges()
 check("expired answers still drive the badges at once (no flash back to the catalog latest)", w.update_info["Forge Alpha"]["latest"] == "2.0.0" and "Forge Beta" not in w.update_info and w.chip_updates.text().strip() == "Updates 2", (w.update_info.get("Forge Alpha"), w.chip_updates.text()))
 idle()
-check("one refresh round, no storm (5 requests for the four mods)", len(REQS) - n0 == 5, REQS[n0:])
+check("one refresh round, no storm (1 request for the four mods)", len(REQS) - n0 == 1, REQS[n0:])
 FC.RELEASES_TTL = 15 * 60
 n0 = len(REQS)
 w.refresh_update_badges()
@@ -2286,7 +2335,7 @@ idle()
 check("...and when it answers again", "Forge Alpha" not in w.update_info, list(w.update_info))
 
 # the refresh result redraws the table without losing the scroll position
-FORGE["delay"] = 0.4  # slow answers: the refine finishes after we have scrolled
+FORGE["delay"] = 3  # a slow answer: the refine finishes after we have scrolled
 setup_updates("ok", extra=25)
 go(0)
 pump(0.3)
@@ -2551,7 +2600,7 @@ check("A: Browse is for 4.1.6 again with the Forge's answer for 4.1.6 only", w.f
 check("A: Installed tab and update are back", row_now("Mod Only A") is not None and row_now("Mod Only B") is None and "Mod Only A" in w.update_info, (names_now(), list(w.update_info)))
 check("A: update target comes from the Forge's answer for 4.1.6 (the 5.0.0 one is not used)", w.update_info.get("Mod Only A", {}).get("latest") == "2.0.0", w.update_info.get("Mod Only A"))
 check("A: ignored dependencies and presets are A's", depissues.ignored_deps() == ignore_a and w.list_presets.count() == len(old_presets) + 1 and paths.STAGED_CLIENT == SPT / ".staged/client")
-check("the Forge's release answer is kept per SPT version", FC.last_releases(7401, "SPT 4.1.6") is not None and [r["version"] for r in FC.compatible_releases(7401, "SPT 5.0.0")] == ["9.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 4.1.6")] == ["2.0.0"])
+check("the Forge's release answer is kept per SPT version", [r["version"] for r in FC.update_answer(7401, w.update_summary["installed"][7401], "SPT 4.1.6", {})] == ["2.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 5.0.0")] == ["9.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 4.1.6")] == ["2.0.0"])
 w.launch_spt()
 check("Launch SPT in A ran A's launcher", wait_for(lambda: "launcher-A" in PLOG.read_text(), 10), PLOG.read_text())
 proc = w.start_server()
@@ -2931,7 +2980,7 @@ check("Alpha is now offered, at the Forge's newest compatible release (not the c
 check("Beta (newest compatible is the installed one), Gamma (none) and Delta (user skipped it) are not offered", set(w.update_info) == {"Hidden Alpha"}, list(w.update_info))
 check("the tooltip no longer blames Alpha on SPT but still names the others", "Hidden Alpha" not in w.chip_updates.toolTip() and all(n in w.chip_updates.toolTip() for n in ("Hidden Beta", "Hidden Gamma")), w.chip_updates.toolTip())
 check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 1" and w.btn_update_all.text() == "Update All (1)", (w.chip_updates.text(), w.btn_update_all.text()))
-check("one request per mod with a newer catalog release (4): Alpha, Delta need none more than that", n_version_reqs() == 4, REQS)
+check("one request for all of them", (n_update_reqs(), n_version_reqs()) == (1, 0), REQS)
 GOT = []
 real_queue = w.start_dependency_queue_download
 w.start_dependency_queue_download = lambda queue, target: GOT.append(queue)
@@ -2939,7 +2988,7 @@ w.update_all_mods()
 check("Update All queues the 2.0.0 release of Alpha and nothing else", len(GOT) == 1 and [(q["title"], q["version"]) for q in GOT[0]] == [("Hidden Alpha", "2.0.0")] and GOT[0][0]["download_url"].endswith("/7311/slug/2.0.0"), GOT)
 w.start_dependency_queue_download = real_queue
 w.load_installed_mods()
-check("a reload offers Alpha at once from the Forge's cached answer (no second round of requests)", set(w.update_info) == {"Hidden Alpha"} and n_version_reqs() == 4, (list(w.update_info), n_version_reqs()))
+check("a reload offers Alpha at once from the Forge's cached answer (no second round of requests)", set(w.update_info) == {"Hidden Alpha"} and (n_update_reqs(), n_version_reqs()) == (1, 0), (list(w.update_info), REQS))
 alpha = next(m for m in w.all_installed_mods if m["name"] == "Hidden Alpha")
 from spt_stash.ui.tabs import installed as installed_tab  # noqa: E402
 

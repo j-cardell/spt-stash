@@ -31,7 +31,15 @@ from PySide6.QtWidgets import (
 from ... import paths
 from ...catalog import dependencies
 from ...catalog.dependencies import fetch_about, fetch_dependencies_of, fetch_mod_dependencies_sync
-from ...catalog.forgecompat import cached_releases, compatible_releases, forge_version, last_releases, mod_id_from_link
+from ...catalog.forgecompat import (
+    cached_releases,
+    check_updates,
+    compatible_releases,
+    forge_version,
+    last_releases,
+    mod_id_from_link,
+    update_answer,
+)
 from ...catalog.matching import (
     catalog_entry,
     find_best_catalog_match_global,
@@ -1125,7 +1133,9 @@ def _forge_releases(self, info):
     """The Forge's compatible releases (newest first) for an update candidate if it ever answered, else None.
 
     An expired answer is still used: it keeps showing until the refresh that replaces it finishes (or fails)."""
-    return last_releases(mod_id_from_link(info["link"]), getattr(self, "installed_spt_ver", None))
+    mod_id, spt = mod_id_from_link(info["link"]), getattr(self, "installed_spt_ver", None)
+    answer = update_answer(mod_id, info.get("compare_current"), spt, self.update_summary.get("installed", {}))
+    return last_releases(mod_id, spt) if answer is None else answer
 
 
 def _apply_forge_releases(self):
@@ -1134,7 +1144,7 @@ def _apply_forge_releases(self):
     A mod whose newest release the offline rule hid (its badge is below your SPT) is offered too when the Forge has an
     older release that fits and is newer than the installed one. Reads only what is already cached, so redrawing never
     asks the Forge anything."""
-    updates, no_compat = {}, []
+    updates, no_compat, blocked = {}, [], {}
     for name, info in {**self.offline_skipped, **self.offline_hidden, **self.offline_updates}.items():
         releases = _forge_releases(self, info)
         if releases is None:  # not answered (yet, or it failed): keep the offline result (a skipped or hidden one stays so)
@@ -1146,10 +1156,14 @@ def _apply_forge_releases(self):
             if name in self.offline_updates:
                 no_compat.append(name)
         elif is_version_newer(best["version"], info.get("compare_current", info["current"])) and info.get("skip_version") != best["version"]:
-            updates[name] = dict(info, latest=best["version"], download_url=best["link"], resolved=True)
+            if best.get("blocked_by"):
+                blocked[name] = f"{name} {best['version']} would break {', '.join(b['name'] for b in best['blocked_by'])}"
+            else:
+                updates[name] = dict(info, latest=best["version"], download_url=best["link"], resolved=True)
     self.update_info = updates
     self.update_summary["no_compatible"] = no_compat
-    self.update_summary["needs_other_spt"] = [n for n in self.offline_hidden if n not in updates]
+    self.update_summary["needs_other_spt"] = [n for n in self.offline_hidden if n not in updates and n not in blocked]
+    self.update_summary["blocked"] = list(blocked.values())
     result, n = self.update_summary, len(updates)
     if hasattr(self, "chip_updates"):
         self.chip_updates.setText(f"Updates {n}" if n else "Updates")
@@ -1164,6 +1178,8 @@ def _apply_forge_releases(self):
             notes.append(_other_spt_note(result["needs_other_spt"]))
         if result["no_compatible"]:
             notes.append(_other_spt_note(result["no_compatible"], "not compatible with your SPT version"))
+        if result["blocked"]:
+            notes.append(_blocked_note(result["blocked"]))
         self.chip_updates.setToolTip("\n".join(notes) or "Mods with a newer release on the Forge")
     if hasattr(self, "btn_update_all"):
         self.btn_update_all.setText(f"Update All ({n})" if n else "Update All")
@@ -1171,10 +1187,13 @@ def _apply_forge_releases(self):
 
 
 def _start_forge_refine(self):
-    """Ask the Forge, in the background, for the compatible releases of the mods with a newer release (offered, skipped or hidden by the offline rule)."""
+    """When a mod has a newer release (offered, skipped or hidden by the offline rule), ask the Forge in the background
+    which updates fit: one request for all installed mods, and one more for each such mod it left out."""
     spt = forge_version(getattr(self, "installed_spt_ver", None))
-    pending = sorted({i for i in (mod_id_from_link(u["link"]) for u in (*self.offline_updates.values(), *self.offline_skipped.values(), *self.offline_hidden.values()))
-                      if i is not None and cached_releases(i, spt) is None}) if spt else []
+    installed = self.update_summary.get("installed", {})
+    newer = {(mod_id_from_link(u["link"]), u.get("compare_current")) for u in (*self.offline_updates.values(), *self.offline_skipped.values(), *self.offline_hidden.values())}
+
+    pending = [i for i, v in newer if spt and i is not None and update_answer(i, v, spt, installed, fresh=True) is None and cached_releases(i, spt) is None]
     if not pending:
         return
     if getattr(self, "forge_refining", False):
@@ -1184,7 +1203,10 @@ def _start_forge_refine(self):
     self.show_activity()
 
     def ask(stop):
-        for mod_id in pending:
+        answered = check_updates(installed, spt, stop=stop)
+        if answered is None:
+            return  # the offline result stays, rather than asking mod by mod
+        for mod_id in sorted(set(pending) - answered):
             if stop():
                 break
             compatible_releases(mod_id, spt, stop=stop)
@@ -1204,6 +1226,10 @@ def _start_forge_refine(self):
         self.show_activity()
 
     self.run_forge(ask, done)
+
+
+def _blocked_note(blocked):
+    return "Held back: " + "; ".join(blocked[:5]) + (f"; +{len(blocked) - 5} more" if len(blocked) > 5 else "") + "."
 
 
 def _other_spt_note(names, why="not listed for your SPT version"):
@@ -1227,6 +1253,8 @@ def _updates_message(self):
         msg += ". " + _other_spt_note(self.update_summary["needs_other_spt"])
     if self.update_summary["no_compatible"]:
         msg += ". " + _other_spt_note(self.update_summary["no_compatible"], "not compatible with your SPT version")
+    if self.update_summary.get("blocked"):
+        msg += ". " + _blocked_note(self.update_summary["blocked"])
     return msg
 
 
