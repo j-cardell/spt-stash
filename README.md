@@ -144,6 +144,7 @@ SPT Stash runs the official [Server Value Modifier](https://sp-mod.com/mod/236/s
 | Presets | `~/.config/spt-mod-manager/presets/` for the Default profile, `presets/profiles/<name>/` for the others |
 | Mod stash | `<SPT folder>/.staged/` (`client/` and `server/`), one per profile |
 | Catalog cache | `~/.cache/spt-mod-manager/catalog.json` |
+| Forge request count, to stay under its API limits | `~/.cache/spt-mod-manager/forge_requests.json` |
 | Download cache | `~/.cache/spt-mod-manager/downloads/` |
 
 ---

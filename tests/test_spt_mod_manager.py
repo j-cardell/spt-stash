@@ -262,6 +262,7 @@ class TestSPTModManagerCore(unittest.TestCase):
         from spt_stash.catalog import http
         from spt_stash.ui.main_window import SPTModManagerWindow
         self._app = QApplication.instance() or QApplication([])  # keep a reference so Qt does not tear it down
+        self._own_request_log()
         offline = mock.patch.object(http.urllib.request, "urlopen", side_effect=OSError("offline"))  # it asks the Forge as it starts
         offline.start()
         self.addCleanup(offline.stop)
@@ -622,6 +623,7 @@ class TestSPTModManagerCore(unittest.TestCase):
     def test_the_forge_is_told_who_is_asking(self):
         from spt_stash.catalog import http
 
+        self._own_request_log()
         sent = []
         with mock.patch.object(http.urllib.request, "urlopen", lambda req, **kw: sent.append(req.headers)):
             http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
@@ -640,7 +642,7 @@ class TestSPTModManagerCore(unittest.TestCase):
             sent.append(req.full_url)
             raise urllib.error.HTTPError(req.full_url, 429, "Too Many", {"Retry-After": "3588"}, io.BytesIO(b""))
 
-        self.addCleanup(setattr, http, "_quiet_until", 0.0)
+        self._own_request_log()
         with mock.patch.object(http.urllib.request, "urlopen", refuse), mock.patch.object(http.time, "time", lambda: now[0]), \
                 mock.patch.object(http.time, "sleep", side_effect=AssertionError("must not wait it out")):
             for _ in range(3):
@@ -655,6 +657,122 @@ class TestSPTModManagerCore(unittest.TestCase):
             with self.assertRaises(http.ForgeBusy):
                 http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
             self.assertEqual(len(sent), 3)  # the pause is over: it asks again
+
+    def _own_request_log(self):
+        from spt_stash.catalog import http
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for p in (mock.patch.object(paths, "CACHE_DIR", Path(d.name)), mock.patch.object(http, "_memory", {})):
+            p.start()
+            self.addCleanup(p.stop)
+        return Path(d.name) / "forge_requests.json"
+
+    def _forge_clock(self, answer=lambda url: None):
+        """A clock that only moves when something sleeps, and the times at which requests went out on it."""
+        from spt_stash.catalog import http
+
+        now, sent = [1_000_000.0], []
+
+        def send(url, timeout):
+            sent.append(now[0])
+            now[0] += 0.05
+            return answer(url)
+
+        for p in (mock.patch.object(http, "_urlopen", send), mock.patch.object(http.time, "time", lambda: now[0]),
+                  mock.patch.object(http.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))):
+            p.start()
+            self.addCleanup(p.stop)
+        return now, sent
+
+    def test_api_requests_stay_under_the_forges_limit_per_minute(self):
+        from spt_stash.catalog import http
+
+        for broken_cache in (False, True):
+            log = self._own_request_log()
+            now, sent = self._forge_clock()
+            if broken_cache:
+                paths.CACHE_DIR = log / "missing"  # _own_request_log puts it back
+            for i in range(300):
+                http.urlopen_with_certs("https://sp-mod.com/api/v0/mods")
+                if i % 70 == 0 and not broken_cache:
+                    http._memory.clear()  # the app was started again: what it sent before still counts
+            busiest = max(sum(t <= x < t + 60 for x in sent) for t in sent)
+            self.assertEqual(busiest, http.PER_MINUTE)
+            self.assertLess(http.PER_MINUTE, 100)
+            n = len(sent)
+            before = now[0]
+            for _ in range(200):
+                http.urlopen_with_certs("https://sp-mod.com/mod/download/1/x/1.0.0")
+                http.urlopen_with_certs("https://github.com/x")
+            self.assertEqual(len(sent), n + 400)
+            self.assertLess(now[0] - before, 21)  # downloads and other sites don't wait
+
+    def test_api_requests_stop_before_the_forges_daily_ban(self):
+        from spt_stash.catalog import http
+
+        self.assertLess(http.PER_DAY, 2500)
+        self._own_request_log()
+        now, sent = self._forge_clock()
+        with mock.patch.object(http, "PER_DAY", 200), self.assertRaises(http.ForgeBusy) as got:
+            for _ in range(300):
+                http.urlopen_with_certs("https://sp-mod.com/api/v0/mods")
+        self.assertEqual(len(sent), 200)
+        self.assertTrue(str(got.exception).startswith("SPT Stash stopped asking"), str(got.exception))
+        now[0] += 86400
+        http.urlopen_with_certs("https://sp-mod.com/api/v0/mods")
+
+    def test_a_block_or_ban_is_remembered_after_a_restart(self):
+        import io
+        import urllib.error
+
+        from spt_stash.catalog import http
+
+        for code, body, says in ((429, b'{"code": "RATE_LIMITED"}', "The Forge asked us to wait about 60 minutes."),
+                                 (403, b'{"code": "API_BANNED"}', "The Forge banned your network")):
+            self._own_request_log()
+
+            def refuse(url, code=code, body=body):
+                raise urllib.error.HTTPError(url, code, "no", {}, io.BytesIO(body))
+
+            now, sent = self._forge_clock(refuse)
+            for _ in range(3):
+                with self.assertRaises(http.ForgeBusy) as got:
+                    http.urlopen_retry("https://sp-mod.com/api/v0/mods")
+                http._memory.clear()
+            self.assertTrue(str(got.exception).startswith(says), str(got.exception))
+            self.assertEqual(len(sent), 1)
+            now[0] += 3601
+            with self.assertRaises(http.ForgeBusy):
+                http.urlopen_retry("https://sp-mod.com/api/v0/mods")
+            self.assertEqual(len(sent), 2)  # an hour later it looks again
+
+    def test_waiting_for_a_turn_ends_when_the_app_closes(self):
+        from spt_stash.catalog import http
+
+        self._own_request_log()
+        _, sent = self._forge_clock()
+        for _ in range(http.PER_MINUTE):
+            http.urlopen_with_certs("https://sp-mod.com/api/v0/mods")
+        with self.assertRaises(InterruptedError):
+            http.urlopen_with_certs("https://sp-mod.com/api/v0/mods", stop=lambda: True)
+        http.this_thread.stop = lambda: True
+        self.addCleanup(delattr, http.this_thread, "stop")
+        with self.assertRaises(InterruptedError):
+            http.urlopen_with_certs("https://sp-mod.com/api/v0/mods")
+        self.assertEqual(len(sent), http.PER_MINUTE)
+
+    def test_two_running_copies_share_one_limit(self):
+        import subprocess
+
+        log = self._own_request_log()
+        code = ("import sys; from pathlib import Path; from spt_stash import paths; from spt_stash.catalog import http; "
+                "paths.CACHE_DIR = Path(sys.argv[1]); http._urlopen = lambda *a: None; "
+                "[http.urlopen_with_certs('https://sp-mod.com/api/v0/mods') for _ in range(30)]")
+        root = Path(__file__).resolve().parent.parent
+        copies = [subprocess.Popen([sys.executable, "-c", code, str(log.parent)], cwd=root) for _ in range(2)]
+        self.assertEqual([c.wait(30) for c in copies], [0, 0])
+        self.assertEqual(len(json.loads(log.read_text())["times"]), 60)
 
     def test_urlopen_retry_backs_off_on_429(self):
         import io

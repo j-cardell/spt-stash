@@ -1833,6 +1833,8 @@ def forge_fresh(mode="ok"):
 
 
 def idle():
+    wait_for(lambda: not w.rss_thread.isRunning(), 20)  # when the list can't be loaded, a lookup follows
+    pump(0.1)
     return wait_for(lambda: not getattr(w, "forge_threads", None), 20)
 
 
@@ -3692,11 +3694,22 @@ GATE["hold"] = 2
 w.fetch_remote_mods()
 check("#41 the very first load shows mods before it is done", wait_for(lambda: w.list_remote.count() == 2, 10), titles41())
 banner = plain(w.lbl_load.text())
-check("#41 ...says what it is doing and why it takes a while, with the Forge's own numbers", w.load_banner.isVisibleTo(w.tab_browse) and "Loading mods for SPT 4.1.6" in banner and "50 mods at a time" in banner and "300 requests a minute" in banner and "2 of 6 loaded" in banner, banner)
+check("#41 ...says what it is doing and why it takes a while, with the Forge's own numbers", w.load_banner.isVisibleTo(w.tab_browse) and "Loading mods for SPT 4.1.6" in banner and "50 mods at a time" in banner and "100 requests a minute" in banner and "2 of 6 loaded" in banner, banner)
 check("#41 ...and has no Cancel: there is no other list to go back to", not w.btn_cancel_load.isVisibleTo(w.load_banner))
 GATE["hold"] = None
 settled()
 check("#41 then all six for your version are listed, newest first, and the message is gone", titles41() == nums(806, 805, 804, 803, 802, 801) and w.load_banner.isHidden(), titles41())
+GATE["urls"].clear()
+w.__dict__.pop("rss_thread")  # as at startup, where the list is loaded right after this
+w.forge_ids = None
+(paths.CACHE_DIR / "catalog_scopes.json").rename(paths.CACHE_DIR / "scopes.bak")
+w.set_installed_spt_ver("SPT 4.1.6")
+w.fetch_remote_mods()
+w.set_installed_spt_ver("SPT 4.1.6")  # and again while it loads
+settled()
+pages_ = [u for u in GATE["urls"] if "/mods?" in u and "filter[spt_version]=4.1.6" in u]
+check("the list of your version is read once, not once more for its ids", len(pages_) == 3 and len(set(pages_)) == 3 and w.forge_ids == {801, 802, 803, 804, 805, 806}, (pages_, w.forge_ids))
+(paths.CACHE_DIR / "scopes.bak").unlink()
 check("#41 only your version was asked for", all("filter[spt_version]=4.1.6" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
 check("#41 the dropdown lists yours, then all, then the others newest first", [w.combo_version.itemText(i) for i in range(w.combo_version.count())] == ["My SPT (4.1.6)", "All versions (bigger download)", "SPT 5.0.1", "SPT 4.0.13", "SPT 3.11.4"], [w.combo_version.itemText(i) for i in range(w.combo_version.count())])
 SORTS = {"Newest": (806, 805, 804, 803, 802, 801), "Recently Updated": (801, 806, 805, 803, 804, 802), "Most Downloaded": (806, 805, 804, 803, 802, 801),

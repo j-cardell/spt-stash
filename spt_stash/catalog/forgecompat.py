@@ -19,7 +19,7 @@ from .http import urlopen_retry
 
 API = "https://sp-mod.com/api/v0"
 IDS_TTL = 6 * 3600  # the compatible-mods set changes a few times a day at most
-RELEASES_TTL = 15 * 60
+RELEASES_TTL = 2 * 3600  # the Forge sends the same answer for up to this long
 STALE_TTL = 24 * 3600  # an expired answer is still shown while it refreshes, but not for longer than this
 MAX_PAGES = 100  # runaway guard; the Forge caps a page at 50 mods (981 for 4.1.6 is 20 pages)
 
