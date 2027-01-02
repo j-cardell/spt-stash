@@ -54,7 +54,7 @@ from ...catalog.matching import (
     resolve_author_profile_url,
     source_link,
 )
-from ...catalog.workers import spt_versions
+from ...catalog.workers import has_links, spt_versions
 from ...config import load_config, save_config
 from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
 from ...staging.export import ExportThread, is_leftover, profile_folder
@@ -1045,6 +1045,9 @@ def _show_saved(self):
     thread = getattr(self, "rss_thread", None)
     if thread is not None and thread.isRunning() and not thread.dropped:
         self.show_info("wait")  # its end starts remember_needs again
+        return
+    if not has_links(forge_version(self.installed_spt_ver)):
+        self.show_info("links")
         return
     gone = sorted({(load_mod_meta(parts[0]) or {}).get("title") or parts[0].name for parts in unknown_needs().values()})
     names = ", ".join(gone[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else "")

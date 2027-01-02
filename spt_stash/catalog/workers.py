@@ -69,6 +69,12 @@ def scope_ids(scope):
     return set(saved["ids"]) if saved and paths.CATALOG_CACHE_FILE.exists() else None
 
 
+def has_links(scope):
+    """Whether a list that covers this SPT version was fully loaded since lists have the mods' source links."""
+    saved = _read_json(_scopes_file(), {})
+    return any((saved.get(s) or {}).get("format") == ENTRY_FORMAT for s in (scope, ALL))
+
+
 def near_ids(scope):
     """The mod ids listed for another patch of the same SPT line (5.0.0 when `scope` is 5.0.1), but not for `scope`."""
     return set((_read_json(_scopes_file(), {}).get(scope) or {}).get("near") or ())

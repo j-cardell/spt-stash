@@ -433,10 +433,11 @@ class SPTModManagerWindow(QMainWindow):
         self.btn_check_updates.setText("Checking\u2026" if busy else "Check Updates")
 
     def show_info(self, state, tip=""):
-        """Tell whether the Forge's info about the installed mods is saved: "wait", "failed", "saved" or "" for nothing to say."""
+        """Tell whether the Forge's info about the installed mods is saved: "wait", "failed", "links", "saved" or "" for nothing to say."""
         text, color = {
             "wait": ("Getting your mods' info from the Forge. Keep Stash open until this says it's saved", TEXT_MUTED),
             "failed": ("Couldn't get all of your mods' info. Stash tries again every 5 minutes while it's open", WARNING),
+            "links": ("Your mods' source links aren't saved yet, because the mod list didn't load. Press Refresh in Browse Forge to try again", WARNING),
             "saved": ("\u2713 Your mods' info is saved", SUCCESS),
         }.get(state, ("", TEXT_MUTED))
         self.lbl_info.setText(text)

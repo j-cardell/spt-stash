@@ -4179,12 +4179,18 @@ pump(0.2)
 check("info: says so when it didn't work", "Couldn't get" in w.lbl_info.text() and not w.activity.isVisibleTo(w), w.lbl_info.text())
 installed_tab.fetch_needs, EX26.fetch_dependencies_of = NEEDS26, up26
 ASKED26.clear()
+links26, installed_tab.has_links = installed_tab.has_links, lambda scope: False
 for _ in range(3):
     installed_tab.remember_needs(w)
     wait_for(lambda: not w.needs_running, 20)
     pump(0.2)
+check("info: never says saved when the list with the source links didn't load", "source links aren't saved" in w.lbl_info.text(), w.lbl_info.text())
+shot(w, "info_links")
+installed_tab.has_links = lambda scope: True
+installed_tab.remember_needs(w)
 check("info: then that it is saved, and which mods the Forge knows nothing of", "is saved" in w.lbl_info.text() and "ExpGone" in w.lbl_info.toolTip() and not w.activity.isVisibleTo(w), (w.lbl_info.text(), w.lbl_info.toolTip()))
 shot(w, "info_saved")
+installed_tab.has_links = links26
 check("needs: saved in the stash with one request, and nothing is asked twice", len(ASKED26) == 1 and load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]["dependencies"] == [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}], ASKED26)
 m26 = load_mod_meta(paths.STAGED_CLIENT / "ExpForge")
 m26["forge"].update(source_code="https://github.com/a/b?x=1&y=2", license="MIT")

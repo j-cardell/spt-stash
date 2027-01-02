@@ -904,8 +904,12 @@ class TestSPTModManagerCore(unittest.TestCase):
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
             self.assertEqual(len(self._load("4.1.6")["page"]), 3)  # due again
             saved = json.loads((Path(d) / "catalog_scopes.json").read_text())
+            self.assertTrue(W.has_links("4.1.6"))
             del saved["4.1.6"]["format"]  # as 1.6.3 saved it: its entries lack author links and Fika
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
+            self.assertTrue(W.has_links("4.1.6"))  # the list of every version, loaded above, has them
+            with mock.patch.object(W, "ALL", "not loaded"):
+                self.assertFalse(W.has_links("4.1.6"))
             self.assertEqual((len(self._load("4.1.6")["page"]), len(self._load("4.1.6")["page"])), (3, 0))  # once
             # an unknown installed version gets the newest one the Forge has
             forge["5.0.1"] = [self._api_mod(20, spt="5.0.1")]
