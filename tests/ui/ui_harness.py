@@ -4169,10 +4169,22 @@ def up26(pairs, spt, tries=1):
 EX26.fetch_dependencies_of = up26
 stage_mod({"title": "ExpGone", "link": "https://sp-mod.com/mod/2602/expgone"}, "1.0.0", folder="ExpGone")
 w.installed_spt_ver = "SPT 4.1.6"
+EX26.fetch_dependencies_of, NEEDS26 = down26, installed_tab.fetch_needs
+installed_tab.fetch_needs = lambda *a: (time.sleep(0.5), down26([], ""))
+installed_tab.remember_needs(w)
+check("info: the sidebar says it is being saved, and to keep the app open", w.lbl_info.isVisibleTo(w) and "Keep Stash open" in w.lbl_info.text() and w.activity.isVisibleTo(w) and "what your mods need" in w.lbl_activity.text(), (w.lbl_info.text(), w.lbl_activity.text()))
+shot(w, "info_wait")
+wait_for(lambda: not w.needs_running, 20)
+pump(0.2)
+check("info: says so when it didn't work", "Couldn't get" in w.lbl_info.text() and not w.activity.isVisibleTo(w), w.lbl_info.text())
+installed_tab.fetch_needs, EX26.fetch_dependencies_of = NEEDS26, up26
+ASKED26.clear()
 for _ in range(3):
     installed_tab.remember_needs(w)
     wait_for(lambda: not w.needs_running, 20)
     pump(0.2)
+check("info: then that it is saved, and which mods the Forge knows nothing of", "is saved" in w.lbl_info.text() and "ExpGone" in w.lbl_info.toolTip() and not w.activity.isVisibleTo(w), (w.lbl_info.text(), w.lbl_info.toolTip()))
+shot(w, "info_saved")
 check("needs: saved in the stash with one request, and nothing is asked twice", len(ASKED26) == 1 and load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]["dependencies"] == [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}], ASKED26)
 m26 = load_mod_meta(paths.STAGED_CLIENT / "ExpForge")
 m26["forge"].update(source_code="https://github.com/a/b?x=1&y=2", license="MIT")
@@ -4241,7 +4253,7 @@ w.btn_bulk_export.click()
 wait_for(lambda: w.export_thread is None, 60)
 z26 = next((OUT / "nas2").rglob("ExpForge*.zip"))
 f26 = json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]
-check("needs: they are in a .zip made without the Forge", not DIALOGS and f26["dependencies"][0]["title"] == "Lib" and f26["source_code"].startswith("https://github.com/a/b") and "Press F7" in f26["about"], DIALOGS)
+check("needs: they are in a .zip made without the Forge, which only warns about the mod the Forge never knew", len(DIALOGS) == 1 and "what 1 of them need" in DIALOGS[0]["text"] and f26["dependencies"][0]["title"] == "Lib" and f26["source_code"].startswith("https://github.com/a/b") and "Press F7" in f26["about"], DIALOGS)
 EX26.fetch_dependencies_of = real_fetch26
 QFileDialog.getExistingDirectory = real_dir
 DIALOGS.clear()

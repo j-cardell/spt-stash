@@ -259,6 +259,11 @@ class SPTModManagerWindow(QMainWindow):
         activity_layout.addWidget(self.activity_bar)
         self.activity.hide()
         sidebar_layout.addWidget(self.activity)
+        self.lbl_info = QLabel("")  # whether what the Forge knows about the installed mods is saved yet (see show_info)
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setContentsMargins(6, 0, 6, 8)
+        self.lbl_info.hide()
+        sidebar_layout.addWidget(self.lbl_info)
         self.lbl_pause = QLabel("")  # why the Forge isn't being asked anything right now
         self.lbl_pause.setWordWrap(True)
         self.lbl_pause.setTextFormat(Qt.PlainText)
@@ -417,12 +422,27 @@ class SPTModManagerWindow(QMainWindow):
         thread = getattr(self, "rss_thread", None)
         syncing = thread is not None and thread.isRunning() and not thread.dropped
         busy = syncing or getattr(self, "forge_refining", False)
+        saving = getattr(self, "needs_running", False)
+        if saving and not busy:
+            text, done, total = "Saving what your mods need\u2026", 0, 0
         self.lbl_activity.setText(text)
         self.activity_bar.setRange(0, total)
         self.activity_bar.setValue(done)
-        self.activity.setVisible(busy)
+        self.activity.setVisible(busy or saving)
         self.btn_check_updates.setEnabled(not busy)
         self.btn_check_updates.setText("Checking\u2026" if busy else "Check Updates")
+
+    def show_info(self, state, tip=""):
+        """Tell whether the Forge's info about the installed mods is saved: "wait", "failed", "saved" or "" for nothing to say."""
+        text, color = {
+            "wait": ("Getting your mods' info from the Forge. Keep Stash open until this says it's saved", TEXT_MUTED),
+            "failed": ("Couldn't get all of your mods' info. Stash tries again every 5 minutes while it's open", WARNING),
+            "saved": ("\u2713 Your mods' info is saved", SUCCESS),
+        }.get(state, ("", TEXT_MUTED))
+        self.lbl_info.setText(text)
+        self.lbl_info.setToolTip(tip)
+        self.lbl_info.setStyleSheet(f"color: {color}; font-size: 11px; background: transparent;")
+        self.lbl_info.setVisible(bool(text))
 
     def check_server_status(self):
         running = is_server_running()
@@ -738,6 +758,7 @@ class SPTModManagerWindow(QMainWindow):
         self.check_server_status()
         if getattr(self, "needs_timer", None):
             self.needs_timer.start(3000)  # this profile's mods may not have been asked about yet
+            self.show_info("wait")
 
     def switch_profile(self, name):
         """Make `name` the active profile. Returns whether it is now active; says why if not."""
@@ -983,4 +1004,5 @@ def main():
     window.needs_timer = QTimer(window)  # asks the Forge only while something in the stash is still unknown
     window.needs_timer.timeout.connect(lambda: (window.needs_timer.start(5 * 60 * 1000), installed_tab.remember_needs(window)))
     window.needs_timer.start(20000)
+    window.show_info("wait")
     sys.exit(app.exec())

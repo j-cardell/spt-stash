@@ -1003,14 +1003,21 @@ def remember_needs(self):
     """Save what the installed mods need while the Forge can still say. Asks only about mods where that isn't known."""
     spt = forge_version(getattr(self, "installed_spt_ver", None))
     asked = self.__dict__.setdefault("needs_asked", set())  # the Forge didn't know these, so don't ask all day
-    if not spt or getattr(self, "installing", None) or getattr(self, "export_thread", None) is not None or getattr(self, "needs_running", False):
+    if getattr(self, "installing", None) or getattr(self, "export_thread", None) is not None or getattr(self, "needs_running", False):
+        return
+    if not spt or not stash_by_release():
+        self.show_info("")
         return
     save_sources()
     stash = paths.STAGED_CLIENT
     releases = {k: p for k, p in unknown_needs().items() if k not in asked}
     if not releases:
+        _show_saved(self)
         return
     self.needs_running = True
+    self.show_info("wait")
+    self.show_activity()
+    answer = []
 
     def look(stop):
         try:
@@ -1022,11 +1029,26 @@ def remember_needs(self):
         if needs is not None and stash == paths.STAGED_CLIENT:  # still the same profile
             save_needs(releases, needs)
             asked.update(releases.keys() - needs.keys())
+            answer.append(needs)
 
     def ended():
         self.needs_running = False
+        self.show_activity()
+        if stash == paths.STAGED_CLIENT:
+            _show_saved(self) if answer else self.show_info("failed")
 
     self.run_forge(look, answered).finished.connect(ended)
+
+
+def _show_saved(self):
+    """Say that the mods' info is saved, unless the mod list, which has their source links, is still loading."""
+    thread = getattr(self, "rss_thread", None)
+    if thread is not None and thread.isRunning() and not thread.dropped:
+        self.show_info("wait")  # its end starts remember_needs again
+        return
+    gone = sorted({(load_mod_meta(parts[0]) or {}).get("title") or parts[0].name for parts in unknown_needs().values()})
+    names = ", ".join(gone[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else "")
+    self.show_info("saved", f"You can export them now. The Forge doesn't say what these need: {names}" if gone else "You can export them now")
 
 
 def export_selected(self):

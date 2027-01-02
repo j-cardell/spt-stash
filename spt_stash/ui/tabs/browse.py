@@ -582,6 +582,8 @@ def fetch_remote_mods(self, force_refresh=False):
     thread.waiting.connect(current(waiting))
     thread.error.connect(current(failed))
     thread.finished.connect(current(self.show_activity))
+    if getattr(self, "needs_timer", None):
+        thread.finished.connect(current(lambda: self.needs_timer.start(1000)))  # the list brought source links: save them now
     thread.start()
     self.show_activity()
 
