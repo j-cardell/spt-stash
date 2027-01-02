@@ -7,6 +7,7 @@ from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, 
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
     QComboBox,
     QGraphicsOpacityEffect,
     QLabel,
@@ -402,7 +403,7 @@ class ModItemDelegate(QStyledItemDelegate):
     """Custom list-item painter for the mod catalog (V4 tokens)."""
 
     def sizeHint(self, option, index):
-        return QSize(option.rect.width(), 64)
+        return QSize(option.rect.width(), 84 if index.data(Qt.UserRole + 1) else 64)
 
     def paint(self, painter, option, index):
         painter.save()
@@ -417,6 +418,7 @@ class ModItemDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
+        picking = option.widget is not None and option.widget.selectionMode() == QAbstractItemView.MultiSelection
         status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
 
         if status == "ENABLED":
@@ -441,6 +443,24 @@ class ModItemDelegate(QStyledItemDelegate):
         painter.setPen(QPen(border_color, 1.0))
         painter.drawRoundedRect(rect, 8, 8)
 
+        full = rect
+        if picking:
+            box = QRectF(rect.left() + 12, rect.center().y() - 8, 16, 16)
+            painter.setBrush(QBrush(QColor(ACCENT) if is_selected else Qt.NoBrush))
+            painter.setPen(QPen(QColor(ACCENT if is_selected else TEXT_MUTED), 1.2))
+            painter.drawRoundedRect(box, 4, 4)
+            if is_selected:
+                painter.setPen(QPen(QColor(BG), 2.0))
+                painter.drawPolyline([box.topLeft() + QPointF(4, 8), box.topLeft() + QPointF(7, 11), box.topLeft() + QPointF(12, 5)])
+            rect = rect.adjusted(26, 0, 0, 0)
+
+        near = index.data(Qt.UserRole + 1)  # listed for another patch of this SPT line: said on a line of its own
+        if near:
+            painter.setFont(QFont("Ubuntu", 9, QFont.Bold))
+            painter.setPen(QPen(QColor(WARNING)))
+            painter.drawText(rect.adjusted(12, 50, -12, -6), Qt.AlignLeft | Qt.AlignVCenter, near)
+        rect = rect.adjusted(0, 0, 0, -20 if near else 0)
+
         font_title = QFont("Ubuntu", 11, QFont.Bold)
         painter.setFont(font_title)
         painter.setPen(QPen(QColor(TEXT)))
@@ -462,7 +482,7 @@ class ModItemDelegate(QStyledItemDelegate):
         sub_text = f"by {author}"
         if ver:
             sub_text += f"  •  v{ver}"
-        if spt_ver:
+        if spt_ver and not near:
             sub_text += f"  •  {spt_ver}"
 
         sub_rect = rect.adjusted(12, 30, -150, -6)
@@ -480,7 +500,7 @@ class ModItemDelegate(QStyledItemDelegate):
         if stats_str:
             painter.setFont(QFont("Ubuntu", 9, QFont.Bold))
             painter.setPen(QPen(QColor(TEXT_MUTED)))
-            painter.drawText(rect.adjusted(-12, 0, -12, 0), Qt.AlignRight | Qt.AlignVCenter, stats_str.strip())
+            painter.drawText(full.adjusted(-12, 0, -12, 0), Qt.AlignRight | Qt.AlignVCenter, stats_str.strip())
 
         painter.restore()
 

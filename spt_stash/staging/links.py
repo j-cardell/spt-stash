@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """SPT Stash — symlink stage/purge helpers."""
 
+import json
 import os
 import shutil
 from pathlib import Path
 
 from .. import paths
+from .shipped import file_hash
 
 
 def remove_path(p):
@@ -17,6 +19,116 @@ def remove_path(p):
         p.unlink()
     else:
         shutil.rmtree(p)
+
+
+# Archive folders (relative to the game root) whose files belong in the game folder, not in the mod stash.
+GAME_ROOT_DIRS = ("EscapeFromTarkov_Data", "BepInEx/patchers")
+
+
+def install_game_root_files(extract_dir, game_root, replace=()):
+    """Copy files an archive ships for the game folder (e.g. EscapeFromTarkov_Data/Managed/*.dll).
+
+    Dynamic Maps needs Unity.VectorGraphics.dll there. Existing files are only overwritten when they are in `replace`,
+    and nothing outside GAME_ROOT_DIRS is touched.
+    Returns the relative paths added.
+    """
+    extract_dir, game_root = Path(extract_dir).resolve(), Path(game_root).resolve()
+    added = []
+    for sub in GAME_ROOT_DIRS:
+        src_root = extract_dir / sub
+        if not src_root.is_dir():
+            continue
+        for src in sorted(p for p in src_root.rglob("*") if p.is_file()):
+            rel = src.relative_to(extract_dir)
+            dest = (game_root / rel).resolve()
+            if game_root not in dest.parents or (dest.exists() and rel.as_posix() not in replace):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            added.append(rel.as_posix())
+    return added
+
+
+def held_game_files(staged_item):
+    """The stash's own copy of what a mod ships for the game folder, next to the mod. It is also the record of them."""
+    return staged_item.parent / f".{staged_item.name}.gameroot"
+
+
+OTHER = ".other"  # in that copy: files the download has for anywhere else. Never installed, only there for an export
+
+
+def kept_files(staged_item):
+    """{path in the download: file} of everything kept next to a mod."""
+    held = held_game_files(staged_item)
+    other = held / OTHER
+    return {
+        **{rel: held / rel for rel in _files_in(held)},
+        **{p.relative_to(other).as_posix(): p for p in sorted(other.rglob("*")) if p.is_file()},
+    }
+
+
+ADDED_NAME = ".added.json"  # in that copy: the files Stash itself put in the game, so never one the game or the user had
+
+
+def mod_game_files(staged_item):
+    """Relative paths of the files a mod ships for the game folder, [] when none are known."""
+    return _files_in(held_game_files(Path(staged_item)))
+
+
+def _files_in(folder):
+    return [p.relative_to(folder).as_posix() for d in GAME_ROOT_DIRS for p in sorted((folder / d).rglob("*")) if p.is_file()]
+
+
+def _added(held):
+    try:
+        return set(json.loads((held / ADDED_NAME).read_text(encoding="utf-8"))) & set(_files_in(held))
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _set_added(held, files):
+    (held / ADDED_NAME).write_text(json.dumps(sorted(files)), encoding="utf-8")
+
+
+def _other_copies(held):
+    return [h for d in (paths.STAGED_CLIENT, paths.STAGED_SERVER) for h in d.glob(".*.gameroot") if h != held]
+
+
+def _take_out_of_game(held, files):
+    """Remove `files` of this copy from the game, unless another mod ships them too or they were changed since."""
+    for rel in files:
+        others = [h for h in _other_copies(held) if (h / rel).is_file()]
+        for h in others:
+            _set_added(h, _added(h) | {rel})  # now theirs to clean up
+        live = paths.CLIENT_MODS_DIR.parent.parent / rel
+        if not others and live.is_file() and file_hash(live) == file_hash(held / rel):
+            live.unlink()
+
+
+def keep_game_files(extract_dir, staged_item, others=()):
+    """`others`: paths of files in extract_dir that go nowhere, to keep for an export. Record what a fresh download ships for the game folder. What the release before it added and this one dropped goes."""
+    held, extract_dir = held_game_files(staged_item), Path(extract_dir)
+    files, added = _files_in(extract_dir), _added(held)
+    _take_out_of_game(held, added - set(files))
+    remove_path(held)
+    for rel in files:
+        (held / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(extract_dir / rel, held / rel)
+    for rel in others:
+        (held / OTHER / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(extract_dir / rel, held / OTHER / rel)
+    if files:
+        _set_added(held, added & set(files))
+
+
+def put_game_files(staged_item):
+    """Copy a mod's game-folder files into the game and remember which ones weren't there before."""
+    held = held_game_files(staged_item)
+    if not held.is_dir():
+        return
+    mine = _added(held)
+    shared = {rel for h in _other_copies(held) for rel in _added(h)} & set(_files_in(held))
+    _set_added(held, mine | shared | set(install_game_root_files(held, paths.CLIENT_MODS_DIR.parent.parent, replace=mine)))
 
 
 def create_relative_symlink(src_staged, dst_live):
@@ -31,6 +143,7 @@ def create_relative_symlink(src_staged, dst_live):
         os.symlink(rel_target, dst)
     except Exception:
         os.symlink(str(src), str(dst))
+    put_game_files(src)
 
 
 def _purge_single(staged_item, live_link):
@@ -44,6 +157,9 @@ def _purge_single(staged_item, live_link):
     meta_p = staged_item.parent / f".{staged_item.name}.meta.json"
     if meta_p.exists():
         meta_p.unlink()
+    held = held_game_files(staged_item)
+    _take_out_of_game(held, _added(held))
+    remove_path(held)
 
 
 def purge_mod_files_and_symlinks(mod_data):

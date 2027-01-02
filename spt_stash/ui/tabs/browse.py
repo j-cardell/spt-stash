@@ -7,6 +7,7 @@ import re
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -22,19 +23,20 @@ from PySide6.QtWidgets import (
 )
 
 from ... import config, paths
-from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync
+from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync, fetch_needed_by
 from ...catalog.forgecompat import (
+    build_for,
     compatible_mod_ids,
     compatible_releases,
     forge_version,
     last_releases,
     mod_id_from_link,
 )
-from ...catalog.workers import ALL, CatalogThread, ForgeQueryThread, scope_ids, spt_versions
+from ...catalog.workers import ALL, CatalogThread, ForgeQueryThread, near_ids, scope_ids, spt_versions
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
 from ...system.hardware import detect_installed_spt_version
-from ...version import spt_compatible
+from ...version import same_spt_line, spt_compatible
 from ..dialogs import StageInstallDialog
 from ..greed import offer_setup
 from ..theme import ACCENT, BG, BORDER, DANGER, SUCCESS, SURFACE, SURFACE_2, TEXT, TEXT_MUTED, WARNING
@@ -108,14 +110,37 @@ def setup_browse_tab(self):
     splitter = QSplitter(Qt.Horizontal)
     splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {BORDER}; width: 1px; }}")
 
-    self.shown_mods = []  # what list_remote shows
+    self.shown_mods, self.shown_near = [], {}  # what list_remote shows, and the label of each mod listed for another 5.0.x
     self.list_remote = QListWidget()
     self.list_remote.setSpacing(4)
     self.list_remote.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     self.list_remote.setItemDelegate(ModItemDelegate(self.list_remote))
     self.list_remote.viewport().setMouseTracking(True)  # the hover highlight needs it
     self.list_remote.itemSelectionChanged.connect(self.on_remote_mod_selected)
-    splitter.addWidget(self.list_remote)
+    left_widget = QWidget()
+    left_layout = QVBoxLayout(left_widget)
+    left_layout.setContentsMargins(0, 0, 0, 0)
+    left_layout.addWidget(self.list_remote)
+    self.no_match = QWidget()
+    no_match_layout = QVBoxLayout(self.no_match)
+    no_match_layout.setContentsMargins(16, 24, 16, 16)
+    no_match_layout.setSpacing(12)
+    self.lbl_no_match = QLabel()
+    self.lbl_no_match.setTextFormat(Qt.PlainText)
+    self.lbl_no_match.setWordWrap(True)
+    self.lbl_no_match.setAlignment(Qt.AlignCenter)
+    self.lbl_no_match.setStyleSheet(f"color: {TEXT}; font-size: 13px;")
+    no_match_layout.addWidget(self.lbl_no_match)
+    self.btn_all_versions = QPushButton("Search all versions (bigger download)")
+    self.btn_all_versions.setProperty("role", "ghost")
+    self.btn_all_versions.setProperty("size", "sm")
+    self.btn_all_versions.clicked.connect(lambda: self.combo_version.setCurrentIndex(self.combo_version.findData(ALL)))
+    no_match_layout.addWidget(self.btn_all_versions, 0, Qt.AlignHCenter)
+    no_match_layout.addStretch(1)
+    self.no_match.hide()
+    left_layout.addWidget(self.no_match)
+    left_layout.addWidget(_bulk_bar(self))
+    splitter.addWidget(left_widget)
 
     right_widget = QWidget()
     right_layout = QVBoxLayout(right_widget)
@@ -182,10 +207,192 @@ def setup_browse_tab(self):
 
     layout.addWidget(splitter, 1)  # the message above it takes only what its text needs
 
+    self.near_ids = set()
     self.scope_ids, self.first_load = None, False  # the ids of the list shown; whether that list is still being loaded for the first time
     self.previous_choice = None  # the version to go back to when a first load is canceled
     self.set_installed_spt_ver(detect_installed_spt_version())
     self.fetch_remote_mods(force_refresh=False)
+
+
+def _bulk_bar(self):
+    """Under the list: pick several mods and download them in one go."""
+    self.picking, self.picked = False, {}  # picked: {link: mod}, kept while you search or filter
+    self.dep_bulk = False
+
+    def button(text, role, slot, tip=""):
+        b = QPushButton(text)
+        b.setProperty("role", role)
+        b.setProperty("size", "sm")
+        b.setToolTip(tip)
+        b.clicked.connect(slot)
+        return b
+
+    bar = QWidget()
+    rows = QVBoxLayout(bar)
+    rows.setContentsMargins(4, 8, 4, 0)
+    rows.setSpacing(8)
+    self.btn_pick = button("Select several", "ghost", lambda: _set_picking(self, not self.picking), "Pick mods to download together")
+    self.btn_pick_all = button("Select all", "ghost", lambda: _pick_all(self), "Every mod in the list that is marked for your SPT and not in your stash yet")
+    self.btn_pick_none = button("Clear", "ghost", lambda: _clear_picks(self))
+    self.lbl_picked = QLabel()
+    self.lbl_picked.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+    self.btn_pick_stash = button("Download only", "ghost", lambda: _bulk_download(self, False), "Put them in your stash, turned off")
+    self.btn_pick_enable = button("Download and enable", "success", lambda: _bulk_download(self, True), "Put them in your stash and turn them on")
+    self.btn_pick_stop = button("Stop", "danger", lambda: _bulk_stop(self), "Finish the current mod, then stop")
+    for widgets in ((self.btn_pick, self.btn_pick_all, self.btn_pick_none), (self.lbl_picked, self.btn_pick_stash, self.btn_pick_enable, self.btn_pick_stop)):
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for x in widgets:
+            row.addWidget(x, 1 if x is self.lbl_picked else 0)
+        if widgets[0] is self.btn_pick:
+            row.addStretch(1)
+        rows.addLayout(row)
+    _show_picks(self)
+    return bar
+
+
+def _set_picking(self, on):
+    """Clicks tick mods instead of opening them, and nothing is asked from the Forge while they do."""
+    self.picking = on
+    self.picked = {}
+    self.list_remote.blockSignals(True)
+    self.list_remote.clearSelection()
+    self.list_remote.setSelectionMode(QAbstractItemView.MultiSelection if on else QAbstractItemView.SingleSelection)
+    self.list_remote.blockSignals(False)
+    self.install_lookup = None
+    self.on_remote_mod_selected()
+    _show_picks(self)
+
+
+def _mark_picked(self):
+    """Tick the rows of what is picked, after either changed."""
+    self.list_remote.blockSignals(True)
+    for i in range(self.list_remote.count()):
+        item = self.list_remote.item(i)
+        item.setSelected(item.data(Qt.UserRole).get("link") in self.picked)
+    self.list_remote.blockSignals(False)
+    _show_picks(self)
+
+
+def _read_picks(self):
+    for i in range(self.list_remote.count()):
+        item = self.list_remote.item(i)
+        mod = item.data(Qt.UserRole)
+        if item.isSelected():
+            self.picked[mod["link"]] = mod
+        else:
+            self.picked.pop(mod["link"], None)
+    _show_picks(self)
+
+
+def _in_stash(mod):
+    return check_dep_status(mod.get("title", ""), mod.get("link"))[0] != "MISSING"
+
+
+def _pick_all(self):
+    self.picked.update({m["link"]: m for m in self.shown_mods if m["link"] not in self.shown_near and not _in_stash(m)})
+    _mark_picked(self)
+
+
+def _clear_picks(self):
+    self.picked = {}
+    _mark_picked(self)
+
+
+def _show_picks(self):
+    n, running = len(self.picked), self.dep_bulk
+    for x in (self.btn_pick_all, self.btn_pick_none, self.lbl_picked, self.btn_pick_stash, self.btn_pick_enable):
+        x.setVisible(self.picking)
+    self.btn_pick_stop.setVisible(running)
+    self.lbl_picked.setVisible(self.picking or running)
+    for x in (self.btn_pick_stash, self.btn_pick_enable):
+        x.setVisible(self.picking and not running)
+        x.setEnabled(bool(n) and not getattr(self, "installing", None))
+    self.btn_pick.setText("Done" if self.picking else "Select several")
+    self.lbl_picked.setText("Downloading..." if running else f"{n:,} selected")
+    if not self.picking:
+        return
+    self.detail_action_card.setVisible(False)
+    names = "".join(f"<div>{html.escape(m['title'])}</div>" for m in list(self.picked.values())[:200])
+    more = f"<div>and {n - 200:,} more</div>" if n > 200 else ""
+    self.web_detail.setHtml(
+        f"<div style='color:{TEXT}; font-weight:600;'>{n:,} selected</div><div style='color:{TEXT_MUTED};'>"
+        + (names + more if n else "Click the mods you want. Your selection stays while you search or filter.")
+        + "</div>"
+    )
+
+
+def _bulk_download(self, enable):
+    """Download every picked mod and what they need: one request about their dependencies, then one question, then the queue."""
+    if getattr(self, "installing", None):
+        self.toast.info("Another install is still running. Try again when it is done")
+        return
+    ver, mods, have, other = forge_version(getattr(self, "installed_spt_ver", None)), [], 0, 0
+    for mod in self.picked.values():
+        if _in_stash(mod):
+            have += 1
+        elif not ver or _spt_mismatch(self, mod):
+            other += 1
+        elif ver in (mod.get("spt_versions") or ()):
+            mods.append(dict(mod, resolved=True))  # its newest release fits: no need to ask the Forge which one does
+        else:
+            mods.append(mod)
+    skipped = []
+    if have:
+        skipped.append(f"{have} already in your stash")
+    if other:
+        skipped.append(f"{other} not marked for SPT {ver}" if ver else f"{other} because your SPT version is unknown")
+    skipped = f"Skipped: {', '.join(skipped)}." if skipped else ""
+    if not mods:
+        QMessageBox.information(self, "Nothing to Download", skipped)
+        return
+    _install_busy(self, "Checking dependencies...")
+    _show_picks(self)
+    self.show_download_progress("Checking what these mods need...")
+    pairs = [(mod_id_from_link(m["link"]), m.get("version")) for m in mods]
+    run_forge(self, lambda stop: fetch_needed_by(pairs, ver), lambda needed: _confirm_bulk(self, mods, needed, enable, skipped))
+
+
+def _confirm_bulk(self, mods, needed, enable, skipped):
+    self.hide_download_progress()
+    _install_idle(self)
+    picked = {mod_id_from_link(m["link"]) for m in mods}
+    needed = {i: d for i, d in (needed or {}).items() if i not in picked} if needed is not None else None
+    extra = [d for d in (needed or {}).values() if d["status"] == "MISSING"]
+    off = [d for d in (needed or {}).values() if d["status"] == "STAGED_DISABLED"] if enable else []
+
+    def names(deps):
+        return html.escape(", ".join(d["title"] for d in deps[:10])) + (f" and {len(deps) - 10} more" if len(deps) > 10 else "")
+
+    what = f"Download <b>{len(mods):,} mod{'s' if len(mods) != 1 else ''}</b> and turn them on?" if enable else (
+        f"Download <b>{len(mods):,} mod{'s' if len(mods) != 1 else ''}</b> to your stash? They stay off until you enable them.")
+    parts = [what]
+    if extra:
+        parts.append(f"They also need these, which are downloaded too: {names(extra)}.")
+    if off:
+        parts.append(f"They need these from your stash, which are turned on too: {names(off)}.")
+    if needed is None:
+        parts.append("The Forge didn't say what they need. Run Audit Dependencies afterwards.")
+    if skipped:
+        parts.append(skipped)
+    parts.append("They are downloaded one at a time, so the Forge doesn't block you. You can stop at any time.")
+    reply = QMessageBox.question(self, "Download Selected Mods?", "<br><br>".join(parts), QMessageBox.Yes | QMessageBox.No)
+    if reply != QMessageBox.Yes:
+        _show_picks(self)
+        return
+    for d in off:
+        staged = d["path"]
+        create_relative_symlink(staged, (paths.SERVER_MODS_DIR if staged.parent == paths.STAGED_SERVER else paths.CLIENT_MODS_DIR) / staged.name)
+    self.dep_bulk = True
+    self.start_dependency_queue_download(extra + mods, None, enable=enable)
+    _show_picks(self)
+
+
+def _bulk_stop(self):
+    self.dep_left = len(self.dep_queue)
+    self.dep_queue = []
+    self.btn_pick_stop.setVisible(False)
+    self.lbl_picked.setText("Stopping...")
 
 
 def set_installed_spt_ver(self, ver, refresh=True):
@@ -306,19 +513,19 @@ def _show_load(self, title, line, cancel=False):
 
 def _on_catalog_page(self, mods, ids, total):
     """Another page of a list that is being loaded: show what there is so far and how far it is."""
-    scope = _browse_scope(self)
+    scope, count = _browse_scope(self), sum(map(len, ids))
     name = "every SPT version" if scope == ALL else f"SPT {html.escape(scope or '')}"
     if self.first_load:
-        slow = "a few minutes" if total > 1500 else "a little while"
+        slow = "a few minutes" if total > 1500 else "a minute or two"
         line = (
             f"This can take {slow}. The Forge only sends 50 mods at a time and allows 50 requests a minute, so Stash paces "
             "itself to stay under that. You only have to wait for this once, and you can keep browsing while it loads."
         )
-        self.scope_ids = ids
+        self.scope_ids, self.near_ids = ids
     else:
         line = "Downloading the whole list again. You can keep browsing while it loads."
-    _show_load(self, f"Loading mods for {name}", f"{line}<br/><b>{len(ids):,} of {total:,} loaded</b>", _can_cancel(self))
-    self.show_activity(f"Loading mods: {len(ids):,} of {total:,}", len(ids), total)
+    _show_load(self, f"Loading mods for {name}", f"{line}<br/><b>{count:,} of {total:,} loaded</b>", _can_cancel(self))
+    self.show_activity(f"Loading mods: {count:,} of {total:,}", count, total)
     self.on_remote_mods_fetched(mods, refresh=False)
 
 
@@ -333,7 +540,7 @@ def fetch_remote_mods(self, force_refresh=False):
     self.loading_scope = scope = _browse_scope(self)
     saved = scope_ids(scope)
     self.first_load = saved is None
-    self.scope_ids = None if scope == ALL else saved
+    self.scope_ids, self.near_ids = None if scope == ALL else saved, near_ids(scope)
     if self.first_load and scope != ALL and scope != forge_version(self.installed_spt_ver):
         self.scope_ids = set()  # nothing yet: what is saved is for other versions
     self.load_banner.hide()
@@ -388,7 +595,7 @@ def on_remote_mods_fetched(self, items, refresh=True):
     if saved is not None:
         self.first_load = False
         self.loading_scope = scope
-        self.scope_ids = None if scope == ALL else saved
+        self.scope_ids, self.near_ids = None if scope == ALL else saved, near_ids(scope)
         if scope == forge_version(self.installed_spt_ver):
             self.forge_ids = saved
 
@@ -436,20 +643,27 @@ def filter_remote_mods(self):
     ids = self.forge_ids if is_mine and self.forge_ids is not None else self.scope_ids
     partial = is_mine and self.first_load and self.forge_ids is None  # some of your list: the badge rule fills in the rest
 
-    filtered = []
+    filtered, near = [], {}
     for mod in self.remote_mods:
+        label = None
         if scope and scope != ALL:
             mod_id = mod_id_from_link(mod.get("link"))
             if ids is None or mod_id is None or (partial and mod_id not in ids):
-                if not spt_compatible(scope, mod.get("spt_version", "")):
+                fits = mod_id not in self.near_ids and spt_compatible(scope, mod.get("spt_version", ""))
+            else:
+                fits = mod_id in ids
+            if not fits:
+                if mod_id not in self.near_ids:
                     continue
-            elif mod_id not in ids:
-                continue
+                listed = same_spt_line(mod.get("spt_all"), scope)
+                label = f"Marked for {listed[-1] if listed else 'another patch of this SPT'}, may work"
         if cat != "All Categories" and mod["category"] != cat:
             continue
         if query and query not in mod["title"].lower() and query not in mod["creator"].lower():
             continue
         filtered.append(mod)
+        if label:
+            near[mod["link"]] = label
 
     # Apply sorting
     if sort_mode == "Sort: Most Downloaded":
@@ -463,10 +677,22 @@ def filter_remote_mods(self):
     else:
         filtered.sort(key=lambda x: x.get("date", ""), reverse=True)  # stable: without dates the catalog's order stays
 
-    if filtered and self.list_remote.count() == len(filtered) and filtered == self.shown_mods:
+    filtered.sort(key=lambda x: x.get("link") in near)  # stable: what is listed for this version comes first
+
+    searching = bool(query) or cat != "All Categories"
+    self.no_match.setVisible(searching and not filtered and bool(self.remote_mods) and not self.first_load)
+    self.list_remote.setVisible(self.no_match.isHidden())
+    if not filtered:
+        what = f'No mods match "{self.browse_search.text().strip()}"' if query else "No mods"
+        self.lbl_no_match.setText(what + (f" in {cat}" if cat != "All Categories" else "") + (f" for SPT {scope}." if scope and scope != ALL else "."))
+        self.btn_all_versions.setVisible(scope != ALL)
+
+    if filtered and self.list_remote.count() == len(filtered) and (filtered, near) == (self.shown_mods, self.shown_near):
         self.list_remote.viewport().update()  # same mods: only their installed state may differ
+        if self.picking:
+            _mark_picked(self)
         return
-    self.shown_mods = filtered
+    self.shown_mods, self.shown_near = filtered, near
     selected = [i.data(Qt.UserRole) for i in self.list_remote.selectedItems()]
     self.list_remote.blockSignals(True)
     self.list_remote.clear()
@@ -474,9 +700,14 @@ def filter_remote_mods(self):
     for mod in filtered:
         item = QListWidgetItem()
         item.setData(Qt.UserRole, mod)
+        item.setData(Qt.UserRole + 1, near.get(mod.get("link")))
         self.list_remote.addItem(item)
         if selected and mod.get("link") == selected[0].get("link"):
             kept = item
+    if self.picking:
+        self.list_remote.blockSignals(False)
+        _mark_picked(self)
+        return
     if kept:
         self.list_remote.setCurrentItem(kept)
         self.list_remote.scrollToItem(kept)
@@ -511,6 +742,14 @@ def _your_release_row(self, mod):
     return _bar_row(ACCENT, f"<b style='color:{TEXT};'>For your SPT:</b> {text}")
 
 
+def near_yours(self, mod):
+    """The patches of your SPT line this mod is listed for (['5.0.0'] when you have 5.0.1), or [] when yours is listed too."""
+    mine, mod_id, listed = forge_version(getattr(self, "installed_spt_ver", None)), mod_id_from_link(mod.get("link")), mod.get("spt_all") or []
+    if not mine or mine in listed or mod_id in (getattr(self, "forge_ids", None) or ()) or last_releases(mod_id, mine):
+        return []
+    return same_spt_line(listed, mine)
+
+
 def _look_up_your_release(self, mod):
     """Ask the Forge, once, which release fits when this mod's page badge is not your SPT version, then redraw the card."""
     ver, mod_id = getattr(self, "installed_spt_ver", None), mod_id_from_link(mod.get("link"))
@@ -521,6 +760,8 @@ def _look_up_your_release(self, mod):
     def show(rel):
         if rel and (getattr(self, "current_selected_remote_mod", None) or {}).get("link") == mod.get("link"):  # still the selected one
             self.web_detail.setHtml(self.render_mod_detail_html(mod))
+            if not getattr(self, "installing", None) and not getattr(self, "install_lookup", None):
+                _install_idle(self)  # it does have a release for yours: no "anyway"
 
     run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), show)
 
@@ -604,6 +845,9 @@ def render_mod_detail_html(self, mod):
         ]
     )
     out += _your_release_row(self, mod)
+    near = near_yours(self, mod)
+    if near:
+        out += _bar_row(WARNING, f"The author hasn't marked this for SPT {html.escape(forge_version(mine))}, only for {html.escape(', '.join(near))}. It may still work.")
 
     deps = mod.get("dependencies", [])
     if deps:
@@ -649,7 +893,9 @@ def _install_idle(self):
     self.installing = None
     mod = getattr(self, "current_selected_remote_mod", None) or {}
     status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
-    text, role = {"ENABLED": ("Disable", "danger"), "STAGED_DISABLED": ("Enable", "success")}.get(status, ("Install", "success"))
+    text, role = {"ENABLED": ("Disable", "danger"), "STAGED_DISABLED": ("Enable", "success")}.get(
+        status, ("Install anyway" if near_yours(self, mod) else "Install", "success")
+    )
     self.btn_download_mod.setEnabled(True)
     self.btn_download_mod.setText(text)
     self.btn_download_mod.setProperty("role", role)
@@ -658,6 +904,9 @@ def _install_idle(self):
 
 
 def on_remote_mod_selected(self):
+    if self.picking:
+        _read_picks(self)
+        return
     self.install_lookup = None  # an Install click still waiting for the Forge belongs to the old selection
     items = self.list_remote.selectedItems()
     if not items:
@@ -751,11 +1000,21 @@ def start_mod_download(self):
     self.btn_download_mod.setEnabled(False)
     self.btn_download_mod.setText("Checking compatibility...")
     token = self.install_lookup = object()  # only the newest click's answer counts
-    run_forge(self, lambda stop: compatible_releases(mod_id, ver, stop=stop), lambda rel: _continue_install(self, mod, rel, token))
+    near, other = near_yours(self, mod), []
+
+    def ask(stop):
+        rel = compatible_releases(mod_id, ver, stop=stop)
+        if rel == [] and near and near[-1] not in (mod.get("spt_versions") or ()):  # its newest release is for another SPT line
+            other.extend(compatible_releases(mod_id, near[-1], stop=stop) or ())
+        return rel
+
+    run_forge(self, ask, lambda rel: _continue_install(self, mod, rel, token, other))
 
 
-def _continue_install(self, mod, releases, token=None):
-    """The rest of an Install click, once the Forge has said which releases fit (None = unknown, [] = none)."""
+def _continue_install(self, mod, releases, token=None, other=()):
+    """The rest of an Install click, once the Forge has said which releases fit (None = unknown, [] = none).
+
+    `other`: the releases for another patch of your SPT line, when none fits and the mod's newest is for another line."""
     if token is not None:
         if getattr(self, "install_lookup", None) is not token:
             return  # reselected, the list was rebuilt, or clicked again meanwhile: nothing to prompt for, button not ours
@@ -765,6 +1024,8 @@ def _continue_install(self, mod, releases, token=None):
     mod_selected = mod
     _install_idle(self)
     no_release = releases == []
+    if no_release and other:
+        mod = dict(mod, download_url=other[0]["link"], version=other[0]["version"])
     if releases:  # install the newest release that works with this SPT, not the catalog's latest
         mod = dict(mod, download_url=releases[0]["link"], version=releases[0]["version"])
     consented = no_release or (releases is None and not spt_compatible(getattr(self, "installed_spt_ver", None), mod.get("spt_version")))
@@ -873,7 +1134,7 @@ def execute_single_mod_download(self, mod):
     self.downloader_thread.start()
 
 
-def start_dependency_queue_download(self, missing_deps, target_mod):
+def start_dependency_queue_download(self, missing_deps, target_mod, enable=True):
     if getattr(self, "installing", None):
         self.toast.info("Another install is still running. Try again when it is done")
         return
@@ -898,11 +1159,19 @@ def start_dependency_queue_download(self, missing_deps, target_mod):
                     "download_url": dep["link"].replace("/mod/", "/mod/download/"),
                     "version": "latest",
                     "spt_version": "",
+                    **({k: dep[k] for k in ("download_url", "version", "resolved")} if dep.get("resolved") else {}),
                 }
             )
 
+        item, ver = self.dep_queue[-1], forge_version(getattr(self, "installed_spt_ver", None))
+        if matched and matched.get("builds") and item["version"] == matched["version"]:
+            self.dep_queue[-1] = {**item, "download_url": build_for({"builds": matched["builds"], "link": item["download_url"]}, ver)}
+
     self.dep_total = len(self.dep_queue)
+    self.dep_said = ""  # what to say at the end instead of the usual
     self.dep_failures = []
+    self.dep_enable = enable
+    self.dep_left = self.dep_streak = 0  # not tried because it was stopped; downloads that failed in a row
     self.target_mod_after_deps = target_mod
     self.process_next_dependency_in_queue()
 
@@ -917,18 +1186,28 @@ def process_next_dependency_in_queue(self):
             _install_idle(self)
             self.hide_download_progress()
             self.load_installed_mods()
-            failures = getattr(self, "dep_failures", [])
+            failures, left = getattr(self, "dep_failures", []), getattr(self, "dep_left", 0)
+            bulk, self.dep_bulk = self.dep_bulk, False
+            if bulk:  # what is left ticked is what still isn't in the stash
+                self.picked = {k: m for k, m in self.picked.items() if not _in_stash(m)}
+                _mark_picked(self)
             if failures:
-                done = self.dep_total - len(failures)
-                lines = "\n".join(f"- {t}: {why}" for t, why in failures)
+                done = self.dep_total - len(failures) - left
+                lines = "\n".join(f"- {t}: {why}" for t, why in failures[:15])
+                if len(failures) > 15:
+                    lines += f"\n- and {len(failures) - 15} more"
+                if left:
+                    lines += f"\n\n{left} more were not tried."
                 QMessageBox.warning(
                     self,
                     "Some downloads did not install",
                     f"{done} of {self.dep_total} installed. These did not, and the rest were not affected:\n\n{lines}",
                 )
                 self.dep_failures = []
+            elif left:
+                self.toast.info(f"Stopped. {self.dep_total - left} of {self.dep_total} downloaded")
             else:
-                self.toast.success("All downloads installed")
+                self.toast.success(getattr(self, "dep_said", "") or ("All downloads installed" if getattr(self, "dep_enable", True) else "All downloads are in your stash, turned off"))
         return
 
     dep_mod = self.dep_queue.pop(0)
@@ -1025,7 +1304,10 @@ def _queue_item_failed(self, dep_mod, message):
 
 def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
     self.hide_download_progress()
+    self.dep_streak = 0 if success else getattr(self, "dep_streak", 0) + 1
     if not success:
+        if self.dep_bulk and self.dep_streak == 3 and self.dep_queue:  # the Forge is down or has had enough of us
+            _bulk_stop(self)
         if _queue_item_failed(self, dep_mod, f"download failed ({message})"):
             return
         QMessageBox.critical(
@@ -1037,7 +1319,7 @@ def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
     # Queued installs (dependencies, presets, updates) were already confirmed up front; no per-mod dialog.
     _install_busy(self, f"Installing: {dep_mod['title']}...")
     self.show_download_progress(f"({self.dep_total - len(self.dep_queue)}/{self.dep_total}) Installing {dep_mod['title']}...")
-    self.dep_installer = ModInstallerThread(archive_path, mod_info=dep_mod)
+    self.dep_installer = ModInstallerThread(archive_path, mod_info=dep_mod, enable=getattr(self, "dep_enable", True))
     self.dep_installer.finished.connect(lambda ok, msg: self.on_dependency_installed(ok, msg, archive_path, dep_mod))
     self.dep_installer.start()
 
@@ -1057,7 +1339,8 @@ def on_dependency_installed(self, success, message, archive_path, dep_mod=None):
         _install_idle(self)
         return
 
-    self.load_installed_mods()
+    if not self.dep_bulk:  # with many mods, once at the end is enough
+        self.load_installed_mods()
     QTimer.singleShot(1500, self.process_next_dependency_in_queue)  # space out requests to avoid 429s
 
 

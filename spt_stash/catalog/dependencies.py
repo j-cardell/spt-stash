@@ -10,7 +10,7 @@ from ..paths import find_spt_root
 from ..staging.links import SPT_CORE_PLUGINS
 from ..staging.metadata import load_mod_meta
 from .authorhtml import clean_author_html
-from .forgecompat import api_get, mod_id_from_link
+from .forgecompat import BATCH, api_get, mod_id_from_link
 from .matching import catalog_entry
 
 _INDEX_TTL = 2.0  # the UI asks this per painted row; a few seconds stale is fine
@@ -115,6 +115,19 @@ def _dependency(node):
     return {"title": node["name"], "link": link, "status": status, "path": path, "installed": status == "ENABLED"}
 
 
+def saved_dependencies(meta):
+    """What a mod needs according to the .zip it was restored from, for when the Forge can't say. None when that isn't known."""
+    saved = ((meta or {}).get("forge") or {}).get("dependencies")
+    if not isinstance(saved, list):
+        return None
+    out = []
+    for d in saved:
+        mod_id = mod_id_from_link(d.get("link")) if isinstance(d, dict) and isinstance(d.get("link"), str) else None
+        if mod_id is not None and d["link"].startswith("https://sp-mod.com/mod/"):
+            out.append(_dependency({"id": mod_id, "name": str(d.get("title") or "Unknown mod"), "detail_url": d["link"]}))
+    return out
+
+
 def fetch_about(link, tries=1, timeout=10):
     """{"about", "guid", "license", "source_code"} of a mod: the author's own description (cleaned) and what is known about it."""
     data = api_get(f"/mod/{mod_id_from_link(link)}?include=license,source_code_links", timeout=timeout, tries=tries)
@@ -163,6 +176,29 @@ def fetch_mod_dependencies_sync(mod_info, errors=None, tries=1, timeout=10):
         if errors is not None:
             errors.append(link)
         return []
+
+
+def fetch_needed_by(mods, spt, tries=3, timeout=20):
+    """Everything many mods need, nested dependencies too: {mod id: {"title", "link", "status", "path", ...}} for `mods`, a
+    list of (mod id, version). One the Forge has a fitting release for also gets its "version" and "download_url", and is
+    marked "resolved". Raises when the Forge can't be asked."""
+    needed = {}
+
+    def add(nodes):
+        for node in nodes:
+            best = node.get("latest_compatible_version") or {}
+            dep = _dependency(node)
+            if str(best.get("link")).startswith("https://sp-mod.com/"):
+                dep.update(version=str(best.get("version") or ""), download_url=best["link"], resolved=True)
+            needed.setdefault(int(node["id"]), dep)
+            add(node.get("dependencies") or [])
+
+    pairs = [f"{i}:{v}" for i, v in mods if re.fullmatch(r"[0-9A-Za-z][\w.+-]*", str(v))]  # a ',' or ':' would spoil the rest
+    for n in range(0, len(pairs), BATCH):
+        query = urllib.parse.urlencode({"mods": ",".join(pairs[n : n + BATCH]), "spt_version": spt})
+        for nodes in (api_get(f"/mods/dependencies?{query}", timeout=timeout, tries=tries) or {}).values():
+            add(nodes)
+    return needed
 
 
 def fetch_dependencies_of(mods, spt, tries=4, timeout=15):

@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from .. import config, paths
 from ..catalog import dependencies
+from ..catalog.http import pause_note
 from ..catalog.updates import AppUpdateChecker
 from ..catalog.workers import spt_release_url, spt_versions
 from ..config import load_config
@@ -68,6 +69,7 @@ from .theme import (
     TOAST_BG,
     TOAST_BORDER,
     TOAST_TEXT,
+    WARNING,
 )
 from .toast import ToastManager
 from .widgets import ThemedComboBox, _nav_pixmap
@@ -257,6 +259,16 @@ class SPTModManagerWindow(QMainWindow):
         activity_layout.addWidget(self.activity_bar)
         self.activity.hide()
         sidebar_layout.addWidget(self.activity)
+        self.lbl_pause = QLabel("")  # why the Forge isn't being asked anything right now
+        self.lbl_pause.setWordWrap(True)
+        self.lbl_pause.setTextFormat(Qt.PlainText)
+        self.lbl_pause.setContentsMargins(6, 0, 6, 8)
+        self.lbl_pause.setStyleSheet(f"color: {WARNING}; font-size: 11px; background: transparent;")
+        self.lbl_pause.hide()
+        sidebar_layout.addWidget(self.lbl_pause)
+        self.pause_timer = QTimer(self)
+        self.pause_timer.timeout.connect(self.show_pause)
+        self.pause_timer.start(1000)
 
         # A newer SPT for this install (see show_spt_update), and a newer SPT Stash (see _check_for_app_update)
         self.new_spt = None
@@ -393,6 +405,12 @@ class SPTModManagerWindow(QMainWindow):
 
     def hide_download_progress(self):
         self.dl_frame.hide()
+
+    def show_pause(self):
+        note = pause_note()
+        if note != self.lbl_pause.text():
+            self.lbl_pause.setText(note)
+            self.lbl_pause.setVisible(bool(note))
 
     def show_activity(self, text="Checking the Forge for updates\u2026", done=0, total=0):
         """Say what the Forge is being asked, or hide it when nothing is. Without a total the bar just moves."""
@@ -670,14 +688,15 @@ class SPTModManagerWindow(QMainWindow):
         apps = running_client_apps()
         if apps:
             return f"{' and '.join(apps)} is still open. Close it before switching profiles."
-        threads = ("installer_thread", "downloader_thread", "dep_downloader", "dep_installer")
+        threads = ("installer_thread", "downloader_thread", "dep_downloader", "dep_installer", "export_thread")
         if (
             any(getattr(self, t, None) is not None and getattr(self, t).isRunning() for t in threads)
             or getattr(self, "dep_queue", None)
+            or getattr(self, "installing", None)
             or getattr(self, "target_mod_after_deps", None)
             or getattr(self, "_launch_pending", False)
         ):
-            return "A download or install is still running. Wait for it to finish before switching profiles."
+            return "A download, install or export is still running. Wait for it to finish before switching profiles."
         return None
 
     def _drop_forge_lookups(self):
@@ -703,6 +722,7 @@ class SPTModManagerWindow(QMainWindow):
         dependencies._index_cache = (0.0, {})  # the 'installed by Forge id' index belongs to the previous install
         self._drop_forge_lookups()
         self.dep_issues = {}
+        self.picked = {}
         self.selected_mod_keys = set()  # ticked rows are matched by name: the other install's same-named mods must not look ticked
         self.current_selected_installed_mod = None
         self.current_selected_preset = None
@@ -713,6 +733,8 @@ class SPTModManagerWindow(QMainWindow):
         self.load_presets_list()
         self._refresh_profile_ui()
         self.check_server_status()
+        if getattr(self, "needs_timer", None):
+            self.needs_timer.start(3000)  # this profile's mods may not have been asked about yet
 
     def switch_profile(self, name):
         """Make `name` the active profile. Returns whether it is now active; says why if not."""
@@ -852,6 +874,9 @@ class SPTModManagerWindow(QMainWindow):
         if rss_thread and rss_thread.isRunning():
             rss_thread.requestInterruption()  # it checks between pages; never terminate() a thread running Python
             rss_thread.wait(9000)  # its requests time out in 8s
+        if getattr(self, "export_thread", None):
+            self.export_thread.requestInterruption()  # it checks at every megabyte, and removes its unfinished file
+            self.export_thread.wait(9000)
         lookups = list(getattr(self, "forge_threads", ()))  # Forge compatibility lookups
         for t in lookups:
             t.requestInterruption()  # they check between pages and requests
@@ -952,4 +977,7 @@ def main():
     app.setStyleSheet(get_app_stylesheet())
     window = SPTModManagerWindow()
     window.show()
+    window.needs_timer = QTimer(window)  # asks the Forge only while something in the stash is still unknown
+    window.needs_timer.timeout.connect(lambda: (window.needs_timer.start(5 * 60 * 1000), installed_tab.remember_needs(window)))
+    window.needs_timer.start(20000)
     sys.exit(app.exec())

@@ -12,7 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 from .. import paths
 from ..staging.metadata import load_mod_meta
-from ..version import spt_badge, spt_versions_matching, version_key
+from ..version import parse_version_tuple, spt_badge, spt_versions_matching, version_key
 from .forgecompat import API, iter_pages, mod_id_from_link
 from .http import this_thread
 from .matching import _names, _targets, author_url, find_exact_catalog_match
@@ -22,7 +22,7 @@ PAGE_DELAY = 2.0  # seconds between pages, so a long load leaves room for other 
 FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
 VERSIONS_TTL = 24 * 3600
 MAX_SEARCHES = 20  # names looked up on the Forge per run; the rest have their turn the next time
-ENTRY_FORMAT = 2  # raised when entries hold something new: lists saved before that are loaded in full once
+ENTRY_FORMAT = 3  # raised when entries hold something new: lists saved before that are loaded in full once
 ALL = "all"  # the scope that holds every SPT version
 
 
@@ -69,15 +69,24 @@ def scope_ids(scope):
     return set(saved["ids"]) if saved and paths.CATALOG_CACHE_FILE.exists() else None
 
 
+def near_ids(scope):
+    """The mod ids listed for another patch of the same SPT line (5.0.0 when `scope` is 5.0.1), but not for `scope`."""
+    return set((_read_json(_scopes_file(), {}).get(scope) or {}).get("near") or ())
+
+
+def _listed_for(release, known):
+    listed = str(release.get("spt_version_constraint") or "")
+    # the Forge's own version list has gaps (4.1.5): then what the author wrote is all there is
+    return spt_versions_matching(listed, known) or spt_versions_matching(listed, set(re.findall(r"\d+\.\d+\.\d+", listed)))
+
+
 def api_entry(mod, known):
     """A catalog entry from one mod of the API, or None when it has no release or no usable link."""
     link, releases = str(mod.get("detail_url") or ""), mod.get("versions") or []
     if not releases or not link.startswith("https://sp-mod.com/mod/") or mod_id_from_link(link) is None:
         return None
     newest = releases[0]
-    listed = str(newest.get("spt_version_constraint") or "")
-    # the Forge's own version list has gaps (4.1.5): then what the author wrote is all there is
-    fits = spt_versions_matching(listed, known) or spt_versions_matching(listed, set(re.findall(r"\d+\.\d+\.\d+", listed)))
+    fits = _listed_for(newest, known)
     download = str(newest.get("link") or "")
     return {
         "title": str(mod.get("name") or "").strip(),
@@ -87,7 +96,9 @@ def api_entry(mod, known):
         "version": str(newest.get("version") or "").strip(),
         "spt_version": spt_badge(fits),
         "spt_versions": fits,
+        "spt_all": sorted({v for r in releases for v in _listed_for(r, known)}, key=version_key),  # older releases too
         "author_url": author_url(mod.get("owner")),
+        **({"builds": newest["builds"]} if len(newest.get("builds") or []) > 1 else {}),
         "fika_status": {"compatible": "Compatible", "incompatible": "Incompatible"}.get(newest.get("fika_compatibility"), "Unknown"),
         "downloads": mod.get("downloads") or 0,
         "favorites": mod.get("favourites_count") or 0,
@@ -114,7 +125,7 @@ class CatalogThread(QThread):
     loaded page by page, and saved only once it is complete. The installed mods are looked up too, whatever the version."""
 
     fetched = Signal(list)  # the whole catalog: from the cache, then once more if the Forge had something new
-    page = Signal(list, object, int)  # while a list loads: the catalog so far, the ids of this version so far, how many there are
+    page = Signal(list, object, int)  # while a list loads: the catalog so far, (ids, near ids) so far, how many there are
     waiting = Signal(int)  # the Forge asked for a pause of this many seconds
     error = Signal(str)
 
@@ -202,23 +213,29 @@ class CatalogThread(QThread):
         scopes = _read_json(_scopes_file(), {}) if cache else {}
         saved = scopes.get(self.scope) or {}
         full = self.force_refresh or saved.get("format") != ENTRY_FORMAT or time.time() - saved["full"] > FULL_REFRESH_DAYS * 86400
-        ids, newest, fresh = set() if full else set(saved["ids"]), "", []
-        url = LIST_URL if self.scope == ALL else f"{LIST_URL}&filter[spt_version]={self.scope}"
+        ids, near = (set(), set()) if full else (set(saved["ids"]), set(saved["near"]))
+        newest, fresh = "", []
+        # The whole line (every 5.0.x) in one list, sorted here into what is listed for this version and what is not.
+        # shortcut: the Forge sends a mod's latest 6 releases, so one whose only fitting release is older counts as near
+        # until its page is opened, which asks for exactly this version.
+        url = LIST_URL if self.scope == ALL else f"{LIST_URL}&filter[spt_version]=~{'.'.join(map(str, parse_version_tuple(self.scope)[:2]))}.0"
         for items, total in self._pages(url):
             entries = [e for e in (api_entry(m, known) for m in items) if e]
             fresh += entries
-            ids |= {mod_id_from_link(e["link"]) for e in entries}
+            page_ids = {mod_id_from_link(e["link"]) for e in entries}
+            ids |= page_ids if self.scope == ALL else {m["id"] for m in items if any(_listed_for(r, [self.scope]) == [self.scope] for r in m.get("versions") or ())} & page_ids
+            near = (near | page_ids) - ids
             newest = max([newest, *(m.get("updated_at") or "" for m in items)])
             if full:
-                self.page.emit(merge_catalog(cache, fresh), set(ids), total or 0)
+                self.page.emit(merge_catalog(cache, fresh), (set(ids), set(near)), total or 0)
             elif not items or (items[-1].get("updated_at") or "") < saved["newest"]:
                 break  # the rest was not updated since the last time
-        if not ids:
+        if not ids and not near:
             raise ValueError("the Forge sent an empty list")  # a hiccup: never saved as the answer
         searched = scopes.setdefault("searched", {})
         merged = merge_catalog(cache, fresh)
         try:
-            extra = self._look_up_installed(merged, ids, searched)
+            extra = self._look_up_installed(merged, ids | near, searched)
         except InterruptedError:
             raise
         except Exception:  # the list itself is complete: keep it, and ask about these the next time
@@ -226,7 +243,7 @@ class CatalogThread(QThread):
         merged = merge_catalog(merged, [e for e in (api_entry(m, known) for m in extra) if e])
         if self.isInterruptionRequested():
             return
-        scopes[self.scope] = {"ids": sorted(ids), "newest": newest or saved.get("newest", ""), "full": time.time() if full else saved["full"], "format": ENTRY_FORMAT}
+        scopes[self.scope] = {"ids": sorted(ids), "near": sorted(near), "newest": newest or saved.get("newest", ""), "full": time.time() if full else saved["full"], "format": ENTRY_FORMAT}
         if merged != cache:
             _write_json(paths.CATALOG_CACHE_FILE, merged)
         _write_json(_scopes_file(), scopes)

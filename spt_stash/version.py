@@ -3,7 +3,7 @@
 
 import re
 
-__version__ = "1.7.2"  # keep in sync with pyproject.toml
+__version__ = "1.8.0"  # keep in sync with pyproject.toml
 
 
 def parse_version_tuple(ver_str):
@@ -127,6 +127,12 @@ def spt_versions_matching(constraint, known):
         if hits:
             found |= set.intersection(*hits) or (set() if re.search(r"[<>]", part) else set.union(*hits))  # '4.1.5, 4.1.6' is a list
     return sorted(found, key=version_key)
+
+
+def same_spt_line(versions, spt):
+    """Those of `versions` in the same line as `spt` ('5.0.1' -> every 5.0.x), in the order given."""
+    line = parse_version_tuple(spt)[:2]
+    return [v for v in versions or () if parse_version_tuple(v)[:2] == line]
 
 
 def newer_spt_patch(installed, known):

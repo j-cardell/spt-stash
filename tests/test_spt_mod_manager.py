@@ -367,6 +367,301 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual(create_backslash_aliases(mod, "database/a.json"), 0)  # idempotent
             self.assertEqual(find_backslash_failures("Could not find file '/nope/x\\y.json'"), [])
 
+    def test_download_only_puts_nothing_in_the_game_until_it_is_enabled(self):
+        import zipfile
+
+        from spt_stash.staging.links import _purge_single, create_relative_symlink, held_game_files, mod_game_files
+        from spt_stash.staging.workers import ModInstallerThread
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game = root / "SPT"
+            patches = {"STAGED_CLIENT": root / "stash/client", "STAGED_SERVER": root / "stash/server", "CLIENT_MODS_DIR": game / "BepInEx/plugins",
+                       "SERVER_MODS_DIR": game / "SPT_Runtime/user/mods"}
+            for k, p in patches.items():
+                p.mkdir(parents=True)
+                patch = mock.patch.object(paths, k, p)
+                patch.start()
+                self.addCleanup(patch.stop)
+
+            def install(**kw):
+                z = root / "m.zip"
+                with zipfile.ZipFile(z, "w") as f:
+                    f.writestr("BepInEx/plugins/Mod/Mod.dll", b"MZ")
+                    f.writestr("BepInEx/patchers/ModPatch.dll", b"MZ")
+                done = []
+                t = ModInstallerThread(z, mod_info={"title": "Mod", "link": "https://sp-mod.com/mod/5/mod", "version": "1.0.0"}, **kw)
+                t.finished.connect(lambda ok, msg: done.append((ok, msg)))
+                t.run()
+                self.assertTrue(done[0][0], done)
+
+            staged, live, patcher = patches["STAGED_CLIENT"] / "Mod", patches["CLIENT_MODS_DIR"] / "Mod", game / "BepInEx/patchers/ModPatch.dll"
+            install(enable=False)
+            self.assertTrue((staged / "Mod.dll").exists())
+            self.assertFalse(live.is_symlink() or patcher.exists())  # a patcher runs even without its plugin
+            create_relative_symlink(staged, live)
+            self.assertTrue((live / "Mod.dll").exists() and patcher.exists())
+            self.assertEqual(mod_game_files(staged), ["BepInEx/patchers/ModPatch.dll"])
+            patcher.unlink()
+            install(enable=False)  # it was on: it stays on
+            self.assertTrue(live.is_symlink() and patcher.exists())
+            live.unlink()
+            install(enable=False)
+            self.assertTrue(held_game_files(staged).exists())
+            _purge_single(staged, live)
+            self.assertEqual(list(patches["STAGED_CLIENT"].iterdir()), [])
+
+    def test_exported_zip_installs_again_with_its_details_and_without_the_forge(self):
+        import zipfile
+
+        from spt_stash.staging import export as X
+        from spt_stash.staging import workers as W
+        from spt_stash.staging.links import _purge_single, mod_game_files
+        from spt_stash.staging.metadata import load_mod_meta
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game, out = root / "SPT", root / "nas"
+            dirs = {"STAGED_CLIENT": root / "stash/client", "STAGED_SERVER": root / "stash/server", "CLIENT_MODS_DIR": game / "BepInEx/plugins",
+                    "SERVER_MODS_DIR": game / "SPT_Runtime/user/mods"}
+            for k, p in dirs.items():
+                p.mkdir(parents=True)
+                patch = mock.patch.object(paths, k, p)
+                patch.start()
+                self.addCleanup(patch.stop)
+            client, server = dirs["STAGED_CLIENT"] / "Mod", dirs["STAGED_SERVER"] / "ModServer"
+
+            def install(z, **kw):
+                done = []
+                t = W.ModInstallerThread(z, **kw)
+                t.finished.connect(lambda ok, msg: done.append((ok, msg)))
+                t.run()
+                self.assertTrue(done[0][0], done)
+
+            z = root / "author.zip"
+            with zipfile.ZipFile(z, "w") as f:
+                for n in ("BepInEx/plugins/Mod/Mod.dll", "SPT_Runtime/user/mods/ModServer/config.json", "BepInEx/patchers/P.dll", "BepInEx/config/mod.cfg", "README.txt"):
+                    f.writestr(n, n)
+            link = "https://sp-mod.com/mod/5/mod"
+            install(z, mod_info={"title": "Mod: X", "link": link, "version": "1.0.0", "creator": "Ann", "description": "<p>hi</p>", "category": "QoL"})
+            (server / "config.json").write_text("mine")
+            (server / "log.txt").write_text("made later")
+            entry = {"title": "Mod: X", "link": link, "spt_versions": ["5.0.1"], "downloads": 9}
+            with mock.patch.object(X, "catalog_entry", lambda _l: dict(entry)):
+                dest = X.export_mod("Mod: X", [client, server], out, "5.0.1", [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib", "path": client}])
+            self.assertEqual(dest.name, "Mod X 1.0.0.zip")
+            with zipfile.ZipFile(dest) as f:
+                self.assertEqual(sorted(f.namelist()), sorted(["spt-stash.json", "BepInEx/plugins/Mod/Mod.dll", "SPT_Runtime/user/mods/ModServer/config.json",
+                                 "SPT_Runtime/user/mods/ModServer/log.txt", "BepInEx/patchers/P.dll", "BepInEx/config/mod.cfg", "README.txt"]))
+                self.assertEqual(f.read("SPT_Runtime/user/mods/ModServer/config.json"), b"mine")
+            self.assertFalse((game / "BepInEx/config").exists())
+            self.assertEqual(X.export_mod("Mod: X", [client, server], out), dest)  # again: replaced
+            dest2 = out / "Other 1.zip"
+            dest2.write_bytes(b"somebody's file")
+            self.assertEqual(X.export_mod("Other 1", [client], out).name, "Other 1 1.0.0.zip")
+            with mock.patch.object(X, "catalog_entry", lambda _l: dict(entry)):
+                X.export_mod("Mod: X", [client, server], out, "5.0.1", [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}])
+
+            _purge_single(client, dirs["CLIENT_MODS_DIR"] / "Mod")
+            _purge_single(server, dirs["SERVER_MODS_DIR"] / "ModServer")
+            lookups = mock.Mock(side_effect=AssertionError("looked up"))
+            with mock.patch.object(W, "find_best_catalog_match_global", lookups), mock.patch.object(W, "find_exact_catalog_match", lookups):
+                install(dest)
+            for part in (client, server):
+                m = load_mod_meta(part)
+                self.assertEqual((m["title"], m["version"], m["author"], m["link"], m["category"], m["description"]), ("Mod: X", "1.0.0", "Ann", link, "QoL", "<p>hi</p>"))
+                self.assertEqual((m["forge"]["spt_versions"], m["forge"]["dependencies"][0]["title"]), (["5.0.1"], "Lib"))
+            self.assertEqual(mod_game_files(client), ["BepInEx/patchers/P.dll"])
+            self.assertTrue((game / "BepInEx/patchers/P.dll").exists() and not (client.parent / "spt-stash.json").exists())
+            from spt_stash.catalog.dependencies import saved_dependencies
+
+            with mock.patch("spt_stash.catalog.dependencies.check_dep_status", lambda *_: ("MISSING", None)):
+                self.assertEqual([(d["title"], d["status"]) for d in saved_dependencies(load_mod_meta(client))], [("Lib", "MISSING")])
+                self.assertEqual(saved_dependencies({"forge": {"dependencies": [3, {"link": 4}, {"link": "https://evil.example/mod/5/x"}]}}), [])
+            self.assertIsNone(saved_dependencies({}))
+            # a newer export of the same mod next to the old one, and one that was off
+            live = (dirs["CLIENT_MODS_DIR"] / "Mod", dirs["SERVER_MODS_DIR"] / "ModServer")
+            meta = load_mod_meta(client)
+            W.save_mod_meta(client, {**meta, "version": "1.10.0"})
+            W.save_mod_meta(server, {**meta, "version": "1.10.0"})
+            for p in live:
+                p.unlink()
+            newer = X.export_mod("Mod: X", [client, server], out)
+            self.assertEqual(X.newest_only([newer, dest2, dest]), [newer, dest2])
+            self.assertEqual(X.newest_only([dest, dest2, newer]), [dest2, newer])
+            install(newer)
+            self.assertFalse(any(p.exists() for p in live))
+            install(dest)
+            self.assertTrue(all(p.exists() for p in live))
+            self.assertEqual(X.profile_folder(out, "My/SPT: 5").name, "My SPT 5")
+            with mock.patch.object(X, "catalog_entry", lambda _l: None):  # the Forge and its list are gone: the details still travel
+                with zipfile.ZipFile(X.export_mod("Mod: X", [client, server], root / "nas2")) as f:
+                    self.assertEqual(json.loads(f.read("spt-stash.json"))["forge"]["dependencies"][0]["title"], "Lib")
+                    self.assertIn("README.txt", f.namelist())
+            with self.assertRaises(X.Canceled):
+                X.export_mod("Mod: X", [client, server], root / "nas3", stop=lambda: True)
+            self.assertEqual(list((root / "nas3").iterdir()), [])
+
+            # files an old version unpacked with Windows paths as their names
+            odd = {dirs["STAGED_CLIENT"] / n: b for n, b in {"BepInEx\\plugins\\Old\\Old.dll": b"1", "SPT_Runtime\\user\\mods\\OldS\\config\\c.json": b"2", "BepInEx\\plugins\\": b""}.items()}
+            for p, body in odd.items():
+                p.write_bytes(body)
+                W.save_mod_meta(p, {"title": "Old", "link": "https://sp-mod.com/mod/6/old", "version": "1.1.1", "creator": "Bo"})
+            with zipfile.ZipFile(X.export_mod("Old", list(odd), out)) as f:
+                self.assertEqual(sorted(f.namelist()), ["BepInEx/plugins/Old/Old.dll", "SPT_Runtime/user/mods/OldS/config/c.json", "spt-stash.json"])
+                self.assertEqual(sorted(json.loads(f.read("spt-stash.json"))["parts"]), ["client/Old", "server/OldS"])
+            self.assertEqual([X.is_leftover(p) for p in odd], [False, False, True])
+            install(out / "Old 1.1.1.zip")
+            self.assertEqual(load_mod_meta(dirs["STAGED_SERVER"] / "OldS")["author"], "Bo")
+
+            (root / "x").mkdir()
+            (root / "x/spt-stash.json").write_text(json.dumps({"parts": {"client/Mod": {"title": ["no"], "link": "https://evil.example/mod/5/x", "version": "1"}}, "forge": {"link": "https://evil.example"}}))
+            self.assertEqual(X.take_info(root / "x"), ({"client/Mod": {"version": "1", "link": ""}}, True))
+            for bad in ("nonsense", "[]", '{"parts": 3}'):
+                (root / "x/spt-stash.json").write_text(bad)
+                self.assertEqual(X.take_info(root / "x"), ({}, True))
+
+    def test_needs_of_a_version_the_forge_lost_come_from_the_newest(self):
+        from spt_stash.staging import needs as N
+
+        asked = []
+
+        def fetch(pairs, spt, tries=1):
+            asked.append(list(pairs))
+            return {p: [p] for p in pairs if p in ((1, "1.0.0"), (2, "3.0.0"))}
+
+        metas = {"a": {"link": "l1"}, "b": {"link": "l2"}, "c": {"link": "l3"}}
+        with (mock.patch.object(N, "fetch_dependencies_of", fetch), mock.patch.object(N, "load_mod_meta", metas.get),
+              mock.patch.object(N, "catalog_entry", lambda link: {"l2": {"version": "3.0.0"}}.get(link))):
+            got = N.fetch_needs({(1, "1.0.0"): ["a"], (2, "2.0.0"): ["b"], (3, "1.0.0"): ["c"]}, "4.1.6")
+        self.assertEqual(got, {(1, "1.0.0"): [(1, "1.0.0")], (2, "2.0.0"): [(2, "3.0.0")]})
+        self.assertEqual(len(asked), 2)
+
+    def test_missing_files_from_the_forges_list(self):
+        from spt_stash.staging.filecheck import missing_files
+        from spt_stash.staging.links import keep_game_files
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            client, server = root / "client/mpstark-dynamicmaps", root / "server/mpstark-dynamicmaps"
+            for p in (client / "Maps/a.svg", client / "DynamicMaps.dll", server / "config.json"):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x")
+            vec = "EscapeFromTarkov_Data/Managed/Unity.VectorGraphics.dll"
+            listed = ["BepInEx/plugins/mpstark-dynamicmaps/DynamicMaps.dll", "BepInEx/plugins/mpstark-dynamicmaps/maps/A.svg", "BepInEx\\plugins\\mpstark-dynamicmaps\\DynamicMaps.dll",
+                      "SPT_Runtime/user/mods/mpstark-dynamicmaps/config.json", "BepInEx/plugins/mpstark-dynamicmaps/", "README.md", "LICENSE", vec]
+            self.assertEqual(missing_files(listed, [client, server]), [vec])
+            (root / "x" / vec).parent.mkdir(parents=True)
+            (root / "x" / vec).write_bytes(b"x")
+            keep_game_files(root / "x", client)
+            self.assertEqual(missing_files(listed, [client, server]), [])
+            (server / "config.json").unlink()
+            self.assertEqual(missing_files(listed, [client, server]), ["SPT_Runtime/user/mods/mpstark-dynamicmaps/config.json"])
+            self.assertEqual(missing_files(["mpstark-dynamicmaps/DynamicMaps.dll"], [client]), [])  # no folders around it
+
+    def test_finding_installed_releases_and_their_file_lists(self):
+        import urllib.error
+
+        from spt_stash.catalog import forgecompat as F
+
+        dl = "https://sp-mod.com/mod/download/{}/m/{}"
+        two = [{"spt_version_constraint": "~5.0.0", "link": dl.format(1, "2.0.0/11")}, {"spt_version_constraint": "~4.1.2", "link": dl.format(1, "2.0.0/12")}]
+        self.assertEqual(F.build_for({"link": "plain", "builds": two}, "4.1.6"), two[1]["link"])
+        self.assertEqual(F.build_for({"link": "plain", "builds": two}, "5.0.1"), two[0]["link"])
+        self.assertEqual(F.build_for({"link": "plain", "builds": two}, "3.11.0"), "plain")
+        asked = []
+
+        def api(path, **_):
+            asked.append(path)
+            if path.startswith("/mods?"):
+                ids = [int(i) for i in re.search(r"filter\[id\]=([\d,]+)", path).group(1).split(",")]
+                return [{"id": i, "versions": [{"id": i * 10, "version": "2.0.0", "link": dl.format(i, "2.0.0"), "content_length": 5, "builds": two if i == 1 else []}]} for i in ids if i != 3]
+            if "filter[version]=9.9.9" in path:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            if "filter[version]=1.0.0" in path:
+                return [{"id": 77, "version": "1.0.0", "link": dl.format(2, "1.0.0"), "content_length": None}]
+            if path.endswith("/versions/404/file-tree"):
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            return {"files": ["a/b.dll"]}
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(F, "api_get", api), mock.patch.object(paths, "CACHE_DIR", Path(d)):
+            got = F.find_releases([(1, "2.0.0"), (4, "9.9.9"), (2, "1.0.0"), (3, "2.0.0")], "4.1.6")
+            self.assertEqual(got, {(1, "2.0.0"): {"id": 10, "link": two[1]["link"], "size": 5}, (2, "1.0.0"): {"id": 77, "link": dl.format(2, "1.0.0"), "size": 0}})
+            self.assertEqual(len(asked), 3)
+            asked.clear()
+            F.find_releases([(i, "2.0.0") for i in range(10, 110)], "4.1.6")
+            self.assertEqual(len(asked), 2)  # 100 mods
+            asked.clear()
+            self.assertEqual([F.file_list(1, 10), F.file_list(1, 10), len(asked)], [["a/b.dll"], ["a/b.dll"], 1])
+            self.assertEqual([F.file_list(1, 404), F.file_list(1, 404), len(asked)], [[], [], 3])
+
+    def test_game_folder_files_are_tracked_per_mod(self):
+        from spt_stash.staging.links import _purge_single, keep_game_files, mod_game_files, put_game_files
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game, stash = root / "SPT", root / "stash/client"
+            for k, p in {"STAGED_CLIENT": stash, "STAGED_SERVER": root / "stash/server", "CLIENT_MODS_DIR": game / "BepInEx/plugins"}.items():
+                p.mkdir(parents=True)
+                patch = mock.patch.object(paths, k, p)
+                patch.start()
+                self.addCleanup(patch.stop)
+            pdir = game / "BepInEx/patchers"
+            pdir.mkdir()
+            (pdir / "spt.dll").write_bytes(b"spt's own")
+            n = 0
+
+            def install(mod, **files):
+                nonlocal n
+                n += 1
+                src = root / f"x{n}/BepInEx/patchers"
+                src.mkdir(parents=True)
+                for name, body in files.items():
+                    (src / f"{name}.dll").write_bytes(body)
+                (stash / mod).mkdir(exist_ok=True)
+                keep_game_files(root / f"x{n}", stash / mod)
+                put_game_files(stash / mod)
+
+            def there():
+                return {p.stem: p.read_bytes() for p in pdir.iterdir()}
+
+            def delete(mod):
+                _purge_single(stash / mod, game / "BepInEx/plugins" / mod)
+
+            own = {"spt": b"spt's own"}
+            install("A", a=b"1", lib=b"L", spt=b"other")
+            self.assertEqual(there(), {**own, "a": b"1", "lib": b"L"})  # never over a file that isn't ours
+            self.assertEqual(len(mod_game_files(stash / "A")), 3)
+            install("A", a=b"2", lib=b"L", spt=b"other")
+            self.assertEqual(there()["a"], b"2")  # an update replaces its own file
+            install("B", lib=b"L", b=b"1")
+            delete("A")
+            self.assertEqual(there(), {**own, "lib": b"L", "b": b"1"})  # B needs lib too
+            install("B", lib=b"L")
+            self.assertEqual(there(), {**own, "lib": b"L"})  # the update dropped b
+            delete("B")
+            self.assertEqual(there(), own)
+            install("C", c=b"1")
+            (pdir / "c.dll").write_bytes(b"changed by the user")
+            delete("C")
+            self.assertEqual(there(), {**own, "c": b"changed by the user"})
+            self.assertEqual(list(stash.iterdir()), [])
+
+    def test_everything_many_mods_need_in_one_request(self):
+        from spt_stash.catalog import dependencies as D
+
+        node = lambda i, v, deps=(): {"id": i, "name": f"Dep {i}", "slug": f"d{i}", "dependencies": list(deps),  # noqa: E731
+                                      "latest_compatible_version": v and {"version": v, "link": f"https://sp-mod.com/mod/download/{i}/d/{v}"}}
+        asked = []
+        answer = {"1:1.0.0": [node(7, "2.0.0", [node(8, "3.0.0")])], "2:1.0.0": [node(7, "2.0.0"), node(9, None)]}
+        with mock.patch.object(D, "api_get", lambda path, **k: asked.append(path) or answer), mock.patch.object(D, "check_dep_status", lambda *a: ("MISSING", None)):
+            got = D.fetch_needed_by([(1, "1.0.0"), (2, "1.0.0"), (3, "1,4:2")], "5.0.1")
+            self.assertEqual(len(asked), 1)
+            self.assertNotIn("4%3A2", asked[0])
+            self.assertEqual({i: (d.get("version"), d.get("resolved")) for i, d in got.items()}, {7: ("2.0.0", True), 8: ("3.0.0", True), 9: (None, None)})
+            D.fetch_needed_by([(i, "1.0.0") for i in range(1, 251)], "5.0.1")
+            self.assertEqual(len(asked), 4)
+
     def test_install_game_root_files(self):
         from spt_stash.staging.workers import install_game_root_files
 
@@ -490,7 +785,8 @@ class TestSPTModManagerCore(unittest.TestCase):
             if "/spt/versions" in url:
                 items = [{"version": v, "mod_count": 1} for v in versions]
             else:
-                items = mods[q.get("filter[spt_version]", "all")]
+                line = q.get("filter[spt_version]", "all").strip("~")  # '~4.1.0' asks for the whole line
+                items = mods[line if line in mods else next(k for k in mods if k.split(".")[:2] == line.split(".")[:2])]
                 if "filter[id]" in q:
                     items = [m for m in items if str(m["id"]) in q["filter[id]"].split(",")]
                 if "query" in q:
@@ -531,11 +827,11 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertIsNone(W.scope_ids("4.1.6"))
             out = self._load("4.1.6")
             self.assertEqual(out["error"], [])
-            self.assertEqual([(len(p[1]), p[2]) for p in out["page"]], [(2, 5), (4, 5), (5, 5)])  # shown as it loads, with the Forge's total
+            self.assertEqual([(len(p[1][0]), p[2]) for p in out["page"]], [(2, 5), (4, 5), (5, 5)])  # shown as it loads, with the Forge's total
             self.assertEqual(ids(out["fetched"][-1]), [5, 4, 3, 2, 1])
             self.assertEqual(W.scope_ids("4.1.6"), {1, 2, 3, 4, 5})
             self.assertEqual(W.spt_versions(), ["5.0.1", "4.1.6"])
-            self.assertTrue(all("filter[spt_version]=4.1.6" in u for u in calls if "/mods?" in u))
+            self.assertTrue(all("filter[spt_version]=~4.1.0" in u for u in calls if "/mods?" in u))
             # nothing new: one page. An updated and a new mod: only as far as what was already here
             calls.clear()
             out = self._load("4.1.6")
@@ -565,9 +861,37 @@ class TestSPTModManagerCore(unittest.TestCase):
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
             self.assertEqual((len(self._load("4.1.6")["page"]), len(self._load("4.1.6")["page"])), (3, 0))  # once
             # an unknown installed version gets the newest one the Forge has
-            forge["5.0.1"] = [self._api_mod(20)]
+            forge["5.0.1"] = [self._api_mod(20, spt="5.0.1")]
             self._load(None)
             self.assertEqual(W.scope_ids("5.0.1"), {20})
+
+    def test_mods_for_another_patch_of_the_line_are_kept_apart(self):
+        from spt_stash.catalog import workers as W
+
+        self.assertEqual(version.same_spt_line(["4.1.6", "5.0.0", "5.0.1", "5.1.0"], "5.0.1"), ["5.0.0", "5.0.1"])
+        self.assertEqual(version.same_spt_line(None, "5.0.1"), [])
+        known = ("5.1.0", "5.0.1", "5.0.0", "4.1.6")
+        with tempfile.TemporaryDirectory() as d:
+            older = self._api_mod(3)  # the newest release is for 5.1 only, an older one for 5.0.0
+            older["versions"] = [{"version": v, "link": f"https://sp-mod.com/mod/download/3/m3/{v}/1", "spt_version_constraint": s} for v, s in (("2.0.0", "~5.1.0"), ("1.0.0", "5.0.0"))]
+            fits_old = self._api_mod(4)  # likewise, but the older one is for 5.0.1
+            fits_old["versions"] = [dict(older["versions"][0]), {**older["versions"][1], "spt_version_constraint": "~5.0.0"}]
+            forge = {"5.0.1": [self._api_mod(1, spt="~5.0.0"), self._api_mod(2, spt="5.0.0"), older, fits_old]}
+            self._forge(d, forge, versions=known)
+            out = self._load("5.0.1")
+            self.assertEqual(out["error"], [])
+            self.assertEqual((W.scope_ids("5.0.1"), W.near_ids("5.0.1")), ({1, 4}, {2, 3}))
+            self.assertEqual(sum(map(len, out["page"][-1][1])), 4)
+            entry = next(m for m in out["fetched"][-1] if W.mod_id_from_link(m["link"]) == 3)
+            self.assertEqual((entry["spt_versions"], entry["spt_all"]), (["5.1.0"], ["5.0.0", "5.1.0"]))
+            # the author marks it for 5.0.1 too: it moves over with the next short refresh
+            forge["5.0.1"][1] = self._api_mod(2, "2026-02-01", spt="~5.0.0")
+            self._load("5.0.1")
+            self.assertEqual((W.scope_ids("5.0.1"), W.near_ids("5.0.1")), ({1, 2, 4}, {3}))
+            # nothing is marked for your version yet, as on the day a patch comes out: still a list
+            forge["5.0.1"] = [self._api_mod(2, spt="5.0.0")]
+            self.assertEqual(self._load("5.0.1", force_refresh=True)["error"], [])
+            self.assertEqual((W.scope_ids("5.0.1"), W.near_ids("5.0.1"), W.near_ids("4.1.6")), (set(), {2}, set()))
 
     def test_catalog_load_that_does_not_finish_saves_nothing(self):
         from spt_stash.catalog import forgecompat as F
@@ -698,8 +1022,8 @@ class TestSPTModManagerCore(unittest.TestCase):
                 if i % 70 == 0 and not broken_cache:
                     http._memory.clear()  # the app was started again: what it sent before still counts
             busiest = max(sum(t <= x < t + 60 for x in sent) for t in sent)
-            self.assertEqual(busiest, http.PER_MINUTE)
-            self.assertLess(http.PER_MINUTE, 50)
+            self.assertLessEqual(busiest, 20)
+            self.assertGreaterEqual(min(b - a for a, b in zip(sent, sent[1:])), 3)  # no bursts
             n = len(sent)
             before = now[0]
             for _ in range(200):
@@ -728,7 +1052,7 @@ class TestSPTModManagerCore(unittest.TestCase):
 
         from spt_stash.catalog import http
 
-        for code, body, says in ((429, b'{"code": "RATE_LIMITED"}', "The Forge asked us to wait about 60 minutes."),
+        for code, body, says in ((429, b'{"code": "RATE_LIMITED", "message": "Too <b>many</b> requests."}', 'The Forge asked us to wait about 60 minutes. It said: "Too b many /b requests."'),
                                  (403, b'{"code": "API_BANNED"}', "The Forge banned your network")):
             self._own_request_log()
 
@@ -742,6 +1066,7 @@ class TestSPTModManagerCore(unittest.TestCase):
                 http._memory.clear()
             self.assertTrue(str(got.exception).startswith(says), str(got.exception))
             self.assertEqual(len(sent), 1)
+            self.assertEqual(json.loads((paths.CACHE_DIR / "forge_requests.json").read_text())["block"]["last_300s"], 1)
             now[0] += 3601
             with self.assertRaises(http.ForgeBusy):
                 http.urlopen_retry("https://sp-mod.com/api/v0/mods")
@@ -762,12 +1087,44 @@ class TestSPTModManagerCore(unittest.TestCase):
             http.urlopen_with_certs("https://sp-mod.com/api/v0/mods")
         self.assertEqual(len(sent), http.PER_MINUTE)
 
+    def test_every_kind_of_pause_is_named(self):
+        from spt_stash.catalog import http
+
+        self._own_request_log()
+        now, _sent = self._forge_clock()
+        url, notes = "https://sp-mod.com/api/v0/mods", []
+        tick = http.time.sleep
+
+        def sleep(s):
+            notes.append(http.pause_note())
+            tick(s)
+
+        with mock.patch.object(http.time, "sleep", sleep):
+            for _ in range(5):
+                http.urlopen_with_certs(url)
+            self.assertEqual(set(notes), {""})  # the usual seconds in between
+            notes.clear()
+            with mock.patch.object(http, "PER_MINUTE", 2):
+                http.urlopen_with_certs(url)
+        self.assertEqual(notes[-1], "Going slowly to stay under the Forge's limit")
+        self.assertEqual(http.pause_note(), "")  # gone once it goes on
+        with http._waiting(now[0] + 20):
+            self.assertEqual(http.pause_note(), "The Forge asked us to wait 20s")
+        with mock.patch.object(http, "PER_DAY", 6):
+            self.assertEqual(http.pause_note(), "Paused to stay under the Forge's daily limit. Back in about 24 hours")
+        http._pause(url, 3600)
+        self.assertEqual(http.pause_note(), "The Forge asked us to pause. Back in about 60 minutes")
+        http._pause(url, 3600, "ban")
+        self.assertIn("banned your network for now", http.pause_note())
+        now[0] += 3601
+        self.assertEqual(http.pause_note(), "")
+
     def test_two_running_copies_share_one_limit(self):
         import subprocess
 
         log = self._own_request_log()
         code = ("import sys; from pathlib import Path; from spt_stash import paths; from spt_stash.catalog import http; "
-                "paths.CACHE_DIR = Path(sys.argv[1]); http._urlopen = lambda *a: None; "
+                "paths.CACHE_DIR = Path(sys.argv[1]); http.PER_MINUTE = 6000; http._urlopen = lambda *a: None; "
                 "[http.urlopen_with_certs('https://sp-mod.com/api/v0/mods') for _ in range(15)]")
         root = Path(__file__).resolve().parent.parent
         copies = [subprocess.Popen([sys.executable, "-c", code, str(log.parent)], cwd=root) for _ in range(2)]
@@ -1565,6 +1922,60 @@ class TestSPTModManagerCore(unittest.TestCase):
             now[0] += F.STALE_TTL
             self.assertIsNone(F.last_releases(5, "SPT 4.1.6"))  # a day later: the offline result is better
         F.clear_cache()
+
+    def test_batched_update_check(self):
+        import urllib.parse
+
+        from spt_stash.catalog import forgecompat as F
+
+        cur = lambda i, v: {"id": 1, "mod_id": i, "name": f"M{i}", "version": v}  # noqa: E731
+        new = lambda v, link: {"id": 2, "version": v, "link": link, "spt_versions": ["4.1.6"]}  # noqa: E731
+        data = {  # shaped like a real answer
+            "spt_version": "4.1.6",
+            "updates": [{"current_version": cur(1, "1.0.0"), "recommended_version": new("1.1.0", "https://sp-mod.com/mod/download/1/m/1.1.0/9"), "update_reason": "newer_version_available"},
+                        {"current_version": cur(6, "1.0.0"), "recommended_version": new("1.1.0", "https://evil.example/x")},
+                        {"current_version": cur(99, "1.0.0"), "recommended_version": new("1.1.0", "https://sp-mod.com/mod/download/99/m/1.1.0/9")}],
+            "blocked_updates": [{"current_version": cur(2, "1.0.0"), "latest_version": {"id": 3, "version": "3.0.0"}, "block_reason": "dependency_constraint_violation",
+                                 "blocking_mods": [{"mod_id": 3, "mod_name": "M3", "current_version": "2.0.0", "constraint": "^1.0.0"}]}],
+            "up_to_date": [cur(3, "2.0.0")],
+            "incompatible_with_spt": [{**cur(4, "1.0.0"), "reason": "no_version_for_spt", "latest_compatible_version": None}],
+        }
+        installed, calls = {1: "1.0.0", 2: "1.0.0", 3: "2.0.0", 4: "1.0.0", 5: "1.0.0", 6: "1.0.0", 7: "1,8:2"}, []
+
+        def forge(body):
+            return mock.patch.object(F, "urlopen_retry", lambda url, **k: calls.append(url) or mock.Mock(read=lambda: json.dumps(body).encode()))
+
+        ask = lambda i, have=installed, **k: F.update_answer(i, have.get(i), "SPT 4.1.6", have, **k)  # noqa: E731
+        F.clear_cache()
+        self.addCleanup(F.clear_cache)
+        with forge({"success": True, "data": data}):
+            self.assertEqual(F.check_updates(installed, "SPT 4.1.6"), {1, 2, 3, 4})
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(calls[0]).query))
+            self.assertEqual((len(calls), q), (1, {"mods": "1:1.0.0,2:1.0.0,3:2.0.0,4:1.0.0,5:1.0.0,6:1.0.0", "spt_version": "4.1.6"}))  # 7 would spoil the list
+            self.assertEqual(ask(1), [{"version": "1.1.0", "link": "https://sp-mod.com/mod/download/1/m/1.1.0/9"}])
+            self.assertEqual((ask(2)[0]["version"], ask(2)[0]["blocked_by"][0]["name"]), ("3.0.0", "M3"))
+            self.assertEqual((ask(3)[0]["version"], ask(4)), ("2.0.0", []))
+            self.assertEqual([ask(i) for i in (5, 6, 7)], [None] * 3)  # left out, a foreign link, never asked
+            self.assertIsNone(F.update_answer(99, "1.0.0", "SPT 4.1.6", installed))  # nobody asked about it
+            # an answer is for that version on that SPT; a blocked one only while the mod in the way is the same
+            self.assertIsNone(F.update_answer(1, "1.1.0", "SPT 4.1.6", installed))
+            self.assertIsNone(F.update_answer(1, "1.0.0", "SPT 5.0.1", installed))
+            self.assertIsNone(ask(2, {**installed, 3: "2.1.0"}))
+            self.assertIsNone(ask(2, {2: "1.0.0"}))
+            with mock.patch.object(F, "RELEASES_TTL", -1):
+                self.assertIsNone(ask(1, fresh=True))
+                self.assertIsNotNone(ask(1))
+            calls.clear()
+            self.assertIsNotNone(F.check_updates({i: "1.0.0" for i in range(1, 251)}, "SPT 4.1.6"))
+            self.assertEqual(len(calls), 3)  # 100 at a time
+            calls.clear()
+            self.assertEqual((F.check_updates({}, "SPT 4.1.6"), F.check_updates(installed, None)), (None, None))
+            self.assertEqual(calls, [])
+        F.clear_cache()
+        for bad in ({"success": False}, {"success": True, "data": {}}, {"success": True, "data": dict(data, updates=[{"nope": 1}])}, []):
+            with forge(bad):
+                self.assertIsNone(F.check_updates(installed, "SPT 4.1.6"))
+            self.assertIsNone(ask(1))
 
     def test_refined_update_compares_a_detected_version_on_its_numeric_core(self):
         import types

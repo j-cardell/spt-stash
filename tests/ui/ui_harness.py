@@ -1276,6 +1276,10 @@ for b in w.dep_popup.findChildren(QPushButton):
 pump(0.5)
 # Fika Server is still missing (the Install click above only queued a download, nothing was fetched), so the pill stays 'Needs 1'
 check("it can be ignored again (toggle works both ways)", load_config().get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
+for m_ in w.all_installed_mods:  # as if the earlier audits had saved nothing
+    meta_ = load_mod_meta(m_["staged_path"])
+    if meta_ and meta_.pop("forge", None):
+        save_mod_meta(m_["staged_path"], meta_)
 REFUSE.add(P0_ID)  # the Forge rate-limits the app
 DIALOGS.clear()
 w.audit_installed_dependencies()
@@ -1784,6 +1788,7 @@ from PySide6.QtGui import QCloseEvent  # noqa: E402
 
 from spt_stash.catalog import forgecompat as FC  # noqa: E402
 from spt_stash.staging.metadata import save_mod_meta as save_meta  # noqa: E402
+from spt_stash.version import version_key  # noqa: E402
 
 FORGE = {"ids": {}, "rel": {}, "mode": "ok", "hold": False}  # ids: {"4.1.6": [mod ids]}, rel: {(mod id, "4.1.6"): [versions]}
 REQS = []
@@ -1797,6 +1802,30 @@ class FakeApi:
         return self._b
 
 
+def fake_updates(url):
+    """The Forge's answer about all installed mods at once, from the same FORGE["rel"] as the one per mod."""
+    import urllib.parse
+
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+    data = {"spt_version": q["spt_version"], "updates": [], "blocked_updates": [], "up_to_date": [], "incompatible_with_spt": []}
+    for i, v in (p.split(":") for p in q["mods"].split(",")):
+        i = int(i)
+        if i in FORGE.get("left_out", ()):
+            continue
+        cur = {"id": 1, "mod_id": i, "guid": f"g{i}", "name": f"m{i}", "version": v}
+        best = max(FORGE["rel"].get((i, q["spt_version"]), []), key=version_key, default=None)
+        if best is None:
+            data["incompatible_with_spt"].append({**cur, "reason": "no_version_for_spt", "latest_compatible_version": None})
+        elif version_key(best) <= version_key(v):
+            data["up_to_date"].append({**cur, "spt_versions": [q["spt_version"]]})
+        elif i in FORGE.get("blocked", {}):
+            data["blocked_updates"].append({"current_version": cur, "latest_version": {"id": 2, "version": best, "spt_versions": []}, "block_reason": "dependency_constraint_violation",
+                                            "blocking_mods": [FORGE["blocked"][i]]})
+        else:
+            data["updates"].append({"current_version": cur, "recommended_version": {"id": 2, "version": best, "link": f"https://sp-mod.com/mod/download/{i}/slug/{best}"}, "update_reason": "newer_version_available"})
+    return data
+
+
 def fake_forge(url, timeout=8, tries=1, on_wait=None, stop=None):
     REQS.append(url)
     time.sleep(FORGE.get("delay", 0))  # a slow socket: it does not look at `stop`
@@ -1808,6 +1837,8 @@ def fake_forge(url, timeout=8, tries=1, on_wait=None, stop=None):
         raise OSError("Forge unreachable")
     if FORGE["mode"] == "garbage":
         return FakeApi(b"<html>maintenance</html>")
+    if "/mods/updates?" in url:
+        return FakeApi({"success": True, "data": fake_updates(url)})
     page = int(re.search(r"[?&]page=(\d+)", url).group(1))
     m = re.search(r"/api/v0/mods\?filter\[spt_version\]=([\d.]+)&per_page=100", url)
     if m:
@@ -1840,6 +1871,10 @@ def idle():
 
 def n_version_reqs():
     return len([u for u in REQS if "/versions" in u])
+
+
+def n_update_reqs():
+    return len([u for u in REQS if "/mods/updates?" in u])
 
 
 def stage_mod(e_, version, folder=None):
@@ -1888,7 +1923,7 @@ check("a normal update targets the newest compatible release", w.update_info.get
 check("no compatible release: not offered, and named as not compatible", "Forge Beta" not in w.update_info and w.update_summary["no_compatible"] == ["Forge Beta"] and "not compatible with your SPT version: Forge Beta" in w.chip_updates.toolTip(), (list(w.update_info), w.update_summary.get("no_compatible"), w.chip_updates.toolTip()))
 check("newest compatible release is not newer than the installed one: not offered, not blamed on SPT either", "Forge Gamma" not in w.update_info and "Forge Gamma" not in w.chip_updates.toolTip(), (list(w.update_info), w.chip_updates.toolTip()))
 check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 2" and w.btn_update_all.text() == "Update All (2)", (w.chip_updates.text(), w.btn_update_all.text()))
-check("one versions request per candidate mod (4), the paged 4-release answer took 2 pages: 5 in all", n_version_reqs() == 5, REQS)
+check("one request for all four, none per mod", (n_update_reqs(), n_version_reqs()) == (1, 0), REQS)
 before, starts, _run_forge = len(REQS), [], w.run_forge
 w.run_forge = lambda *a, **k: (starts.append(1), _run_forge(*a, **k))[1]
 for _ in range(3):
@@ -1928,6 +1963,24 @@ wait_for(lambda: any("/7304/" in u for u in FETCHED), 30)
 pump(3)
 check("Update All downloads only the chosen release links (Delta 2.0.0), never Beta/Gamma, never a 3.0.0", any(u.endswith("/7304/slug/2.0.0") for u in FETCHED) and not any(("/7302/" in u or "/7303/" in u or "3.0.0" in u) for u in FETCHED), FETCHED)
 check("a refined update needs no further Forge request to download", len(REQS) == n0, REQS[n0:])
+
+# a mod the Forge leaves out of that answer is asked about by itself; an update that would break another mod is held back
+FORGE["left_out"], FORGE["blocked"] = {7301}, {7304: {"mod_id": 7303, "mod_name": "Forge Gamma", "current_version": "2.0.0", "constraint": "^1.0.0", "incompatible_with": "2.0.0"}}
+setup_updates("ok")
+idle()
+check("a mod left out of the answer gets its own lookup, only that one", n_update_reqs() == 1 and n_version_reqs() == 2 and all("/mod/7301/" in u for u in REQS if "/versions" in u) and w.update_info.get("Forge Alpha", {}).get("latest") == "2.0.0", REQS)
+held_ = "Held back: Forge Delta 2.0.0 would break Forge Gamma."
+check("an update that would break another mod is not offered, and the tooltip says which one", "Forge Delta" not in w.update_info and held_ in w.chip_updates.toolTip() and w.chip_updates.text().strip() == "Updates 1", (list(w.update_info), w.chip_updates.toolTip()))
+toasts.clear()
+w.check_installed_mod_updates()
+check("...and so does Check Updates", toasts and held_ in toasts[-1], toasts)
+n0 = len(REQS)
+FORGE["blocked"] = {}
+stage_mod(FG, "2.1.0")  # the mod in the way is another version now
+w.load_installed_mods()
+idle()
+check("once the mod in the way changes the Forge is asked again, and the update is offered", len(REQS) == n0 + 1 and w.update_info.get("Forge Delta", {}).get("latest") == "2.0.0" and "Held back" not in w.chip_updates.toolTip(), (REQS[n0:], list(w.update_info)))
+FORGE["left_out"] = set()
 
 # --- B: the Forge is down / answers rubbish: today's behavior, quietly
 for mode in ("down", "garbage"):
@@ -2246,7 +2299,7 @@ FC.RELEASES_TTL = -1  # everything has expired
 w.refresh_update_badges()
 check("expired answers still drive the badges at once (no flash back to the catalog latest)", w.update_info["Forge Alpha"]["latest"] == "2.0.0" and "Forge Beta" not in w.update_info and w.chip_updates.text().strip() == "Updates 2", (w.update_info.get("Forge Alpha"), w.chip_updates.text()))
 idle()
-check("one refresh round, no storm (5 requests for the four mods)", len(REQS) - n0 == 5, REQS[n0:])
+check("one refresh round, no storm (1 request for the four mods)", len(REQS) - n0 == 1, REQS[n0:])
 FC.RELEASES_TTL = 15 * 60
 n0 = len(REQS)
 w.refresh_update_badges()
@@ -2286,7 +2339,7 @@ idle()
 check("...and when it answers again", "Forge Alpha" not in w.update_info, list(w.update_info))
 
 # the refresh result redraws the table without losing the scroll position
-FORGE["delay"] = 0.4  # slow answers: the refine finishes after we have scrolled
+FORGE["delay"] = 3  # a slow answer: the refine finishes after we have scrolled
 setup_updates("ok", extra=25)
 go(0)
 pump(0.3)
@@ -2446,6 +2499,9 @@ check("A: the dependency index sees A's mod (and remembers it for a moment)", ch
 w.dep_issues = {"Mod Only A": {"missing": [], "disabled": [], "ignored": []}}  # an audit result of A
 PLOG.unlink(missing_ok=True)
 DIALOGS.clear()
+asked_needs = []
+w.needs_timer = mw.QTimer(w)
+w.needs_timer.timeout.connect(lambda: (w.needs_timer.stop(), asked_needs.append(paths.STAGED_CLIENT)))
 INPUT[:] = [("  Install B ", True), str(SPT_B)]
 ANSWER["question"] = QMessageBox.Yes
 w.act_profile_new.trigger()
@@ -2460,6 +2516,8 @@ check("B: the Installed tab shows only B's mod, and A's update does not follow",
 check("B: SPT version everywhere (sidebar, Browse label)", w.installed_spt_ver == "SPT 5.0.0" and w.lbl_profile_spt.text() == "SPT 5.0.0" and w.combo_version.itemText(0) == "My SPT (5.0.0)", (w.installed_spt_ver, w.lbl_profile_spt.text()))
 idle()
 check("B: Browse lists what the Forge has for 5.0.0, not A's", w.forge_ids == {7001} and shown() == ["Five Only Mod"], (w.forge_ids, shown()))
+check("B: what its mods need is asked within seconds", wait_for(lambda: asked_needs, 6) and asked_needs == [SPT_B / ".staged/client"], asked_needs)
+w.needs_timer = None
 check("B: A's mod is not found by the dependency check (its cached index is dropped), and A's audit result is gone", check_dep_status("Mod Only A", MA["link"])[0] == "MISSING" and check_dep_status("Mod Only B", MB["link"])[0] == "ENABLED" and w.dep_issues == {}, (check_dep_status("Mod Only A", MA["link"]), w.dep_issues))
 check("B: no presets of A, no ignored dependencies of A", w.list_presets.count() == 0 and depissues.ignored_deps() == set() and w.dep_issues == {}, (w.list_presets.count(), depissues.ignored_deps()))
 check("B: its presets go to their own folder under presets/profiles/", CFGM.presets_dir() != paths.PRESETS_DIR and CFGM.presets_dir().parent == paths.PRESETS_DIR / "profiles")
@@ -2519,7 +2577,7 @@ busy = _Busy()
 busy.start()
 w.downloader_thread = busy
 d = blocked("a download is running", lambda: w.switch_profile("Default"))
-check("...and it says so", d and "download or install" in d["text"], d)
+check("...and it says so", d and "download, install or export" in d["text"], d)
 busy.quit()
 busy.terminate()
 busy.wait(3000)
@@ -2551,7 +2609,7 @@ check("A: Browse is for 4.1.6 again with the Forge's answer for 4.1.6 only", w.f
 check("A: Installed tab and update are back", row_now("Mod Only A") is not None and row_now("Mod Only B") is None and "Mod Only A" in w.update_info, (names_now(), list(w.update_info)))
 check("A: update target comes from the Forge's answer for 4.1.6 (the 5.0.0 one is not used)", w.update_info.get("Mod Only A", {}).get("latest") == "2.0.0", w.update_info.get("Mod Only A"))
 check("A: ignored dependencies and presets are A's", depissues.ignored_deps() == ignore_a and w.list_presets.count() == len(old_presets) + 1 and paths.STAGED_CLIENT == SPT / ".staged/client")
-check("the Forge's release answer is kept per SPT version", FC.last_releases(7401, "SPT 4.1.6") is not None and [r["version"] for r in FC.compatible_releases(7401, "SPT 5.0.0")] == ["9.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 4.1.6")] == ["2.0.0"])
+check("the Forge's release answer is kept per SPT version", [r["version"] for r in FC.update_answer(7401, w.update_summary["installed"][7401], "SPT 4.1.6", {})] == ["2.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 5.0.0")] == ["9.0.0"] and [r["version"] for r in FC.compatible_releases(7401, "SPT 4.1.6")] == ["2.0.0"])
 w.launch_spt()
 check("Launch SPT in A ran A's launcher", wait_for(lambda: "launcher-A" in PLOG.read_text(), 10), PLOG.read_text())
 proc = w.start_server()
@@ -2931,7 +2989,7 @@ check("Alpha is now offered, at the Forge's newest compatible release (not the c
 check("Beta (newest compatible is the installed one), Gamma (none) and Delta (user skipped it) are not offered", set(w.update_info) == {"Hidden Alpha"}, list(w.update_info))
 check("the tooltip no longer blames Alpha on SPT but still names the others", "Hidden Alpha" not in w.chip_updates.toolTip() and all(n in w.chip_updates.toolTip() for n in ("Hidden Beta", "Hidden Gamma")), w.chip_updates.toolTip())
 check("chip and Update All count what is really offered", w.chip_updates.text().strip() == "Updates 1" and w.btn_update_all.text() == "Update All (1)", (w.chip_updates.text(), w.btn_update_all.text()))
-check("one request per mod with a newer catalog release (4): Alpha, Delta need none more than that", n_version_reqs() == 4, REQS)
+check("one request for all of them", (n_update_reqs(), n_version_reqs()) == (1, 0), REQS)
 GOT = []
 real_queue = w.start_dependency_queue_download
 w.start_dependency_queue_download = lambda queue, target: GOT.append(queue)
@@ -2939,7 +2997,7 @@ w.update_all_mods()
 check("Update All queues the 2.0.0 release of Alpha and nothing else", len(GOT) == 1 and [(q["title"], q["version"]) for q in GOT[0]] == [("Hidden Alpha", "2.0.0")] and GOT[0][0]["download_url"].endswith("/7311/slug/2.0.0"), GOT)
 w.start_dependency_queue_download = real_queue
 w.load_installed_mods()
-check("a reload offers Alpha at once from the Forge's cached answer (no second round of requests)", set(w.update_info) == {"Hidden Alpha"} and n_version_reqs() == 4, (list(w.update_info), n_version_reqs()))
+check("a reload offers Alpha at once from the Forge's cached answer (no second round of requests)", set(w.update_info) == {"Hidden Alpha"} and (n_update_reqs(), n_version_reqs()) == (1, 0), (list(w.update_info), REQS))
 alpha = next(m for m in w.all_installed_mods if m["name"] == "Hidden Alpha")
 from spt_stash.ui.tabs import installed as installed_tab  # noqa: E402
 
@@ -3120,7 +3178,7 @@ check("while the catalog is still loading no second sync starts", len(SYNC["crea
 w.tabs.setCurrentIndex(3)
 check("the activity is visible from another tab", w.activity.isVisible())
 w.tabs.setCurrentIndex(0)
-w.rss_thread.page.emit([SS_OLD] + list(CATALOG), {1, 2, 3}, 12)
+w.rss_thread.page.emit([SS_OLD] + list(CATALOG), ({1, 2}, {3}), 12)
 pump(0.1)
 check("a list that loads page by page shows how far it is", w.lbl_activity.text() == "Loading mods: 3 of 12" and (w.activity_bar.value(), w.activity_bar.maximum()) == (3, 12), w.lbl_activity.text())
 w.grab().save(str(OUT / "activity.png"))
@@ -3478,7 +3536,7 @@ w.browse_search.setText("")
 pump(0.3)
 
 # --- the mod page: it fits, whatever the mod and the window
-split_ = w.list_remote.parentWidget()
+split_ = w.list_remote.parentWidget().parentWidget()
 panel_ = w.web_detail
 
 
@@ -3657,8 +3715,8 @@ def fake41(url, timeout=8, tries=1, on_wait=None, stop=None):
     if "/spt/versions" in url:
         rows_ = [{"version": v, "mod_count": 3} for v in ("4.0.13", "4.1.6", "5.0.1", "3.11.4")]
     elif "/mods?" in url:
-        m = re.search(r"filter\[spt_version\]=([\d.]+)", url)
-        rows_ = sorted(API41[m.group(1) if m else "all"], key=lambda x: x["updated_at"], reverse=True)
+        m = re.search(r"filter\[spt_version\]=~(\d+\.\d+)\.0", url)  # the whole line
+        rows_ = sorted(API41[next(k for k in API41 if k.startswith(m.group(1) + ".")) if m else "all"], key=lambda x: x["updated_at"], reverse=True)
     else:
         raise OSError("not here")
     return FakeApi({"success": True, "data": rows_[(page - 1) * 2:page * 2], "meta": {"last_page": -(-len(rows_) // 2), "total": len(rows_)}})
@@ -3707,10 +3765,10 @@ w.set_installed_spt_ver("SPT 4.1.6")
 w.fetch_remote_mods()
 w.set_installed_spt_ver("SPT 4.1.6")  # and again while it loads
 settled()
-pages_ = [u for u in GATE["urls"] if "/mods?" in u and "filter[spt_version]=4.1.6" in u]
+pages_ = [u for u in GATE["urls"] if "/mods?" in u and "filter[spt_version]=~4.1.0" in u]
 check("the list of your version is read once, not once more for its ids", len(pages_) == 3 and len(set(pages_)) == 3 and w.forge_ids == {801, 802, 803, 804, 805, 806}, (pages_, w.forge_ids))
 (paths.CACHE_DIR / "scopes.bak").unlink()
-check("#41 only your version was asked for", all("filter[spt_version]=4.1.6" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
+check("#41 only your version was asked for", all("filter[spt_version]=~4.1.0" in u for u in GATE["urls"] if "/mods?" in u), GATE["urls"])
 check("#41 the dropdown lists yours, then all, then the others newest first", [w.combo_version.itemText(i) for i in range(w.combo_version.count())] == ["My SPT (4.1.6)", "All versions (bigger download)", "SPT 5.0.1", "SPT 4.0.13", "SPT 3.11.4"], [w.combo_version.itemText(i) for i in range(w.combo_version.count())])
 SORTS = {"Newest": (806, 805, 804, 803, 802, 801), "Recently Updated": (801, 806, 805, 803, 804, 802), "Most Downloaded": (806, 805, 804, 803, 802, 801),
          "Most Favorited": (802, 803, 804, 805, 806, 801), "Most Endorsed": (801, 803, 804, 805, 806, 802)}
@@ -3773,7 +3831,484 @@ check("#41 with your version unknown the newest one is listed and named", w.comb
 settled()
 w.set_installed_spt_ver("SPT 4.1.6")
 settled()
+
+# Mods listed for another patch of the same line
+two41 = mod41(903, "~5.1.0", "2026-01-05", 0, 0)  # its newest release is for 5.1, the one before for 5.0.0
+two41["versions"][0]["version"] = "2.0.0"
+two41["versions"].append({"version": "1.0.0", "link": "https://sp-mod.com/mod/download/903/m903/1.0.0/1", "spt_version_constraint": "5.0.0"})
+API41["5.0.1"] = [mod41(901, "~5.0.0", "2026-01-01", 0, 0), mod41(902, "5.0.0", "2026-01-09", 0, 0), two41]
+RELS41 = {(903, "5.0.0"): ["1.0.0"]}
+
+
+def forge_near(url, **kw):
+    m = re.search(r"/mod/(\d+)/versions\?filter\[spt_version\]=([\d.]+)", url)
+    if not m:
+        return fake41(url, **kw)
+    GATE["urls"].append(url)
+    rows_ = [{"version": v, "link": f"https://sp-mod.com/mod/download/{m.group(1)}/m/{v}"} for v in RELS41.get((int(m.group(1)), m.group(2)), [])]
+    return FakeApi({"success": True, "data": rows_, "meta": {"last_page": 1, "total": len(rows_)}})
+
+
+def labels41():
+    return [w.list_remote.item(i).data(Qt.UserRole + 1) for i in range(w.list_remote.count())]
+
+
+FC.urlopen_retry = forge_near
+W41._write_json(W41._versions_file(), ["5.1.0", "5.0.1", "5.0.0", "4.1.6", "4.0.13", "3.11.4"])
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"5.0.1-RELEASE+731d7a2.20260918\x00")
+GATE["hold"] = 2
+w.set_installed_spt_ver("SPT 5.0.1")
+pick_spt("")
+may_ = "Marked for 5.0.0, may work"
+check("near: they are labeled from the first page on, also one whose newest release is for 5.1", wait_for(lambda: titles41() == nums(803, 903, 902), 10) and labels41() == [None, may_, may_], (titles41(), labels41()))
+GATE["hold"] = None
+settled()
+check("near: mods for 5.0.0 are listed on 5.0.1, after the ones marked for it, and say so", titles41() == nums(901, 903, 902) and labels41() == [None, may_, may_], (titles41(), labels41()))
+check("near: those rows are taller, for the extra line", w.list_remote.sizeHintForRow(1) > w.list_remote.sizeHintForRow(0))
+check("near: they don't count as fitting", w.forge_ids == {901}, w.forge_ids)
+go(2)
+w.list_remote.setCurrentRow(0)
+pump(0.3)
+check("near: a mod marked for yours keeps its plain Install", w.btn_download_mod.text() == "Install" and "hasn't marked" not in w.web_detail.toPlainText(), w.btn_download_mod.text())
+w.list_remote.setCurrentRow(1)
+pump(0.6)
+idle()
+check("near: the page explains it and the button says Install anyway", w.btn_download_mod.text() == "Install anyway" and "hasn't marked this for SPT 5.0.1, only for 5.0.0" in plain(w.web_detail.toPlainText()), (w.btn_download_mod.text(), plain(w.web_detail.toPlainText())))
+shot(w, "near_list")
+ANSWER["question"], ANSWER["seq"] = QMessageBox.No, []
+FETCHED.clear()
+DIALOGS.clear()
+w.start_mod_download()
+idle()
+pump(0.4)
+check("near: it asks first, and No installs nothing", any("Different SPT" in d["title"] for d in DIALOGS) and not FETCHED and w.btn_download_mod.text() == "Install anyway", ([d["title"] for d in DIALOGS], FETCHED))
+ANSWER["question"] = QMessageBox.Yes
+w.start_mod_download()
+wait_for(lambda: FETCHED, 20)
+check("near: Yes takes the release for 5.0.0, not the newest one, which is for 5.1", FETCHED == ["https://sp-mod.com/mod/download/903/m/1.0.0"], FETCHED)
+pump(1.5)
+RELS41[(902, "5.0.1")] = ["1.0.0"]  # an older release than the list shows does fit
+w.list_remote.setCurrentRow(2)
+check("near: the last one starts as Install anyway", w.btn_download_mod.text() == "Install anyway", w.btn_download_mod.text())
+pump(0.6)
+idle()
+pump(0.2)
+check("near: once the Forge names a release for yours it is a plain Install", w.btn_download_mod.text() == "Install" and "hasn't marked" not in w.web_detail.toPlainText(), w.btn_download_mod.text())
+pick_spt("5.0.0")
+settled()
+check("near: in the list for 5.0.0 they are ordinary rows", set(titles41()) == set(nums(901, 902, 903)) and labels41() == [None] * 3, (titles41(), labels41()))
+pick_spt("")
+settled()
+w.browse_search.setText("nothing like this")
+check("no results: the list says so instead of staying blank", w.no_match.isVisibleTo(w.tab_browse) and not w.list_remote.isVisibleTo(w.tab_browse) and w.lbl_no_match.text() == 'No mods match "nothing like this" for SPT 5.0.1.', w.lbl_no_match.text())
+pump(0.3)
+shot(w, "no_results")
+w.btn_all_versions.click()
+settled()
+check("no results: the button searches every version, where it is not offered again", w.combo_version.currentData() == "all" and w.no_match.isVisibleTo(w.tab_browse) and not w.btn_all_versions.isVisibleTo(w.no_match), w.lbl_no_match.text())
+w.browse_search.setText("")
+check("no results: clearing the search brings the list back", w.list_remote.isVisibleTo(w.tab_browse) and not w.no_match.isVisibleTo(w.tab_browse) and titles41())
+pick_spt("")
+settled()
+FC.clear_cache()
+for i_, folder_ in ((901, "MarkedMod"), (902, "NearMod")):
+    stage_mod({"title": f"Mod {i_}", "link": f"https://sp-mod.com/mod/{i_}/m{i_}"}, "1.0.0", folder=folder_)
+w.load_installed_mods()
+go(0)
+pump(0.5)
+pills_ = {n_["name"]: name_cell_pills(n_["name"]) for n_ in w.all_installed_mods}
+check("near: an installed mod that isn't marked for your SPT has a badge, the other has none", any("For 5.0.0" in p for n_, p in pills_.items() if "902" in n_ or "Near" in n_) and not any("For 5.0.0" in p for n_, p in pills_.items() if "901" in n_ or "Marked" in n_), pills_)
+shot(w, "near_installed")
+held_ = paths.STAGED_CLIENT / ".MarkedMod.gameroot/BepInEx/patchers"
+held_.mkdir(parents=True)
+(held_ / "Extra.dll").write_bytes(b"MZ")
+n_mods = len(w.all_installed_mods)
+w.load_installed_mods()
+pump(0.3)
+pills_ = {n_["name"]: name_cell_pills(n_["name"]) for n_ in w.all_installed_mods}
+check("game files: the mod that ships them has a badge, and its record isn't listed as a mod", len(w.all_installed_mods) == n_mods and sum("Game files" in p for p in pills_.values()) == 1, pills_)
+shot(w, "game_files")
+ANSWER["question"], ANSWER["seq"] = None, []
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+w.set_installed_spt_ver("SPT 4.1.6")
+settled()
 FC.urlopen_retry = real41
+
+# ================================================================================================
+section("25. Browse: pick several mods and download them together")
+
+
+def bulk_mod(i, **kw):
+    return {"title": f"Bulk {i}", "link": f"https://sp-mod.com/mod/{i}/bulk-{i}", "download_url": f"https://sp-mod.com/mod/download/{i}/bulk-{i}/1.0.0", "creator": "Someone", "version": "1.0.0",
+            "spt_version": "SPT 4.1.6", "spt_versions": ["4.1.6"], "spt_all": ["4.1.6"], "category": "QoL", "downloads": 1, "date": f"2026-01-{i - 1000:02d}", "author_url": "", "description": "<p>x</p>", **kw}
+
+
+BULK = [bulk_mod(i) for i in range(1001, 1007)] + [bulk_mod(1007, spt_version="SPT 4.1.5", spt_versions=["4.1.5"], spt_all=["4.1.5"])]
+BULKREQ, BULKDL, BULKBAD = [], [], set()
+
+
+def bulk_api(url, **kw):
+    import urllib.parse
+
+    BULKREQ.append(url)
+    if "/mods/dependencies?" not in url:
+        raise OSError("not in this test")
+    if FORGE.get("nodeps"):
+        raise OSError("down")
+    asked_ = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))["mods"].split(",")
+    dep_ = {"id": 1099, "name": "Bulk Lib", "slug": "bulk-lib", "dependencies": [], "latest_compatible_version": {"version": "3.0.0", "link": "https://sp-mod.com/mod/download/1099/bulk-lib/3.0.0"}}
+    return FakeApi({"success": True, "data": {p: [dep_] if p.startswith("1001:") else [] for p in asked_}})
+
+
+def bulk_download(url, timeout=10, tries=1, on_wait=None, stop=None):
+    import zipfile as zf_
+
+    i = url.split("/download/")[1].split("/")[0]
+    BULKDL.append(int(i))
+    if int(i) in BULKBAD:
+        raise OSError("refused")
+    buf = io.BytesIO()
+    with zf_.ZipFile(buf, "w") as z_:
+        z_.writestr(f"SPT_Runtime/user/mods/Bulk{i}/a.dll" if i == "1002" else f"BepInEx/plugins/Bulk{i}/Bulk{i}.dll", b"MZ")
+    res = FakeDownload.__new__(FakeDownload)
+    res.url, res._b, res.headers = url, io.BytesIO(buf.getvalue()), {"Content-Disposition": f'attachment; filename="bulk{i}.zip"'}
+    return res
+
+
+def ticked():
+    return sorted(i.data(Qt.UserRole)["title"] for i in w.list_remote.selectedItems())
+
+
+def bulk_reset():
+    reset_sandbox()
+    paths.ensure_dirs()
+    DIALOGS.clear()
+    toasts.clear()
+    BULKREQ.clear()
+    BULKDL.clear()
+    BULKBAD.clear()
+    FC.clear_cache()
+    deps36._index_cache = (0.0, {})
+    w.load_installed_mods()
+    w.remote_mods, w.near_ids = list(BULK), {1007}
+    w.forge_ids = w.scope_ids = {1001, 1002, 1003, 1004, 1005, 1006}
+    w.first_load = False
+    w.filter_remote_mods()
+
+
+def bulk_wait():
+    return wait_for(lambda: not w.dep_bulk and not w.installing, 60)
+
+
+saved25 = (FC.urlopen_retry, SW.urlopen_retry, deps36.api_get, w.toast.success, w.toast.info)
+FC.urlopen_retry, SW.urlopen_retry, deps36.api_get = bulk_api, bulk_download, FC.api_get
+w.toast.success = w.toast.info = lambda m, *a, **k: toasts.append(m)
+w.__dict__.pop("start_dependency_queue_download", None)
+ANSWER["question"], ANSWER["seq"] = None, []
+w.installed_spt_ver = "SPT 4.1.6"
+w.combo_version.blockSignals(True)
+w.combo_version.setCurrentIndex(0)
+w.combo_version.blockSignals(False)
+go(2)
+w.browse_search.setText("")
+bulk_reset()
+check("several: the download buttons only show while selecting", w.btn_pick.isVisibleTo(w.tab_browse) and not w.btn_pick_stash.isVisibleTo(w.tab_browse))
+w.btn_pick.click()
+stage_mod(BULK[4], "1.0.0", folder="Bulk1005")  # already in the stash
+deps36._index_cache = (0.0, {})
+w.list_remote.item(5).setSelected(True)
+w.list_remote.item(4).setSelected(True)
+pump(0.6)
+check("several: clicks tick mods and ask the Forge nothing", len(ticked()) == 2 and not BULKREQ and w.lbl_picked.text() == "2 selected", (ticked(), BULKREQ))
+w.browse_search.setText("1003")
+pump(0.5)
+w.list_remote.item(0).setSelected(True)
+w.browse_search.setText("")
+pump(0.5)
+check("several: the selection stays while searching", w.lbl_picked.text() == "3 selected" and len(ticked()) == 3, (w.lbl_picked.text(), ticked()))
+w.btn_pick_none.click()
+w.btn_pick_all.click()
+check("several: Select all leaves out what is in the stash and what isn't marked for this SPT", ticked() == ["Bulk 1001", "Bulk 1002", "Bulk 1003", "Bulk 1004", "Bulk 1006"], ticked())
+shot(w, "browse_several")
+ANSWER["question"] = QMessageBox.No
+w.btn_pick_stash.click()
+check("several: it asks first", wait_for(lambda: DIALOGS, 10) and "5 mods" in DIALOGS[-1]["text"] and "Bulk Lib" in DIALOGS[-1]["text"], DIALOGS)
+pump(0.3)
+check("several: No downloads nothing and keeps the selection", not BULKDL and len(w.picked) == 5 and w.btn_pick_stash.isEnabled() and not w.installing, (BULKDL, len(w.picked), w.installing))
+ANSWER["question"] = None
+BULKREQ.clear()
+w.btn_pick_stash.click()
+wait_for(lambda: w.dep_bulk, 10)
+check("several: Stop shows and the profile can't be switched while it runs", w.btn_pick_stop.isVisibleTo(w.tab_browse) and not w.btn_pick_stash.isVisibleTo(w.tab_browse) and w._profile_switch_blocker() is not None)
+bulk_wait()
+live_ = lambda n: (paths.CLIENT_MODS_DIR / n).exists() or (paths.SERVER_MODS_DIR / n).exists()  # noqa: E731
+staged_ = lambda n: (paths.STAGED_CLIENT / n).exists() or (paths.STAGED_SERVER / n).exists()  # noqa: E731
+all25 = [f"Bulk{i}" for i in (1001, 1002, 1003, 1004, 1006, 1099)]
+check("several: Download only puts all of them and what they need in the stash, turned off", all(staged_(n) and not live_(n) for n in all25), [(n, staged_(n), live_(n)) for n in all25])
+check("several: one request to the API for all of them, and each file once", len(BULKREQ) == 1 and sorted(BULKDL) == [1001, 1002, 1003, 1004, 1006, 1099], (BULKREQ, BULKDL))
+check("several: nothing is left selected, and it says they are off", not w.picked and "turned off" in toasts[-1], (list(w.picked), toasts))
+
+bulk_reset()
+BULKBAD.add(1003)
+w.btn_pick_all.click()
+w.btn_pick_enable.click()
+wait_for(lambda: w.dep_bulk, 10)
+bulk_wait()
+check("several: Download and enable turns them on", all(live_(f"Bulk{i}") for i in (1001, 1002, 1004, 1005, 1006, 1099)))
+check("several: one that fails is named, the rest go on, and it stays selected", "Bulk 1003" in DIALOGS[-1]["text"] and "6 of 7" in DIALOGS[-1]["text"] and ticked() == ["Bulk 1003"], (DIALOGS[-1], ticked()))
+
+bulk_reset()
+BULKBAD.update(range(1001, 1100))
+FORGE["nodeps"] = True
+w.btn_pick_all.click()
+w.btn_pick_stash.click()
+wait_for(lambda: w.dep_bulk, 10)
+bulk_wait()
+check("several: without an answer about dependencies it says so", any("didn't say what they need" in d["text"] for d in DIALOGS), DIALOGS)
+check("several: three failed downloads in a row stop it", len(BULKDL) == 3 and "3 more were not tried" in DIALOGS[-1]["text"] and len(w.picked) == 6, (BULKDL, DIALOGS[-1]))
+
+bulk_reset()
+FORGE["nodeps"] = False
+w.btn_pick_all.click()
+w.btn_pick_stash.click()
+wait_for(lambda: BULKDL, 10)
+w.btn_pick_stop.click()
+bulk_wait()
+check("several: Stop ends it after the current mod", len(BULKDL) == 1 and "Stopped. 1 of 7" in toasts[-1], (BULKDL, toasts))
+w.btn_pick.click()
+check("several: Done goes back to opening one mod at a time", not w.btn_pick_stash.isVisibleTo(w.tab_browse) and not w.list_remote.selectedItems())
+w.list_remote.setCurrentRow(0)
+check("...and a click opens it again", w.detail_action_card.isVisibleTo(w.tab_browse))
+w.list_remote.clearSelection()
+FC.urlopen_retry, SW.urlopen_retry, deps36.api_get, w.toast.success, w.toast.info = saved25
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+w.load_installed_mods()
+
+# ================================================================================================
+section("26. Export mods as .zip and drop them back in")
+import zipfile as zf26  # noqa: E402
+
+go(0)
+NAS = OUT / "nas"
+NAS.mkdir(exist_ok=True)
+for n_ in ("ExpOne", "ExpTwo"):
+    stage_mod({"title": n_, "link": "", "creator": "Ann"}, "1.2.0", folder=n_)
+w.load_installed_mods()
+w.deselect_all_installed_mods()
+check("export: the button needs a selection", not w.btn_bulk_export.isEnabled())
+w.select_all_installed_mods()
+w.update_bulk_actions_bar()
+pump(0.2)
+shot(w, "export_bar")
+real_dir, toast26 = QFileDialog.getExistingDirectory, w.toast.success
+QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(NAS))
+toasts26, DIALOGS[:] = [], []
+w.toast.success = lambda m, *a, **k: toasts26.append(m)
+n26 = len(w.all_installed_mods)
+w.btn_bulk_export.click()
+check("export: it can be stopped, and the profile can't be switched meanwhile", w.btn_bulk_export.text() == "Stop Export")
+wait_for(lambda: w.export_thread is None, 60)
+zips = sorted(NAS.rglob("*.zip"))
+check("export: one .zip per mod, in a folder with the profile's name", len(zips) == n26 and {z.parent.name for z in zips} == {CFGM.active_profile_name()} and not DIALOGS, (zips, DIALOGS, n26))
+check("export: says where they are and the button is back", toasts26 and str(NAS) in toasts26[-1] and w.btn_bulk_export.text() == "Export Selected", toasts26)
+check("export: the details are in it", any(json.loads(zf26.ZipFile(z).read("spt-stash.json"))["parts"].get("client/ExpOne", {}).get("title") == "ExpOne" for z in zips))
+check("export: the folder is remembered", CFGM.load_config().get("export_dir") == str(NAS))
+QFileDialog.getExistingDirectory, w.toast.success = real_dir, toast26
+stage_mod({"title": "ExpForge", "link": "https://sp-mod.com/mod/2601/expforge"}, "1.0.0", folder="ExpForge")
+w.load_installed_mods()
+w.deselect_all_installed_mods()
+w.selected_mod_keys = {m["name"] for m in w.all_installed_mods if "ExpForge" in m["name"]}
+w.update_bulk_actions_bar()
+QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(OUT / "nas2"))
+import spt_stash.staging.needs as EX26  # noqa: E402
+
+real_fetch26 = EX26.fetch_dependencies_of
+
+
+def down26(*a, **k):
+    raise OSError("down")
+
+
+EX26.fetch_dependencies_of = down26
+w.btn_bulk_export.click()
+wait_for(lambda: w.export_thread is None, 60)
+check("export: says when the Forge couldn't name the dependencies", DIALOGS and "didn't say what 1 of them need" in DIALOGS[-1]["text"], DIALOGS)
+ASKED26 = []
+
+
+def up26(pairs, spt, tries=1):
+    ASKED26.append(list(pairs))
+    return {p: [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}] for p in pairs if p[0] == 2601}
+
+
+EX26.fetch_dependencies_of = up26
+stage_mod({"title": "ExpGone", "link": "https://sp-mod.com/mod/2602/expgone"}, "1.0.0", folder="ExpGone")
+w.installed_spt_ver = "SPT 4.1.6"
+for _ in range(3):
+    installed_tab.remember_needs(w)
+    wait_for(lambda: not w.needs_running, 20)
+    pump(0.2)
+check("needs: saved in the stash with one request, and nothing is asked twice", len(ASKED26) == 1 and load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]["dependencies"] == [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}], ASKED26)
+EX26.fetch_dependencies_of = down26  # the Forge is gone: an export still has them
+DIALOGS.clear()
+w.btn_bulk_export.click()
+wait_for(lambda: w.export_thread is None, 60)
+z26 = next((OUT / "nas2").rglob("ExpForge*.zip"))
+check("needs: they are in a .zip made without the Forge", not DIALOGS and json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]["dependencies"][0]["title"] == "Lib", DIALOGS)
+EX26.fetch_dependencies_of = real_fetch26
+QFileDialog.getExistingDirectory = real_dir
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+go(3)
+
+
+class Drop26:
+    def __init__(self, files):
+        self.files = files
+
+    def mimeData(self):
+        return self
+
+    def urls(self):
+        from PySide6.QtCore import QUrl
+
+        return [QUrl.fromLocalFile(str(f)) for f in self.files]
+
+
+bad26 = OUT / "broken.zip"
+bad26.write_bytes(b"not a zip")
+two26 = [z for z in zips if z.name.startswith("Exp")]
+w._on_install_drop(Drop26([two26[0], bad26, two26[1]]))
+check("drop: several archives are waiting", "and 2 more" in w.lbl_install_file.text(), w.lbl_install_file.text())
+DIALOGS.clear()
+w.btn_install_archive.click()
+wait_for(lambda: DIALOGS, 60)
+pump(0.3)
+got26 = {m["name"] for m in w.all_installed_mods}
+check("drop: all good ones are installed with their own name, and one message names the bad one", {"ExpOne", "ExpTwo"} <= got26 and len(DIALOGS) == 1 and "broken.zip" in DIALOGS[0]["text"], (got26, DIALOGS))
+w.clear_local_install()
+DIALOGS.clear()
+w._on_install_drop(Drop26([two26[0]]))
+w.btn_install_archive.click()
+wait_for(lambda: DIALOGS, 60)
+reset_drop = len(w.all_installed_mods)
+w._on_install_drop(Drop26([two26[0].parent]))
+check("drop: a whole folder", "more" in w.lbl_install_file.text() and len(w.more_archives) == n26 - 1, (w.lbl_install_file.text(), n26))
+w.clear_local_install()
+check("drop: a single one still says what it installed", len(DIALOGS) == 1 and "ExpOne" in DIALOGS[0]["text"], DIALOGS)
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+
+# ================================================================================================
+section("27. Check for missing files and download again")
+REQ27, DL27, TREE27 = [], [], {}
+
+
+def api27(url, **kw):
+    REQ27.append(url)
+    if "/mods?filter[id]=" in url:
+        ids_ = [int(i) for i in url.split("filter[id]=")[1].split("&")[0].split(",")]
+        data_ = [{"id": i, "versions": [{"id": i, "version": "1.0.0", "link": f"https://sp-mod.com/mod/download/{i}/m/1.0.0", "content_length": 2048,
+                  "builds": [{"spt_version_constraint": "~5.0.0", "link": f"https://sp-mod.com/mod/download/{i}/m/1.0.0/5"}, {"spt_version_constraint": "~4.1.0", "link": f"https://sp-mod.com/mod/download/{i}/m/1.0.0/4"}]}]} for i in ids_]
+        return FakeApi({"success": True, "data": data_})
+    if "/file-tree" in url:
+        return FakeApi({"success": True, "data": {"files": TREE27[int(url.split("/mod/")[1].split("/")[0])]}})
+    raise OSError("not in this test")
+
+
+def dl27(url, timeout=10, tries=1, on_wait=None, stop=None):
+    DL27.append(url)
+    i = url.split("/download/")[1].split("/")[0]
+    buf = io.BytesIO()
+    with zf26.ZipFile(buf, "w") as z_:
+        for f_ in TREE27[int(i)]:
+            z_.writestr(f_, b"MZ new")
+    res = FakeDownload.__new__(FakeDownload)
+    res.url, res._b, res.headers = url, io.BytesIO(buf.getvalue()), {"Content-Disposition": f'attachment; filename="m{i}.zip"'}
+    return res
+
+
+saved27 = (FC.urlopen_retry, SW.urlopen_retry, w.toast.success)
+FC.urlopen_retry, SW.urlopen_retry = api27, dl27
+toasts27 = []
+w.toast.success = lambda m, *a, **k: toasts27.append(m)
+TREE27.update({2701: ["BepInEx/plugins/Whole/Whole.dll"], 2702: ["BepInEx/plugins/Part/Part.dll", "BepInEx/patchers/PartPatch.dll", "README.md"]})
+(paths.CACHE_DIR / "file_lists.json").unlink(missing_ok=True)
+w.installed_spt_ver = "SPT 4.1.6"
+for i_, n_ in ((2701, "Whole"), (2702, "Part")):
+    stage_mod({"title": n_, "link": f"https://sp-mod.com/mod/{i_}/m"}, "1.0.0", folder=n_)
+(paths.CLIENT_MODS_DIR / "Part").unlink()  # turned off
+go(0)
+w.load_installed_mods()
+w.select_all_installed_mods()
+w.update_bulk_actions_bar()
+DIALOGS.clear()
+ANSWER["question"], ANSWER["seq"] = QMessageBox.No, []
+w.act_check_files.trigger()
+check("files: the check ends with a question", wait_for(lambda: DIALOGS, 20), DIALOGS)
+pump(0.3)
+check("files: only the mod that lacks one is named, and a read-me doesn't count", "1 missing files: Part" in DIALOGS[-1]["text"] and w.missing_files == {"Part": ["BepInEx/patchers/PartPatch.dll"]}, (DIALOGS, w.missing_files))
+check("files: one request for both mods and one list each", len(REQ27) == 3, REQ27)
+check("files: it has a badge", any("Missing files" in p for p in name_cell_pills("Part")) and not any("Missing files" in p for p in name_cell_pills("Whole")))
+shot(w, "missing_files")
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.Yes
+w.act_check_files.trigger()
+wait_for(lambda: w.dep_bulk, 20)
+wait_for(lambda: not w.dep_bulk and not w.installing, 40)
+pump(0.3)
+check("again: only that mod is downloaded, in the build for this SPT", DL27 == ["https://sp-mod.com/mod/download/2702/m/1.0.0/4"], DL27)
+check("again: the file is kept, the mod stays off, and nothing went into the game", (paths.STAGED_CLIENT / ".Part.gameroot/BepInEx/patchers/PartPatch.dll").is_file() and not (paths.CLIENT_MODS_DIR / "Part").exists() and not (SPT / "BepInEx/patchers/PartPatch.dll").exists())
+check("again: the badge is gone and it says so", not w.missing_files and toasts27[-1:] == ["Downloaded again"] and not any("Missing files" in p for p in name_cell_pills("Part")), (w.missing_files, toasts27))
+ANSWER["question"] = None
+FC.urlopen_retry, SW.urlopen_retry, w.toast.success = saved27
+(paths.CACHE_DIR / "file_lists.json").unlink(missing_ok=True)
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+
+# ================================================================================================
+section("28. A pause to stay under the Forge's limit is shown")
+import spt_stash.catalog.http as H28  # noqa: E402
+
+kept28 = dict(H28._memory)
+H28._memory.clear()
+w.show_pause()
+check("pause: nothing is shown without one", w.lbl_pause.isHidden(), w.lbl_pause.text())
+H28._waits[threading.get_ident()] = (time.time() + 25, time.time() - 3)
+check("pause: waiting longer than usual shows in the sidebar by itself", wait_for(lambda: "to stay under the Forge's limit" in w.lbl_pause.text(), 5) and not w.lbl_pause.isHidden(), w.lbl_pause.text())
+shot(w, "pause")
+H28._waits.clear()
+check("pause: and goes away", wait_for(lambda: w.lbl_pause.isHidden(), 5), w.lbl_pause.text())
+H28._memory.update(kept28)
+
+stage_mod({"title": "AudOne", "link": "https://sp-mod.com/mod/2801/a"}, "1.0.0", folder="AudOne")
+stage_mod({"title": "AudTwo", "link": "https://sp-mod.com/mod/2802/b"}, "1.0.0", folder="AudTwo")
+w.load_installed_mods()
+real28, installed_tab.fetch_dependencies_of = installed_tab.fetch_dependencies_of, lambda pairs, spt, **k: {p: [] for p in pairs if p[0] == 2801}
+DIALOGS.clear()
+w.installed_spt_ver = "SPT 4.1.6"
+w.audit_installed_dependencies()
+pump(0.3)
+said28 = next((d["text"] for d in DIALOGS if d["title"] == "Dependencies Saved"), "")
+check("audit: what it learned is saved", load_mod_meta(paths.STAGED_CLIENT / "AudOne").get("forge", {}).get("dependencies") == [])
+check("audit: says which mods have nothing saved", "AudTwo" in said28 and "AudOne" not in said28, DIALOGS)
+installed_tab.fetch_dependencies_of = real28
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")
