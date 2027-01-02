@@ -4155,12 +4155,27 @@ for _ in range(3):
     wait_for(lambda: not w.needs_running, 20)
     pump(0.2)
 check("needs: saved in the stash with one request, and nothing is asked twice", len(ASKED26) == 1 and load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]["dependencies"] == [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}], ASKED26)
+m26 = load_mod_meta(paths.STAGED_CLIENT / "ExpForge")
+m26["forge"].update(source_code="https://github.com/a/b?x=1&y=2", license="MIT")
+save_mod_meta(paths.STAGED_CLIENT / "ExpForge", m26)
+shown26 = installed_tab._render_installed_detail_html(w, {"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"}, None, "")
+for entry26, text26, url26 in (({"source_code": "https://github.com/a/b"}, "Source Code", "https://github.com/a/b"), ({}, "Forge Page", "https://sp-mod.com/mod/9/x")):
+    OPENED.clear()
+    w.current_selected_remote_mod = {"title": "X", "link": "https://sp-mod.com/mod/9/x", **entry26}
+    w.open_mod_in_browser()
+    check(f"browse: {text26} is what the page button opens", OPENED == [url26], OPENED)
+w.current_selected_remote_mod = None
+OPENED.clear()
+w.open_mod_web({"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"})
+check("installed: the page button opens the source code, not the Forge", OPENED == ["https://github.com/a/b?x=1&y=2"] and ">Source Code</a>" in shown26, OPENED)
+check("details: the saved source link and license show without the Forge", "github.com/a/b?x=1&amp;y=2</a>" in shown26 and "MIT" in shown26, shown26)
 EX26.fetch_dependencies_of = down26  # the Forge is gone: an export still has them
 DIALOGS.clear()
 w.btn_bulk_export.click()
 wait_for(lambda: w.export_thread is None, 60)
 z26 = next((OUT / "nas2").rglob("ExpForge*.zip"))
-check("needs: they are in a .zip made without the Forge", not DIALOGS and json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]["dependencies"][0]["title"] == "Lib", DIALOGS)
+f26 = json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]
+check("needs: they are in a .zip made without the Forge", not DIALOGS and f26["dependencies"][0]["title"] == "Lib" and f26["source_code"].startswith("https://github.com/a/b"), DIALOGS)
 EX26.fetch_dependencies_of = real_fetch26
 QFileDialog.getExistingDirectory = real_dir
 DIALOGS.clear()

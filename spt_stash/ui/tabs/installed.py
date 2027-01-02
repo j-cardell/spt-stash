@@ -49,6 +49,7 @@ from ...catalog.matching import (
     find_best_catalog_match_global,
     find_exact_catalog_match,
     resolve_author_profile_url,
+    source_link,
 )
 from ...catalog.workers import spt_versions
 from ...config import load_config, save_config
@@ -65,7 +66,7 @@ from ...staging.links import (
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
 from ...staging.modupdates import find_mod_updates
-from ...staging.needs import fetch_needs, save_needs, unknown_needs
+from ...staging.needs import fetch_needs, save_needs, save_sources, unknown_needs
 from ...staging.versions import detect_version
 from ...system.procenv import external_env
 from ...version import is_version_newer
@@ -729,7 +730,7 @@ def render_installed_mods(self, mods):
         btn_web = QPushButton()
         btn_web.setIcon(QIcon(_nav_pixmap("external", size=14, color=TEXT_MUTED)))
         btn_web.setIconSize(QSize(14, 14))
-        btn_web.setToolTip("View on sp-mod.com Forge")
+        btn_web.setToolTip("Open its source code, or its Forge page when the author linked none")
         btn_web.setProperty("iconBtn", "true")
         btn_web.clicked.connect(lambda _, m=mod: self.open_mod_web(m))
         actions_layout.addWidget(btn_web)
@@ -925,6 +926,7 @@ def remember_needs(self):
     asked = self.__dict__.setdefault("needs_asked", set())  # the Forge didn't know these, so don't ask all day
     if not spt or getattr(self, "installing", None) or getattr(self, "export_thread", None) is not None or getattr(self, "needs_running", False):
         return
+    save_sources()
     stash = paths.STAGED_CLIENT
     releases = {k: p for k, p in unknown_needs().items() if k not in asked}
     if not releases:
@@ -1123,9 +1125,9 @@ def open_mod_folder(self, mod):
 
 
 def open_mod_web(self, mod):
-    meta = load_mod_meta(mod["staged_path"]) if mod.get("staged_path") else {}
-    matched = find_best_catalog_match_global(mod["name"])
-    link = meta.get("link") or (matched.get("link") if matched else None)
+    meta = load_mod_meta(mod.get("staged_path")) or {}
+    matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+    link = source_link(matched, meta.get("forge")) or meta.get("link") or (matched.get("link") if matched else None)
     if not link:
         query = urllib.parse.quote(mod["name"])
         link = f"https://sp-mod.com/mods?query={query}"
@@ -1162,14 +1164,29 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
         fika_color = WARNING
 
     web_url = self.author_urls.get(mod["name"], "") if author != "Community" else ""
-    mod_link = matched.get("link", "") if matched else ""
+    mod_link = (matched or meta).get("link") or ""
+
+    saved = meta.get("forge") or {}
+    source, license_name = source_link(matched, saved), (matched or {}).get("license") or saved.get("license")
 
     open_page_html = (
-        f"<a href=\"{html.escape(mod_link)}\" style=\"display:inline-block; background-color:rgba(124,140,255,0.10); border:1px solid rgba(124,140,255,0.25); border-radius:6px; padding:6px 12px; color:{ACCENT}; text-decoration:none; font-weight:600; font-size:12px; margin-bottom:14px;\">Open Page</a>"
-        if mod_link else ""
+        f"<a href=\"{html.escape(source or mod_link)}\" style=\"display:inline-block; background-color:rgba(124,140,255,0.10); border:1px solid rgba(124,140,255,0.25); border-radius:6px; padding:6px 12px; color:{ACCENT}; text-decoration:none; font-weight:600; font-size:12px; margin-bottom:14px;\">{'Source Code' if source else 'Forge Page'}</a>"
+        if source or mod_link else ""
     )
 
     spt_row = f"<tr><td style=\"color:{TEXT_MUTED};\"><b>SPT Version:</b></td><td>{html.escape(spt_ver)}</td></tr>" if spt_ver else ""
+
+    def row(name, value):
+        return f"<tr><td style=\"color:{TEXT_MUTED};\"><b>{name}:</b></td><td>{value}</td></tr>"
+
+    source_row = ""
+    if source:
+        shown = html.escape(re.sub(r"^https?://(www\.)?", "", source))
+        source_row = row("Source", f"<a href=\"{html.escape(source)}\" style=\"color:{ACCENT};\">{shown}</a>")
+        if mod_link:
+            source_row += row("Forge", f"<a href=\"{html.escape(mod_link)}\" style=\"color:{TEXT_MUTED};\">Mod page</a>")
+    if isinstance(license_name, str):
+        source_row += row("License", html.escape(license_name))
     author_link = f"| <a href=\"{html.escape(web_url)}\" style=\"color:{ACCENT};\">Author profile</a>" if web_url else ""
 
     return f"""<div style=\"color:{TEXT}; font-size:13px; line-height:1.5;\">
@@ -1183,6 +1200,7 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
                 <tr><td style=\"color:{TEXT_MUTED};\"><b>Category:</b></td><td>{html.escape(cat)}</td></tr>
                 {spt_row}
                 <tr><td style=\"color:{TEXT_MUTED};\"><b>Fika:</b></td><td><span style=\"color:{fika_color}; font-weight:600;\">{html.escape(fika)}</span></td></tr>
+                {source_row}
             </table>
         </div>
         {desc_html}
@@ -1285,7 +1303,7 @@ def show_installed_table_context_menu(self, pos):
     """)
 
     act_open_folder = menu.addAction("Open Folder in File Manager")
-    act_open_web = menu.addAction("Open Web Page on sp-mod.com")
+    act_open_web = menu.addAction("Open Source Code or Web Page")
 
     meta = load_mod_meta(mod["staged_path"]) or {}
     author_str = meta.get("author")

@@ -47,6 +47,12 @@ def catalog_entry(link):
     return dict(entry) if entry else None
 
 
+def source_link(*entries):
+    """Where a mod's source code is, from the first of these entries that says so, or ""."""
+    links = (str((e or {}).get("source_code") or "") for e in entries)
+    return next((u for u in links if u.startswith(("https://", "http://"))), "")
+
+
 def find_best_catalog_match_global(name):
     names = _catalog()[0]
     if not names:

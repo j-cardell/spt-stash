@@ -1,4 +1,4 @@
-"""Keep what each mod needs in the stash itself, so it is still known, and exported, once the Forge is gone."""
+"""Keep what each mod needs, and where its source code is, in the stash itself, so it is still known, and exported, once the Forge is gone."""
 
 import re
 
@@ -16,6 +16,19 @@ def unknown_needs(releases=None):
         if re.fullmatch(r"[0-9A-Za-z][\w.+-]*", key[1]) and all(saved_dependencies(load_mod_meta(p)) is None for p in parts):
             out[key] = parts
     return out
+
+
+def save_sources():
+    """Keep each mod's source code link and license with it, from the saved catalog: a mod that leaves the Forge leaves that too."""
+    for parts in stash_by_release().values():
+        for part in parts:
+            meta = load_mod_meta(part)
+            entry = catalog_entry((meta.get("bundled_in") or meta).get("link")) or {}
+            known = {k: entry[k] for k in ("source_code", "source_links", "license") if entry.get(k)}
+            forge = meta.get("forge") or {}
+            if any(forge.get(k) != v for k, v in known.items()):
+                meta["forge"] = {**entry, **forge, **known}
+                save_mod_meta(part, meta)
 
 
 def fetch_needs(releases, spt, stop=lambda: False):

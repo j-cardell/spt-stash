@@ -742,6 +742,29 @@ class TestSPTModManagerCore(unittest.TestCase):
         bad = self._api_mod(3)
         bad["versions"][0]["link"] = "https://evil.example/x.zip"
         self.assertEqual(W.api_entry(bad, known)["download_url"], "")  # only the Forge's own links reach the downloader
+        self.assertNotIn("source_code", e)
+        links = [{"url": "javascript:alert(1)"}, {"url": "https://github.com/a/b"}, {"url": "https://codeberg.org/a/b"}]
+        src = W.api_entry(self._api_mod(3, source_code_links=links, license={"name": "MIT"}), known)
+        self.assertEqual((src["source_code"], len(src["source_links"]), src["license"]), ("https://github.com/a/b", 2, "MIT"))
+
+    def test_sources_are_kept_in_the_stash(self):
+        from spt_stash.staging import needs as N
+        from spt_stash.staging.metadata import load_mod_meta, save_mod_meta
+
+        link = "https://sp-mod.com/mod/3/m3"
+        with tempfile.TemporaryDirectory() as d:
+            part = Path(d) / "Mod3"
+            part.mkdir()
+            deps = [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}]
+            save_mod_meta(part, {"title": "Mod 3", "link": link, "version": "1.0.0", "forge": {"link": link, "dependencies": deps}})
+            entry = {"link": link, "title": "Mod 3", "source_code": "https://github.com/a/b", "license": "MIT"}
+            with mock.patch.object(N, "stash_by_release", lambda: {(3, "1.0.0"): [part]}):
+                with mock.patch.object(N, "catalog_entry", lambda _: dict(entry)):
+                    N.save_sources()
+                with mock.patch.object(N, "catalog_entry", lambda _: None):  # gone from the Forge
+                    N.save_sources()
+            forge = load_mod_meta(part)["forge"]
+            self.assertEqual((forge["source_code"], forge["license"], forge["dependencies"]), ("https://github.com/a/b", "MIT", deps))
 
     def test_spt_versions_matching(self):
         known = ["3.11.4", "4.0.0", "4.0.10", "4.0.13", "4.1.0", "4.1.1", "4.1.3", "4.1.6", "4.1.7", "5.0.0", "5.0.1"]

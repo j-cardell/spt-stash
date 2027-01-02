@@ -79,6 +79,13 @@ def iter_pages(url, stop, timeout=4, delay=0, on_wait=None):
         raise ValueError("incomplete answer from the Forge")
 
 
+def source_and_license(mod):
+    """{"source_code", "source_links" (when there are several), "license"} of a mod of the API, without what it doesn't say."""
+    links = [s["url"] for s in mod.get("source_code_links") or [] if str(s.get("url")).startswith(("https://", "http://"))]
+    found = {"source_code": links[0] if links else None, "source_links": links if len(links) > 1 else None, "license": (mod.get("license") or {}).get("name")}
+    return {k: v for k, v in found.items() if v}
+
+
 def api_get(path, timeout=8, tries=1):
     """The `data` of one API answer that is not a list in pages. Raises when it failed or is not what the API sends."""
     body = json.loads(urlopen_retry(f"{API}{path}", timeout=timeout, tries=tries).read().decode("utf-8"))

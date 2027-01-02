@@ -10,7 +10,7 @@ from ..paths import find_spt_root
 from ..staging.links import SPT_CORE_PLUGINS
 from ..staging.metadata import load_mod_meta
 from .authorhtml import clean_author_html
-from .forgecompat import BATCH, api_get, mod_id_from_link
+from .forgecompat import BATCH, api_get, mod_id_from_link, source_and_license
 from .matching import catalog_entry
 
 _INDEX_TTL = 2.0  # the UI asks this per painted row; a few seconds stale is fine
@@ -131,12 +131,10 @@ def saved_dependencies(meta):
 def fetch_about(link, tries=1, timeout=10):
     """{"about", "guid", "license", "source_code"} of a mod: the author's own description (cleaned) and what is known about it."""
     data = api_get(f"/mod/{mod_id_from_link(link)}?include=license,source_code_links", timeout=timeout, tries=tries)
-    sources = [s["url"] for s in data.get("source_code_links") or [] if str(s.get("url")).startswith(("https://", "http://"))]
     found = {
         "about": clean_author_html(data.get("description")),
         "guid": data.get("guid"),
-        "license": (data.get("license") or {}).get("name"),
-        "source_code": sources[0] if sources else None,
+        **source_and_license(data),
     }
     return {k: v for k, v in found.items() if v}
 
