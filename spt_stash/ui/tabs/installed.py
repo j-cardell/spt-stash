@@ -52,6 +52,7 @@ from ...staging.links import (
     SPT_CORE_PLUGINS,
     adopt_unmanaged_mods,
     create_relative_symlink,
+    mod_game_files,
     purge_mod_files_and_symlinks,
     remove_path,
 )
@@ -553,6 +554,13 @@ def render_installed_mods(self, mods):
             chip = QLabel(f"For {near[-1]}")
             chip.setProperty("pill", "warn")
             chip.setToolTip(f"Its author hasn't marked it for SPT {forge_version(self.installed_spt_ver)}, only for {', '.join(near)}. It may still work.")
+            name_row.addWidget(chip)
+        extra = sorted({f for item, *_ in mod.get("client_items", []) + mod.get("server_items", []) for f in mod_game_files(item)})
+        if extra:
+            chip = QLabel("Game files")
+            chip.setProperty("pill", "muted")
+            more = f"\nand {len(extra) - 10} more" if len(extra) > 10 else ""
+            chip.setToolTip("Also puts these in the game folder. They stay there while the mod is off, and go when you delete it:\n" + "\n".join(extra[:10]) + more)
             name_row.addWidget(chip)
         dep_entry = getattr(self, "dep_issues", {}).get(mod["name"])
         if dep_entry:

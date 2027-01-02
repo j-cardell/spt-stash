@@ -370,7 +370,7 @@ class TestSPTModManagerCore(unittest.TestCase):
     def test_download_only_puts_nothing_in_the_game_until_it_is_enabled(self):
         import zipfile
 
-        from spt_stash.staging.links import _purge_single, create_relative_symlink, held_game_files
+        from spt_stash.staging.links import _purge_single, create_relative_symlink, held_game_files, mod_game_files
         from spt_stash.staging.workers import ModInstallerThread
 
         with tempfile.TemporaryDirectory() as d:
@@ -401,15 +401,67 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertFalse(live.is_symlink() or patcher.exists())  # a patcher runs even without its plugin
             create_relative_symlink(staged, live)
             self.assertTrue((live / "Mod.dll").exists() and patcher.exists())
-            self.assertFalse(held_game_files(staged).exists())
+            self.assertEqual(mod_game_files(staged), ["BepInEx/patchers/ModPatch.dll"])
             patcher.unlink()
             install(enable=False)  # it was on: it stays on
-            self.assertTrue(live.is_symlink() and patcher.exists() and not held_game_files(staged).exists())
+            self.assertTrue(live.is_symlink() and patcher.exists())
             live.unlink()
             install(enable=False)
             self.assertTrue(held_game_files(staged).exists())
             _purge_single(staged, live)
             self.assertEqual(list(patches["STAGED_CLIENT"].iterdir()), [])
+
+    def test_game_folder_files_are_tracked_per_mod(self):
+        from spt_stash.staging.links import _purge_single, keep_game_files, mod_game_files, put_game_files
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game, stash = root / "SPT", root / "stash/client"
+            for k, p in {"STAGED_CLIENT": stash, "STAGED_SERVER": root / "stash/server", "CLIENT_MODS_DIR": game / "BepInEx/plugins"}.items():
+                p.mkdir(parents=True)
+                patch = mock.patch.object(paths, k, p)
+                patch.start()
+                self.addCleanup(patch.stop)
+            pdir = game / "BepInEx/patchers"
+            pdir.mkdir()
+            (pdir / "spt.dll").write_bytes(b"spt's own")
+            n = 0
+
+            def install(mod, **files):
+                nonlocal n
+                n += 1
+                src = root / f"x{n}/BepInEx/patchers"
+                src.mkdir(parents=True)
+                for name, body in files.items():
+                    (src / f"{name}.dll").write_bytes(body)
+                (stash / mod).mkdir(exist_ok=True)
+                keep_game_files(root / f"x{n}", stash / mod)
+                put_game_files(stash / mod)
+
+            def there():
+                return {p.stem: p.read_bytes() for p in pdir.iterdir()}
+
+            def delete(mod):
+                _purge_single(stash / mod, game / "BepInEx/plugins" / mod)
+
+            own = {"spt": b"spt's own"}
+            install("A", a=b"1", lib=b"L", spt=b"other")
+            self.assertEqual(there(), {**own, "a": b"1", "lib": b"L"})  # never over a file that isn't ours
+            self.assertEqual(len(mod_game_files(stash / "A")), 3)
+            install("A", a=b"2", lib=b"L", spt=b"other")
+            self.assertEqual(there()["a"], b"2")  # an update replaces its own file
+            install("B", lib=b"L", b=b"1")
+            delete("A")
+            self.assertEqual(there(), {**own, "lib": b"L", "b": b"1"})  # B needs lib too
+            install("B", lib=b"L")
+            self.assertEqual(there(), {**own, "lib": b"L"})  # the update dropped b
+            delete("B")
+            self.assertEqual(there(), own)
+            install("C", c=b"1")
+            (pdir / "c.dll").write_bytes(b"changed by the user")
+            delete("C")
+            self.assertEqual(there(), {**own, "c": b"changed by the user"})
+            self.assertEqual(list(stash.iterdir()), [])
 
     def test_everything_many_mods_need_in_one_request(self):
         from spt_stash.catalog import dependencies as D

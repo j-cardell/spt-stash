@@ -15,7 +15,7 @@ from ..catalog.http import urlopen_retry
 from ..catalog.matching import find_best_catalog_match_global, find_exact_catalog_match
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..system.procenv import external_env
-from .links import create_relative_symlink, held_game_files, install_game_root_files
+from .links import create_relative_symlink, install_game_root_files, keep_game_files, put_game_files
 from .metadata import load_mod_meta, save_mod_meta
 from .shipped import build_manifest, file_hash, is_bookkeeping, read_manifest, write_manifest
 from .versions import detect_version
@@ -286,11 +286,12 @@ class ModInstallerThread(QThread):
                     self._link(target_staged, target_live_dir / item.name)
                     self._save_staged_metadata(target_staged)
 
-            if self._in_game or not self._staged_parts:
+            if not self._staged_parts:
                 install_game_root_files(temp_extract, paths.CLIENT_MODS_DIR.parent.parent)
-            else:
-                for part in self._staged_parts:
-                    install_game_root_files(temp_extract, held_game_files(part))
+            for part in self._staged_parts:
+                keep_game_files(temp_extract, part)
+                if self._in_game:
+                    put_game_files(part)
 
             if not self.mod_info:
                 self._share_version_between_parts()

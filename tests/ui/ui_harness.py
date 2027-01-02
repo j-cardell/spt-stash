@@ -3912,6 +3912,15 @@ pump(0.5)
 pills_ = {n_["name"]: name_cell_pills(n_["name"]) for n_ in w.all_installed_mods}
 check("near: an installed mod that isn't marked for your SPT has a badge, the other has none", any("For 5.0.0" in p for n_, p in pills_.items() if "902" in n_ or "Near" in n_) and not any("For 5.0.0" in p for n_, p in pills_.items() if "901" in n_ or "Marked" in n_), pills_)
 shot(w, "near_installed")
+held_ = paths.STAGED_CLIENT / ".MarkedMod.gameroot/BepInEx/patchers"
+held_.mkdir(parents=True)
+(held_ / "Extra.dll").write_bytes(b"MZ")
+n_mods = len(w.all_installed_mods)
+w.load_installed_mods()
+pump(0.3)
+pills_ = {n_["name"]: name_cell_pills(n_["name"]) for n_ in w.all_installed_mods}
+check("game files: the mod that ships them has a badge, and its record isn't listed as a mod", len(w.all_installed_mods) == n_mods and sum("Game files" in p for p in pills_.values()) == 1, pills_)
+shot(w, "game_files")
 ANSWER["question"], ANSWER["seq"] = None, []
 reset_sandbox()
 paths.ensure_dirs()

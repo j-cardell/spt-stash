@@ -64,6 +64,8 @@ Mods you already have and mods that aren't marked for your SPT version are skipp
 ---
 
 ### Install a local archive
+A mod that also puts files in the game folder (`BepInEx/patchers` or `EscapeFromTarkov_Data`) gets a **Game files** badge in Installed. Hover over it to see which ones. Deleting the mod removes them again, unless another mod needs them. This only works for mods installed or updated with a version that has the badge.
+
 Drop in or choose a `.zip` or `.7z`. Client and server components are detected and staged automatically, including root-level files such as `Unity.VectorGraphics.dll` or `Greed.exe`.
 
 ![Install Local Mod Archive](docs/screenshots/install_archive.png)
