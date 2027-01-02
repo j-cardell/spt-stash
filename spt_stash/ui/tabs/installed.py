@@ -1751,14 +1751,14 @@ def filter_installed_mods(self, text=None):
 
 
 def toggle_mod(self, mod):
-    """Disable a mod, or enable it once the Forge has said which dependencies it needs."""
+    """Disable a mod, or enable it once it is known what it needs: from what is saved with it, else from the Forge."""
     name = mod["name"]
     if name in self.enabling:
         return
     meta = load_mod_meta(mod.get("staged_path")) or {}
     matched = mod["disabled"] and installed_entry(meta, name)
     saved = saved_dependencies(meta) if mod["disabled"] else None
-    if not matched:
+    if not matched or saved is not None:
         return _toggle_mod(self, mod, saved or [])
     self.enabling.add(name)
 
@@ -1766,12 +1766,7 @@ def toggle_mod(self, mod):
         self.enabling.discard(name)
         _toggle_mod(self, mod, deps or [])
 
-    def look(stop):
-        errors = []
-        deps = fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}, errors)
-        return saved if errors else deps
-
-    self.run_forge(look, fetched)
+    self.run_forge(lambda stop: fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}), fetched)
 
 
 def _toggle_mod(self, mod, deps):

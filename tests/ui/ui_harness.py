@@ -4206,6 +4206,14 @@ OPENED.clear()
 w.open_mod_web({"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"})
 check("installed: the page button opens the source code, not the Forge", OPENED == ["https://github.com/a/b?x=1&y=2"] and ">Source Code</a>" in shown26, OPENED)
 check("details: the saved source link and license show without the Forge", "github.com/a/b?x=1&amp;y=2</a>" in shown26 and "MIT" in shown26, shown26)
+real_sync26, SYNC26, live26 = installed_tab.fetch_mod_dependencies_sync, [], paths.CLIENT_MODS_DIR / "ExpForge"
+installed_tab.fetch_mod_dependencies_sync = lambda *a, **k: SYNC26.append(a) or []
+for _ in range(2):
+    w.toggle_mod(next(m for m in w.all_installed_mods if m["name"] == "ExpForge"))
+    SYNC26.append(live26.is_symlink())
+    pump(0.3)
+check("turning a mod on uses the dependencies saved with it, without asking the Forge", SYNC26 == [False, True], SYNC26)
+installed_tab.fetch_mod_dependencies_sync = real_sync26
 ABOUT26, real_about26 = [], installed_tab.fetch_about
 
 

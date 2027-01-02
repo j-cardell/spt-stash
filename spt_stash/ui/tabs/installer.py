@@ -31,7 +31,7 @@ def setup_installer_tab(self):
     lbl_title.setStyleSheet("font-size: 18px; font-weight: 700; letter-spacing: -0.02em;")
     layout.addWidget(lbl_title)
 
-    lbl_subtitle = QLabel("Drop a .zip or .7z from sp-mod.com or your own collection")
+    lbl_subtitle = QLabel("Drop a .zip or .7z, or a whole folder of them")
     lbl_subtitle.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; margin-bottom: 4px;")
     layout.addWidget(lbl_subtitle)
 
@@ -61,7 +61,7 @@ def setup_installer_tab(self):
     dz_title.setAlignment(Qt.AlignCenter)
     dz_layout.addWidget(dz_title)
 
-    dz_sub = QLabel(".zip / .7z / folders are auto-detected as Client, Server, or Dual mods")
+    dz_sub = QLabel("To restore a backup, drop the folder named after your profile")
     dz_sub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; background: transparent; border: none;")
     dz_sub.setAlignment(Qt.AlignCenter)
     dz_layout.addWidget(dz_sub)
@@ -159,10 +159,6 @@ def setup_installer_tab(self):
     info_grid.addWidget(_info_card(
         "SERVER MODS",
         "Detected by user/mods folder. Staged to .staged/server/"
-    ))
-    info_grid.addWidget(_info_card(
-        "DEPENDENCIES",
-        "Missing dependencies are auto-fetched from the Forge catalog after install."
     ))
     layout.addLayout(info_grid)
 
