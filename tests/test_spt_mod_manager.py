@@ -4,6 +4,7 @@ SPT Stash — Native Unit Tests Suite
 Tests catalog matching, semver parsing, metadata sidecars, preset exports, and staging helpers.
 """
 
+import atexit
 import json
 import os
 import re
@@ -16,6 +17,12 @@ from unittest import mock
 
 # Add repo root to path
 ROOT_DIR = Path(__file__).resolve().parent.parent
+# The app finds its folders from HOME as it is imported. Opening the window loads, and may repair, the mods there: never the real ones.
+_home = tempfile.TemporaryDirectory(prefix="spt-stash-tests-")
+atexit.register(_home.cleanup)
+os.environ["HOME"] = _home.name
+os.environ.pop("SPT_PATH", None)
+
 sys.path.insert(0, str(ROOT_DIR))
 
 # Set headless Qt rendering environment
@@ -746,6 +753,23 @@ class TestSPTModManagerCore(unittest.TestCase):
         links = [{"url": "javascript:alert(1)"}, {"url": "https://github.com/a/b"}, {"url": "https://codeberg.org/a/b"}]
         src = W.api_entry(self._api_mod(3, source_code_links=links, license={"name": "MIT"}), known)
         self.assertEqual((src["source_code"], len(src["source_links"]), src["license"]), ("https://github.com/a/b", 2, "MIT"))
+
+    def test_a_saved_link_beats_a_look_alike_name(self):
+        from spt_stash.catalog import matching as M
+
+        def entry(i, title, ver, desc):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{title.lower()}", "version": ver, "description": desc}
+
+        mods = [entry(1, "Aster", "1.1.0", "<p>A trader for you</p>"), entry(2, "Quartermaster", "0.1.0", "<p>Sell everything</p>")]
+        with mock.patch.object(M, "_catalog", lambda: (M._names(mods), {M.mod_id_from_link(m["link"]): m for m in mods})):
+            self.assertIsNone(M.find_best_catalog_match_global("ZZMasterProgressionThing"))  # has "aster" in it
+            good = {"link": mods[1]["link"], "version": "0.1.0", "description": "<p>Sell everything</p>"}
+            self.assertEqual(M.installed_entry(good, "Aster")["title"], "Quartermaster")
+            self.assertIsNone(M.installed_entry({"link": "https://sp-mod.com/mod/9/gone"}, "Aster"))  # left the Forge
+            self.assertIsNone(M.original_entry(good))
+            self.assertEqual(M.original_entry({**good, "link": mods[0]["link"]})["title"], "Quartermaster")
+            self.assertEqual(M.original_entry({**good, "link": mods[0]["link"], "description": "x https://sp-mod.com/mod/2/q"})["title"], "Quartermaster")
+            self.assertIsNone(M.original_entry({**good, "link": mods[0]["link"], "description": "<p>An old teaser of Aster</p>"}))
 
     def test_sources_are_kept_in_the_stash(self):
         from spt_stash.staging import needs as N

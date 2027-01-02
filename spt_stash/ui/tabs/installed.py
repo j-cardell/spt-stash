@@ -46,8 +46,9 @@ from ...catalog.forgecompat import (
 )
 from ...catalog.matching import (
     catalog_entry,
-    find_best_catalog_match_global,
     find_exact_catalog_match,
+    installed_entry,
+    original_entry,
     resolve_author_profile_url,
     source_link,
 )
@@ -381,8 +382,12 @@ def load_installed_mods(self):
         meta = load_mod_meta(item) or {}
         tracked = meta.get("check_updates", True)
         # Mods switched off for update checks are never looked up on the Forge, so they can't be mis-matched.
-        matched = find_best_catalog_match_global(item.name) if tracked else None
-        changed = False
+        original = original_entry(meta) if tracked else None
+        if original:  # what was saved since is about the other mod
+            meta = {k: v for k, v in meta.items() if k not in ("link", "forge", "skip_version", "skip_latest")}
+            meta.update({k: original[k] for k in ("category", "fika_status") if original.get(k)})
+        matched = original or (installed_entry(meta, item.name) if tracked else None)
+        changed = bool(original)
 
         if matched and matched.get("title"):
             official_title = matched.get("title").strip()
@@ -400,7 +405,8 @@ def load_installed_mods(self):
         # Self-repair: an installed copy can't be newer than the Forge's latest release. When it claims to be (an old
         # install stamped a bundle's version on a part, e.g. Project Refresh "5.0.4"), trust the plugin's own version.
         exact = find_exact_catalog_match(item.name) if tracked else None
-        if exact and meta.get("version") and is_version_newer(meta["version"], exact.get("version", "")):
+        same = exact and mod_id_from_link(exact.get("link")) == mod_id_from_link(meta.get("link"))
+        if same and meta.get("version") and is_version_newer(meta["version"], exact.get("version", "")):
             read = detect_version(item, "")
             if read and read != meta["version"]:
                 meta["version"] = read
@@ -547,7 +553,7 @@ def render_installed_mods(self, mods):
         meta = load_mod_meta(mod["staged_path"]) or {}
         author_str = meta.get("author")
         if not author_str or author_str == "Community":
-            matched = find_best_catalog_match_global(mod["name"])
+            matched = installed_entry(meta, mod["name"])
             if matched and matched.get("creator"):
                 author_str = matched.get("creator")
         if not author_str:
@@ -680,7 +686,7 @@ def render_installed_mods(self, mods):
             server_meta = load_mod_meta(mod["server_staged"]) or {}
             f_stat = server_meta.get("fika_status")
         if not f_stat or f_stat == "Unknown":
-            matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+            matched = installed_entry(meta, mod["name"])
             if matched and matched.get("fika_status") and matched.get("fika_status") != "Unknown":
                 f_stat = matched.get("fika_status")
                 meta["fika_status"] = f_stat
@@ -1126,7 +1132,7 @@ def open_mod_folder(self, mod):
 
 def open_mod_web(self, mod):
     meta = load_mod_meta(mod.get("staged_path")) or {}
-    matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+    matched = installed_entry(meta, mod["name"])
     link = source_link(matched, meta.get("forge")) or meta.get("link") or (matched.get("link") if matched else None)
     if not link:
         query = urllib.parse.quote(mod["name"])
@@ -1215,13 +1221,13 @@ def _on_full_description_fetched(self, mod_name, full_desc):
         return
     if not full_desc:
         return  # the summary stays
-    matched = find_best_catalog_match_global(mod_name)
+    matched = installed_entry(load_mod_meta(current.get("staged_path")), mod_name)
     self._detail_body = full_desc
     self.installed_detail.setHtml(self._render_installed_detail_html(current, matched, self._detail_body))
 
 
 def show_installed_mod_detail(self, mod):
-    matched = find_best_catalog_match_global(mod["name"])
+    matched = installed_entry(load_mod_meta(mod.get("staged_path")), mod["name"])
     desc_html = matched.get("description", "") if matched else ""
 
     # Strip the cached catalog wrapper (image, title, author, hr) and leave only the body excerpt.
@@ -1308,7 +1314,7 @@ def show_installed_table_context_menu(self, pos):
     meta = load_mod_meta(mod["staged_path"]) or {}
     author_str = meta.get("author")
     if not author_str or author_str == "Community":
-        matched = find_best_catalog_match_global(mod["name"])
+        matched = installed_entry(meta, mod["name"])
         if matched:
             author_str = matched.get("creator")
 
@@ -1648,7 +1654,7 @@ def toggle_mod(self, mod):
     if name in self.enabling:
         return
     meta = load_mod_meta(mod.get("staged_path")) or {}
-    matched = mod["disabled"] and (catalog_entry(meta.get("link")) or find_best_catalog_match_global(name))
+    matched = mod["disabled"] and installed_entry(meta, name)
     saved = saved_dependencies(meta) if mod["disabled"] else None
     if not matched:
         return _toggle_mod(self, mod, saved or [])
@@ -1735,7 +1741,7 @@ def audit_installed_dependencies(self):
         if not mod.get("track_updates", True):
             continue  # pinned: never looked up on the Forge
         meta = load_mod_meta(mod["staged_path"]) or {}
-        matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+        matched = installed_entry(meta, mod["name"])
         if matched or meta.get("link"):
             saved[mod["name"]] = saved_dependencies(meta)
         if matched:

@@ -406,6 +406,15 @@ check("(setup) wrong version on disk", meta_of("client", "ProjectRefresh").get("
 w.load_installed_mods()
 pump(0.5)
 check("a reload repairs it to 1.0.0", meta_of("client", "ProjectRefresh").get("version") == "1.0.0", meta_of("client", "ProjectRefresh").get("version"))
+from spt_stash.catalog.matching import find_exact_catalog_match as exact6  # noqa: E402
+
+pr6 = exact6("ProjectRefresh")
+bad = {**meta_of("client", "ProjectRefresh"), "title": "SAIN", "link": exact6("SAIN")["link"] if exact6("SAIN") else meta_of("client", "SAIN")["link"], "description": f"<a href='{pr6['link']}'>page</a>", "forge": {"title": "SAIN"}}
+save_mod_meta(paths.STAGED_CLIENT / "ProjectRefresh", bad)
+w.load_installed_mods()
+pump(0.5)
+fixed6 = meta_of("client", "ProjectRefresh")
+check("a reload gives a mod its own identity back", fixed6.get("link") == pr6["link"] and fixed6.get("title") == "Project Refresh" and "forge" not in fixed6, fixed6)
 
 # ================================================================================================
 section("7. Game-folder files, Windows paths, and .7z with the app's library path leaking in")
@@ -3644,13 +3653,13 @@ with Stall() as st:
 check("opening an installed mod's details does not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
 check("...and the author's own description arrives, without pictures", "Told by the author." in w.installed_detail.toPlainText() and "<img" not in w.installed_detail.toHtml(), w.installed_detail.toPlainText())
 shot(w._installed_detail_popup, "installed_details")
-find36 = installed_tab.find_best_catalog_match_global
-installed_tab.find_best_catalog_match_global = lambda name: {
-    **(find36(name) or {}), "link": "https://sp-mod.com/mod/1/x",
+find36 = installed_tab.installed_entry
+installed_tab.installed_entry = lambda meta, name: {
+    **(find36(meta, name) or {}), "link": "https://sp-mod.com/mod/1/x",
     "description": "<h2>X</h2><p><b>Created by:</b> Y</p><hr/><p>Rare stock & more...</p><p><a href='https://sp-mod.com/mod/1/x'>Click here</a></p>",
 }  # laid out like a real catalog entry
 installed_tab.show_installed_mod_detail(w, picked)  # as first shown, before the full description arrives
-installed_tab.find_best_catalog_match_global = find36
+installed_tab.installed_entry = find36
 text_ = w.installed_detail.toPlainText()
 check("the details popup shows the description without its HTML tags", "Rare stock & more..." in text_ and "<" not in text_ and "Click here" not in text_, text_)
 w.web_detail.setHtml("<a href='https://sp-mod.com/'>link</a>")

@@ -47,6 +47,27 @@ def catalog_entry(link):
     return dict(entry) if entry else None
 
 
+def installed_entry(meta, name):
+    """The saved catalog's entry for an installed mod. Its name is only a guess, so it counts only when no link was recorded."""
+    meta = meta or {}
+    return catalog_entry(meta["link"]) if meta.get("link") else find_best_catalog_match_global(name)
+
+
+def original_entry(meta):
+    """The entry a mod was installed from, when its record was since given to another mod, else None.
+
+    Up to 1.8.0 a folder name that looked like another mod's ('QuartermasterProgression' has 'aster' in it) replaced the link.
+    The description stayed: it is the original mod's, and older ones have its link in them."""
+    text, linked = meta.get("description") or "", catalog_entry(meta.get("link"))
+    if not linked or meta.get("bundled_in") or linked.get("description") == text:
+        return None
+    old = re.search(r"https://sp-mod\.com/mod/\d+", text)
+    found = [catalog_entry(old.group(0))] if old else [m for *_, m in _catalog()[0] if len(text) > 12 and m.get("description") == text]
+    if len(found) != 1 or not found[0] or mod_id_from_link(found[0]["link"]) == mod_id_from_link(linked["link"]):
+        return None
+    return dict(found[0]) if old or found[0].get("version") == meta.get("version") or linked.get("version") != meta.get("version") else None
+
+
 def source_link(*entries):
     """Where a mod's source code is, from the first of these entries that says so, or ""."""
     links = (str((e or {}).get("source_code") or "") for e in entries)
@@ -72,7 +93,7 @@ def find_best_catalog_match_global(name):
 
     if len(target_stripped) >= 4:
         for title, slug, _, _, m in names:
-            if target_stripped in title or title in target_stripped or target_stripped in slug:
+            if target_stripped in title or (title in target_stripped and len(title) * 2 >= len(target_stripped)) or target_stripped in slug:
                 return dict(m)
 
     return None
@@ -105,7 +126,7 @@ def author_url(owner):
 def resolve_author_profile_url(mod_dict):
     staged_p = mod_dict.get("staged_path")
     meta = (load_mod_meta(staged_p) or {}) if staged_p else {}
-    matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod_dict["name"]) or {}
+    matched = installed_entry(meta, mod_dict["name"]) or {}
     if matched.get("author_url"):
         return matched["author_url"]
     mod_id = mod_id_from_link(meta.get("link") or matched.get("link"))
