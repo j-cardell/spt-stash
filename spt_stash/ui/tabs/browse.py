@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from ... import config, paths
 from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync, fetch_needed_by
 from ...catalog.forgecompat import (
+    build_for,
     compatible_mod_ids,
     compatible_releases,
     forge_version,
@@ -1162,7 +1163,12 @@ def start_dependency_queue_download(self, missing_deps, target_mod, enable=True)
                 }
             )
 
+        item, ver = self.dep_queue[-1], forge_version(getattr(self, "installed_spt_ver", None))
+        if matched and matched.get("builds") and item["version"] == matched["version"]:
+            self.dep_queue[-1] = {**item, "download_url": build_for({"builds": matched["builds"], "link": item["download_url"]}, ver)}
+
     self.dep_total = len(self.dep_queue)
+    self.dep_said = ""  # what to say at the end instead of the usual
     self.dep_failures = []
     self.dep_enable = enable
     self.dep_left = self.dep_streak = 0  # not tried because it was stopped; downloads that failed in a row
@@ -1201,7 +1207,7 @@ def process_next_dependency_in_queue(self):
             elif left:
                 self.toast.info(f"Stopped. {self.dep_total - left} of {self.dep_total} downloaded")
             else:
-                self.toast.success("All downloads installed" if getattr(self, "dep_enable", True) else "All downloads are in your stash, turned off")
+                self.toast.success(getattr(self, "dep_said", "") or ("All downloads installed" if getattr(self, "dep_enable", True) else "All downloads are in your stash, turned off"))
         return
 
     dep_mod = self.dep_queue.pop(0)

@@ -32,6 +32,7 @@ BLOCKED_FOR = 3600  # how long a block lasts; a ban is looked at again this ofte
 
 this_thread = threading.local()  # .stop: a callable that is true once this thread should finish, for waits deep inside a request
 _memory = {}  # the same as the file below, for when it can't be written
+_waits = {}  # {thread: (when it goes on, whether the Forge asked for it)}, the short waits going on right now
 
 
 class ForgeBusy(urllib.error.HTTPError):
@@ -82,6 +83,39 @@ def _request_log():
                 pass
 
 
+def _span(seconds):
+    minutes = math.ceil(seconds / 60)
+    if minutes > 90:
+        return f"about {round(minutes / 60)} hours"
+    return f"about {minutes} minute{'s' if minutes != 1 else ''}"
+
+
+def pause_note():
+    """One line on why nothing is being asked of the Forge right now, or "" when nothing holds it up."""
+    now, log = time.time(), _memory
+    left = log.get("quiet_until", 0) - now
+    if 0 < left <= 86400:
+        if log.get("why") == "ban":
+            return f"The Forge banned your network for now. Trying again in {_span(left)}"
+        return f"The Forge asked us to pause. Back in {_span(left)}"
+    times = [t for t in log.get("times", ()) if now - 86400 < t <= now]
+    if len(times) >= PER_DAY:
+        return f"Paused to stay under the Forge's daily limit. Back in {_span(times[-PER_DAY] + 86400 - now)}"
+    until, asked = max(list(_waits.values()), default=(0, False))
+    if until <= now:
+        return ""
+    return f"The Forge asked us to wait {math.ceil(until - now)}s" if asked else f"Waiting {math.ceil(until - now)}s to stay under the Forge's limit"
+
+
+@contextlib.contextmanager
+def _waiting(until, asked):
+    _waits[threading.get_ident()] = (until, asked)
+    try:
+        yield
+    finally:
+        _waits.pop(threading.get_ident(), None)
+
+
 def _check_pause(url, log, now):
     left = log["quiet_until"] - now
     if 0 < left <= 86400:  # more than a day is a clock that was wrong
@@ -101,10 +135,11 @@ def _take_turn(url, stop):
                 times.append(now)
                 return
             ready = times[-PER_MINUTE] + 60
-        while time.time() < ready:
-            if stop and stop():
-                raise InterruptedError("stopped while waiting for a turn")
-            time.sleep(0.25)
+        with _waiting(ready, False):
+            while time.time() < ready:
+                if stop and stop():
+                    raise InterruptedError("stopped while waiting for a turn")
+                time.sleep(0.25)
 
 
 def _pause(url, seconds, why="pause"):
@@ -160,7 +195,9 @@ def urlopen_retry(url, timeout=8, tries=4, on_wait=None, stop=None):
             wait = min(int(retry_after) if retry_after.isdigit() else 3 * 2**attempt, LONGEST_WAIT)
             if on_wait:
                 on_wait(wait)
-            for _ in range(int(wait * 4)):
-                if stop and stop():
-                    raise InterruptedError("stopped while waiting to retry")
-                time.sleep(0.25)
+            forge = url.startswith("https://sp-mod.com/")
+            with _waiting(time.time() + wait, True) if forge else contextlib.nullcontext():
+                for _ in range(int(wait * 4)):
+                    if stop and stop():
+                        raise InterruptedError("stopped while waiting to retry")
+                    time.sleep(0.25)

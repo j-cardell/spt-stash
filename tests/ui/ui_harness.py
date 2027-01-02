@@ -2568,7 +2568,7 @@ busy = _Busy()
 busy.start()
 w.downloader_thread = busy
 d = blocked("a download is running", lambda: w.switch_profile("Default"))
-check("...and it says so", d and "download or install" in d["text"], d)
+check("...and it says so", d and "download, install or export" in d["text"], d)
 busy.quit()
 busy.terminate()
 busy.wait(3000)
@@ -4080,6 +4080,209 @@ reset_sandbox()
 paths.ensure_dirs()
 core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
 w.load_installed_mods()
+
+# ================================================================================================
+section("26. Export mods as .zip and drop them back in")
+import zipfile as zf26  # noqa: E402
+
+go(0)
+NAS = OUT / "nas"
+NAS.mkdir(exist_ok=True)
+for n_ in ("ExpOne", "ExpTwo"):
+    stage_mod({"title": n_, "link": "", "creator": "Ann"}, "1.2.0", folder=n_)
+w.load_installed_mods()
+w.deselect_all_installed_mods()
+check("export: the button needs a selection", not w.btn_bulk_export.isEnabled())
+w.select_all_installed_mods()
+w.update_bulk_actions_bar()
+pump(0.2)
+shot(w, "export_bar")
+real_dir, toast26 = QFileDialog.getExistingDirectory, w.toast.success
+QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(NAS))
+toasts26, DIALOGS[:] = [], []
+w.toast.success = lambda m, *a, **k: toasts26.append(m)
+n26 = len(w.all_installed_mods)
+w.btn_bulk_export.click()
+check("export: it can be stopped, and the profile can't be switched meanwhile", w.btn_bulk_export.text() == "Stop Export")
+wait_for(lambda: w.export_thread is None, 60)
+zips = sorted(NAS.rglob("*.zip"))
+check("export: one .zip per mod, in a folder with the profile's name", len(zips) == n26 and {z.parent.name for z in zips} == {CFGM.active_profile_name()} and not DIALOGS, (zips, DIALOGS, n26))
+check("export: says where they are and the button is back", toasts26 and str(NAS) in toasts26[-1] and w.btn_bulk_export.text() == "Export Selected", toasts26)
+check("export: the details are in it", any(json.loads(zf26.ZipFile(z).read("spt-stash.json"))["parts"].get("client/ExpOne", {}).get("title") == "ExpOne" for z in zips))
+check("export: the folder is remembered", CFGM.load_config().get("export_dir") == str(NAS))
+QFileDialog.getExistingDirectory, w.toast.success = real_dir, toast26
+stage_mod({"title": "ExpForge", "link": "https://sp-mod.com/mod/2601/expforge"}, "1.0.0", folder="ExpForge")
+w.load_installed_mods()
+w.deselect_all_installed_mods()
+w.selected_mod_keys = {m["name"] for m in w.all_installed_mods if "ExpForge" in m["name"]}
+w.update_bulk_actions_bar()
+QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(OUT / "nas2"))
+import spt_stash.staging.needs as EX26  # noqa: E402
+
+real_fetch26 = EX26.fetch_dependencies_of
+
+
+def down26(*a, **k):
+    raise OSError("down")
+
+
+EX26.fetch_dependencies_of = down26
+w.btn_bulk_export.click()
+wait_for(lambda: w.export_thread is None, 60)
+check("export: says when the Forge couldn't name the dependencies", DIALOGS and "didn't say what 1 of them need" in DIALOGS[-1]["text"], DIALOGS)
+ASKED26 = []
+
+
+def up26(pairs, spt, tries=1):
+    ASKED26.append(list(pairs))
+    return {p: [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}] for p in pairs if p[0] == 2601}
+
+
+EX26.fetch_dependencies_of = up26
+stage_mod({"title": "ExpGone", "link": "https://sp-mod.com/mod/2602/expgone"}, "1.0.0", folder="ExpGone")
+w.installed_spt_ver = "SPT 4.1.6"
+for _ in range(3):
+    installed_tab.remember_needs(w)
+    wait_for(lambda: not w.needs_running, 20)
+    pump(0.2)
+check("needs: saved in the stash with one request, and nothing is asked twice", len(ASKED26) == 1 and load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]["dependencies"] == [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}], ASKED26)
+EX26.fetch_dependencies_of = down26  # the Forge is gone: an export still has them
+DIALOGS.clear()
+w.btn_bulk_export.click()
+wait_for(lambda: w.export_thread is None, 60)
+z26 = next((OUT / "nas2").rglob("ExpForge*.zip"))
+check("needs: they are in a .zip made without the Forge", not DIALOGS and json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]["dependencies"][0]["title"] == "Lib", DIALOGS)
+EX26.fetch_dependencies_of = real_fetch26
+QFileDialog.getExistingDirectory = real_dir
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+go(3)
+
+
+class Drop26:
+    def __init__(self, files):
+        self.files = files
+
+    def mimeData(self):
+        return self
+
+    def urls(self):
+        from PySide6.QtCore import QUrl
+
+        return [QUrl.fromLocalFile(str(f)) for f in self.files]
+
+
+bad26 = OUT / "broken.zip"
+bad26.write_bytes(b"not a zip")
+two26 = [z for z in zips if z.name.startswith("Exp")]
+w._on_install_drop(Drop26([two26[0], bad26, two26[1]]))
+check("drop: several archives are waiting", "and 2 more" in w.lbl_install_file.text(), w.lbl_install_file.text())
+DIALOGS.clear()
+w.btn_install_archive.click()
+wait_for(lambda: DIALOGS, 60)
+pump(0.3)
+got26 = {m["name"] for m in w.all_installed_mods}
+check("drop: all good ones are installed with their own name, and one message names the bad one", {"ExpOne", "ExpTwo"} <= got26 and len(DIALOGS) == 1 and "broken.zip" in DIALOGS[0]["text"], (got26, DIALOGS))
+w.clear_local_install()
+DIALOGS.clear()
+w._on_install_drop(Drop26([two26[0]]))
+w.btn_install_archive.click()
+wait_for(lambda: DIALOGS, 60)
+reset_drop = len(w.all_installed_mods)
+w._on_install_drop(Drop26([two26[0].parent]))
+check("drop: a whole folder", "more" in w.lbl_install_file.text() and len(w.more_archives) == n26 - 1, (w.lbl_install_file.text(), n26))
+w.clear_local_install()
+check("drop: a single one still says what it installed", len(DIALOGS) == 1 and "ExpOne" in DIALOGS[0]["text"], DIALOGS)
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+
+# ================================================================================================
+section("27. Check for missing files and download again")
+REQ27, DL27, TREE27 = [], [], {}
+
+
+def api27(url, **kw):
+    REQ27.append(url)
+    if "/mods?filter[id]=" in url:
+        ids_ = [int(i) for i in url.split("filter[id]=")[1].split("&")[0].split(",")]
+        data_ = [{"id": i, "versions": [{"id": i, "version": "1.0.0", "link": f"https://sp-mod.com/mod/download/{i}/m/1.0.0", "content_length": 2048,
+                  "builds": [{"spt_version_constraint": "~5.0.0", "link": f"https://sp-mod.com/mod/download/{i}/m/1.0.0/5"}, {"spt_version_constraint": "~4.1.0", "link": f"https://sp-mod.com/mod/download/{i}/m/1.0.0/4"}]}]} for i in ids_]
+        return FakeApi({"success": True, "data": data_})
+    if "/file-tree" in url:
+        return FakeApi({"success": True, "data": {"files": TREE27[int(url.split("/mod/")[1].split("/")[0])]}})
+    raise OSError("not in this test")
+
+
+def dl27(url, timeout=10, tries=1, on_wait=None, stop=None):
+    DL27.append(url)
+    i = url.split("/download/")[1].split("/")[0]
+    buf = io.BytesIO()
+    with zf26.ZipFile(buf, "w") as z_:
+        for f_ in TREE27[int(i)]:
+            z_.writestr(f_, b"MZ new")
+    res = FakeDownload.__new__(FakeDownload)
+    res.url, res._b, res.headers = url, io.BytesIO(buf.getvalue()), {"Content-Disposition": f'attachment; filename="m{i}.zip"'}
+    return res
+
+
+saved27 = (FC.urlopen_retry, SW.urlopen_retry, w.toast.success)
+FC.urlopen_retry, SW.urlopen_retry = api27, dl27
+toasts27 = []
+w.toast.success = lambda m, *a, **k: toasts27.append(m)
+TREE27.update({2701: ["BepInEx/plugins/Whole/Whole.dll"], 2702: ["BepInEx/plugins/Part/Part.dll", "BepInEx/patchers/PartPatch.dll", "README.md"]})
+(paths.CACHE_DIR / "file_lists.json").unlink(missing_ok=True)
+w.installed_spt_ver = "SPT 4.1.6"
+for i_, n_ in ((2701, "Whole"), (2702, "Part")):
+    stage_mod({"title": n_, "link": f"https://sp-mod.com/mod/{i_}/m"}, "1.0.0", folder=n_)
+(paths.CLIENT_MODS_DIR / "Part").unlink()  # turned off
+go(0)
+w.load_installed_mods()
+w.select_all_installed_mods()
+w.update_bulk_actions_bar()
+DIALOGS.clear()
+ANSWER["question"], ANSWER["seq"] = QMessageBox.No, []
+w.act_check_files.trigger()
+check("files: the check ends with a question", wait_for(lambda: DIALOGS, 20), DIALOGS)
+pump(0.3)
+check("files: only the mod that lacks one is named, and a read-me doesn't count", "1 missing files: Part" in DIALOGS[-1]["text"] and w.missing_files == {"Part": ["BepInEx/patchers/PartPatch.dll"]}, (DIALOGS, w.missing_files))
+check("files: one request for both mods and one list each", len(REQ27) == 3, REQ27)
+check("files: it has a badge", any("Missing files" in p for p in name_cell_pills("Part")) and not any("Missing files" in p for p in name_cell_pills("Whole")))
+shot(w, "missing_files")
+DIALOGS.clear()
+ANSWER["question"] = QMessageBox.Yes
+w.act_check_files.trigger()
+wait_for(lambda: w.dep_bulk, 20)
+wait_for(lambda: not w.dep_bulk and not w.installing, 40)
+pump(0.3)
+check("again: only that mod is downloaded, in the build for this SPT", DL27 == ["https://sp-mod.com/mod/download/2702/m/1.0.0/4"], DL27)
+check("again: the file is kept, the mod stays off, and nothing went into the game", (paths.STAGED_CLIENT / ".Part.gameroot/BepInEx/patchers/PartPatch.dll").is_file() and not (paths.CLIENT_MODS_DIR / "Part").exists() and not (SPT / "BepInEx/patchers/PartPatch.dll").exists())
+check("again: the badge is gone and it says so", not w.missing_files and toasts27[-1:] == ["Downloaded again"] and not any("Missing files" in p for p in name_cell_pills("Part")), (w.missing_files, toasts27))
+ANSWER["question"] = None
+FC.urlopen_retry, SW.urlopen_retry, w.toast.success = saved27
+(paths.CACHE_DIR / "file_lists.json").unlink(missing_ok=True)
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
+
+# ================================================================================================
+section("28. A pause to stay under the Forge's limit is shown")
+import spt_stash.catalog.http as H28  # noqa: E402
+
+kept28 = dict(H28._memory)
+H28._memory.clear()
+w.show_pause()
+check("pause: nothing is shown without one", w.lbl_pause.isHidden(), w.lbl_pause.text())
+H28._waits[threading.get_ident()] = (time.time() + 25, False)
+check("pause: a short wait counts down in the sidebar by itself", wait_for(lambda: "to stay under the Forge's limit" in w.lbl_pause.text(), 5) and not w.lbl_pause.isHidden(), w.lbl_pause.text())
+shot(w, "pause")
+H28._waits.clear()
+check("pause: and goes away", wait_for(lambda: w.lbl_pause.isHidden(), 5), w.lbl_pause.text())
+H28._memory.update(kept28)
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")

@@ -15,7 +15,8 @@ from ..catalog.http import urlopen_retry
 from ..catalog.matching import find_best_catalog_match_global, find_exact_catalog_match
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..system.procenv import external_env
-from .links import create_relative_symlink, install_game_root_files, keep_game_files, put_game_files
+from .export import take_info
+from .links import GAME_ROOT_DIRS, create_relative_symlink, install_game_root_files, keep_game_files, put_game_files
 from .metadata import load_mod_meta, save_mod_meta
 from .shipped import build_manifest, file_hash, is_bookkeeping, read_manifest, write_manifest
 from .versions import detect_version
@@ -134,6 +135,7 @@ class ModInstallerThread(QThread):
         self.track_updates = track_updates  # False: keep this exact version, never look it up on the Forge
         self.excluded_files = set(excluded_files) if excluded_files else set()
         self._staged_parts = []
+        self._info = {}  # what a .zip exported by this app says about its parts
         self._in_game = False  # whether any part of it is turned on
 
     def _link(self, target_staged, live):
@@ -159,7 +161,11 @@ class ModInstallerThread(QThread):
         version = detect_version(target_staged, self.archive_path.stem)
         clean_disp = re.sub(r"([a-z])([A-Z])", r"\1 \2", re.sub(r"\.dll$", "", target_staged.name, flags=re.I))
 
-        if not self.track_updates:
+        side = "server" if target_staged.parent == paths.STAGED_SERVER else "client"
+        known = None if self.mod_info else self._info.get(f"{side}/{target_staged.name}")
+        if known:
+            meta = known if self.track_updates else {**known, "check_updates": False}
+        elif not self.track_updates:
             meta = {
                 "name": target_staged.name,
                 "title": clean_disp,
@@ -241,6 +247,8 @@ class ModInstallerThread(QThread):
                 return
 
             normalize_windows_paths(temp_extract)
+            self._info, was_on = take_info(temp_extract)
+            self.enable = self.enable and (was_on or bool(self.mod_info))  # a restored mod that was off stays off
 
             # Purge user-excluded files
             if self.excluded_files:
@@ -288,8 +296,12 @@ class ModInstallerThread(QThread):
 
             if not self._staged_parts:
                 install_game_root_files(temp_extract, paths.CLIENT_MODS_DIR.parent.parent)
-            for part in self._staged_parts:
-                keep_game_files(temp_extract, part)
+            others = [p.relative_to(temp_extract) for p in temp_extract.rglob("*") if p.is_file() and not p.is_symlink()]
+            others = [r for r in others if not r.as_posix().startswith(tuple(f"{d}/" for d in GAME_ROOT_DIRS))]
+            if any((part / "Greed.exe").exists() for part in self._staged_parts):
+                others = [r for r in others if r.as_posix() != "Greed.exe"]  # already copied into SVM's folder
+            for n, part in enumerate(self._staged_parts):
+                keep_game_files(temp_extract, part, () if n else others)
                 if self._in_game:
                     put_game_files(part)
 

@@ -98,6 +98,7 @@ def api_entry(mod, known):
         "spt_versions": fits,
         "spt_all": sorted({v for r in releases for v in _listed_for(r, known)}, key=version_key),  # older releases too
         "author_url": author_url(mod.get("owner")),
+        **({"builds": newest["builds"]} if len(newest.get("builds") or []) > 1 else {}),
         "fika_status": {"compatible": "Compatible", "incompatible": "Incompatible"}.get(newest.get("fika_compatibility"), "Unknown"),
         "downloads": mod.get("downloads") or 0,
         "favorites": mod.get("favourites_count") or 0,

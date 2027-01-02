@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ...staging.export import newest_only
 from ...staging.workers import ModInstallerThread
 from ..format import human_size
 from ..greed import offer_setup
@@ -55,7 +56,7 @@ def setup_installer_tab(self):
     dz_layout.setSpacing(8)
     dz_layout.setContentsMargins(24, 24, 24, 24)
 
-    dz_title = QLabel("Drop a mod archive here")
+    dz_title = QLabel("Drop mod archives here")
     dz_title.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {TEXT}; background: transparent; border: none;")
     dz_title.setAlignment(Qt.AlignCenter)
     dz_layout.addWidget(dz_title)
@@ -173,9 +174,15 @@ def setup_installer_tab(self):
 
 
 def _on_install_drop(self, event):
-    urls = event.mimeData().urls()
-    if urls:
-        self.set_install_archive(Path(urls[0].toLocalFile()))
+    dropped = [Path(u.toLocalFile()) for u in event.mimeData().urls()]
+    files = [f for p in dropped for f in (sorted(p.iterdir()) if p.is_dir() else [p])]
+    archives = newest_only([p for p in files if p.suffix.lower() in (".zip", ".7z") and not p.name.startswith(".")])
+    if dropped:
+        self.set_install_archive((archives or dropped)[0])
+        self.more_archives = archives[1:]
+        if self.more_archives:
+            self.lbl_install_file.setText(f"{archives[0].name} and {len(self.more_archives)} more")
+            self.lbl_install_type.setText(human_size(sum(p.stat().st_size for p in archives)))
 
 
 def set_install_archive(self, path: Path):
@@ -186,6 +193,7 @@ def set_install_archive(self, path: Path):
         QMessageBox.warning(self, "Unsupported File", "Only .zip or .7z archives are supported.")
         return
     self.pending_archive_path = path
+    self.more_archives, self.install_failed, self.install_messages = [], [], []
     self.lbl_install_file.setText(path.name)
     self.lbl_install_type.setText(human_size(path.stat().st_size))
     self.btn_install_archive.setEnabled(True)
@@ -195,6 +203,7 @@ def set_install_archive(self, path: Path):
 
 def clear_local_install(self):
     self.pending_archive_path = None
+    self.more_archives = []
     self.lbl_install_file.setText("No archive selected")
     self.lbl_install_type.setText("")
     self.btn_install_archive.setEnabled(False)
@@ -224,6 +233,24 @@ def open_file_installer(self):
 
 
 def on_mod_installed(self, success, message):
+    if self.more_archives or self.install_messages or self.install_failed:  # several were dropped: one message at the end
+        if success:
+            self.install_messages.append(message)
+        else:
+            self.install_failed.append(f"{self.pending_archive_path.name}: {message}")
+        if self.more_archives:
+            self.pending_archive_path = self.more_archives.pop(0)
+            self.installer_thread.wait()
+            self.start_local_install()
+            return
+        success, messages = not self.install_failed, self.install_messages
+        message = f"Installed {len(messages)} mods." if success else f"Installed {len(messages)}. These failed:\n" + "\n".join(self.install_failed[:15])
+        if messages and not success:
+            self.load_installed_mods()
+        self.install_messages, self.install_failed = [], []
+        message_for_setup = " ".join(messages)
+    else:
+        message_for_setup = message
     self.hide_download_progress()
     self.btn_install_archive.setText("Install")
     self.btn_install_archive.setEnabled(True)
@@ -231,7 +258,7 @@ def on_mod_installed(self, success, message):
         QMessageBox.information(self, "Success", message)
         self.clear_local_install()
         self.load_installed_mods()
-        offer_setup(self, message)
+        offer_setup(self, message_for_setup)
     else:
         QMessageBox.critical(self, "Error", message)
 

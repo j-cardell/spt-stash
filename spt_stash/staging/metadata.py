@@ -31,6 +31,8 @@ def save_mod_meta(staged_path, meta_dict):
                 data["skip_latest"] = meta_dict["skip_latest"]
         if meta_dict.get("bundled_in"):  # {title, version, link, author} of the archive this part shipped in
             data["bundled_in"] = meta_dict["bundled_in"]
+        if meta_dict.get("forge"):  # the Forge's entry and dependencies, from a .zip this app exported
+            data["forge"] = meta_dict["forge"]
         with open(meta_file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except Exception:

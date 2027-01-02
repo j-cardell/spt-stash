@@ -6,13 +6,15 @@ import re
 import subprocess
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QSize, Qt, QUrl
+from PySide6.QtCore import QEventLoop, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -30,11 +32,13 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog import dependencies
-from ...catalog.dependencies import fetch_about, fetch_dependencies_of, fetch_mod_dependencies_sync
+from ...catalog.dependencies import fetch_about, fetch_dependencies_of, fetch_mod_dependencies_sync, saved_dependencies
 from ...catalog.forgecompat import (
     cached_releases,
     check_updates,
     compatible_releases,
+    file_list,
+    find_releases,
     forge_version,
     last_releases,
     mod_id_from_link,
@@ -47,7 +51,10 @@ from ...catalog.matching import (
     resolve_author_profile_url,
 )
 from ...catalog.workers import spt_versions
+from ...config import load_config, save_config
 from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
+from ...staging.export import ExportThread, is_leftover, profile_folder
+from ...staging.filecheck import missing_files, stash_by_release
 from ...staging.links import (
     SPT_CORE_PLUGINS,
     adopt_unmanaged_mods,
@@ -58,9 +65,11 @@ from ...staging.links import (
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
 from ...staging.modupdates import find_mod_updates
+from ...staging.needs import fetch_needs, save_needs, unknown_needs
 from ...staging.versions import detect_version
 from ...system.procenv import external_env
 from ...version import is_version_newer
+from ..format import human_size
 from ..theme import (
     ACCENT,
     BG,
@@ -84,7 +93,7 @@ from ..widgets import (
     ToggleSwitch,
     _nav_pixmap,
 )
-from .browse import near_yours
+from .browse import _bulk_stop, near_yours
 
 
 def setup_installed_tab(self):
@@ -312,6 +321,26 @@ def setup_installed_tab(self):
     self.btn_bulk_disable.clicked.connect(lambda: self.bulk_disable_selected())
     self.btn_bulk_disable.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_disable)
+
+    self.btn_bulk_files = QPushButton("Files")
+    self.btn_bulk_files.setProperty("size", "sm")
+    self.btn_bulk_files.setToolTip("Find mods that are missing files, or download the same version again")
+    files_menu = QMenu(self.btn_bulk_files)
+    self.act_check_files = files_menu.addAction("Check for missing files", lambda: check_files(self))
+    self.act_again = files_menu.addAction("Download again", lambda: download_again(self))
+    self.act_again_stop = files_menu.addAction("Stop after this mod", lambda: _bulk_stop(self))
+    files_menu.aboutToShow.connect(lambda: self.act_again_stop.setVisible(bool(self.dep_bulk and self.dep_queue)))
+    self.btn_bulk_files.setMenu(files_menu)
+    self.btn_bulk_files.setEnabled(False)
+    bulk_layout.addWidget(self.btn_bulk_files)
+    self.missing_files = {}  # mod name -> files the Forge lists and the stash doesn't have
+
+    self.btn_bulk_export = QPushButton("Export Selected")
+    self.btn_bulk_export.setProperty("size", "sm")
+    self.btn_bulk_export.setToolTip("Save each mod as a .zip with its details, to keep or to install again without the Forge")
+    self.btn_bulk_export.clicked.connect(lambda: export_selected(self))
+    self.btn_bulk_export.setEnabled(False)
+    bulk_layout.addWidget(self.btn_bulk_export)
 
     self.btn_bulk_delete = QPushButton("Delete Selected")
     self.btn_bulk_delete.setProperty("role", "danger")
@@ -555,6 +584,13 @@ def render_installed_mods(self, mods):
             chip.setProperty("pill", "warn")
             chip.setToolTip(f"Its author hasn't marked it for SPT {forge_version(self.installed_spt_ver)}, only for {', '.join(near)}. It may still work.")
             name_row.addWidget(chip)
+        lacks = self.missing_files.get(mod["name"])
+        if lacks:
+            chip = QLabel("Missing files")
+            chip.setProperty("pill", "warn")
+            more = f"\nand {len(lacks) - 10} more" if len(lacks) > 10 else ""
+            chip.setToolTip("Its download has these, and your stash doesn't. Files > Download again gets them:\n" + "\n".join(lacks[:10]) + more)
+            name_row.addWidget(chip)
         extra = sorted({f for item, *_ in mod.get("client_items", []) + mod.get("server_items", []) for f in mod_game_files(item)})
         if extra:
             chip = QLabel("Game files")
@@ -738,6 +774,224 @@ def update_bulk_actions_bar(self):
         self.btn_bulk_enable.setEnabled(cnt > 0)
         self.btn_bulk_disable.setEnabled(cnt > 0)
         self.btn_bulk_delete.setEnabled(cnt > 0)
+        self.btn_bulk_files.setEnabled(cnt > 0 or getattr(self, "dep_bulk", False))
+        exporting = getattr(self, "export_thread", None) is not None
+        self.btn_bulk_export.setText("Stop Export" if exporting else "Export Selected")
+        self.btn_bulk_export.setEnabled(exporting or cnt > 0)
+
+
+def _selected_releases(self):
+    """{(mod id, version): [name of each selected mod that came in it]}, and the selected mods the Forge can't be asked about."""
+    by_part = {part: key for key, parts in stash_by_release().items() for part in parts}
+    releases, unknown = {}, []
+    for m in self.get_selected_installed_mods():
+        keys = {by_part[i[0]] for i in m["client_items"] + m["server_items"] if i[0] in by_part}
+        for key in keys:
+            releases.setdefault(key, []).append(m["name"])
+        if not keys:
+            unknown.append(m["name"])
+    return releases, unknown
+
+
+def _name_list(names):
+    return html.escape(", ".join(names[:10])) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+
+
+def check_files(self):
+    """Compare the selected mods with the Forge's list of what their downloads contain, and mark those missing something."""
+    if getattr(self, "installing", None):
+        self.toast.info("An install is still running. Try again when it is done")
+        return
+    releases, unknown = _selected_releases(self)
+    if not releases:
+        self.toast.info("None of these came from the Forge")
+        return
+    parts, spt = stash_by_release(), forge_version(getattr(self, "installed_spt_ver", None))
+    progress = QProgressDialog("Asking the Forge what these mods contain...", "Cancel", 0, len(releases), self)
+    progress.setWindowTitle("Check for Missing Files")
+    progress.setWindowModality(Qt.WindowModal)
+    progress.setMinimumDuration(0)
+    progress.setValue(0)
+    step = [0]
+
+    def look(stop):
+        missing, no_list, error = {}, [], ""
+        try:
+            found = find_releases(releases, spt, stop)
+            for key in releases:
+                if stop():
+                    break
+                files = file_list(key[0], found[key]["id"]) if key in found else []
+                if files:
+                    missing[key] = missing_files(files, parts[key])
+                else:
+                    no_list.append(key)
+                step[0] += 1
+        except Exception as e:  # keep what is known so far
+            error = str(e) or "The Forge can't be reached"
+        return missing, no_list, error
+
+    def answered(got):
+        timer.stop()
+        progress.reset()
+        if not got or progress.wasCanceled():
+            return
+        missing, no_list, error = got
+        for key, files in missing.items():
+            for name in releases[key]:
+                self.missing_files.pop(name, None)
+                if files:
+                    self.missing_files[name] = files
+        self.filter_installed_mods(self.installed_search.text())
+        lacking = [n for key, files in missing.items() if files for n in releases[key]]
+        lines = [f"<b>{len(lacking)}</b> missing files: {_name_list(lacking)}." if lacking else "No missing files found."]
+        if no_list:
+            lines.append(f"The Forge has no file list for: {_name_list([n for k in no_list for n in releases[k]])}.")
+        if unknown:
+            lines.append(f"Not from the Forge: {_name_list(unknown)}.")
+        if error:
+            lines.append(f"Not all were checked. {html.escape(error)}")
+        text = "<br><br>".join(lines)
+        if not lacking:
+            QMessageBox.information(self, "Files Checked", text)
+        elif QMessageBox.question(self, "Files Checked", f"{text}<br><br>Download {'it' if len(lacking) == 1 else 'them'} again?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            download_again(self, {k: releases[k] for k, files in missing.items() if files})
+
+    thread = self.run_forge(look, answered)
+    timer = QTimer(progress)
+    timer.timeout.connect(lambda: progress.setValue(min(step[0], len(releases) - 1)))
+    timer.start(200)
+    progress.canceled.connect(thread.requestInterruption)
+
+
+def download_again(self, releases=None):
+    """Get the same versions once more: files the stash never kept come along, and your edited settings stay."""
+    if getattr(self, "installing", None):
+        self.toast.info("An install is still running. Try again when it is done")
+        return
+    unknown = []
+    if releases is None:
+        releases, unknown = _selected_releases(self)
+    if not releases:
+        self.toast.info("None of these came from the Forge")
+        return
+    spt = forge_version(getattr(self, "installed_spt_ver", None))
+    self.show_download_progress("Looking up these versions...")
+
+    def found_them(found):
+        self.hide_download_progress()
+        if found is None:
+            QMessageBox.warning(self, "Download Again", "The Forge can't be reached right now.")
+            return
+        gone = [n for k in releases if k not in found for n in releases[k]]
+        queue, parts = [], stash_by_release()
+        for key, r in found.items():
+            metas = [load_mod_meta(p) or {} for p in parts.get(key, ())]
+            meta = next((m for m in metas if not m.get("bundled_in")), None) or (metas[0]["bundled_in"] if metas else None)
+            if meta:
+                queue.append({**meta, "creator": meta.get("author", ""), "download_url": r["link"], "version": key[1], "resolved": True})
+        lines = [f"Download {len(queue)} mod{'s' if len(queue) != 1 else ''} again, in the same version? That is about {human_size(sum(r['size'] for r in found.values()))}."
+                 if queue else "None of these versions are on the Forge anymore."]
+        if gone and queue:
+            lines.append(f"These versions are not on the Forge anymore, so they stay as they are: {_name_list(gone)}.")
+        if unknown:
+            lines.append(f"Not from the Forge: {_name_list(unknown)}.")
+        if not queue:
+            QMessageBox.information(self, "Download Again", "<br><br>".join(lines))
+            return
+        lines.append("Settings you changed stay, and mods that are off stay off.")
+        if QMessageBox.question(self, "Download Again", "<br><br>".join(lines), QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        for key in found:
+            for name in releases[key]:
+                self.missing_files.pop(name, None)
+        self.dep_bulk = True
+        self.start_dependency_queue_download(queue, None, enable=False)
+        self.dep_said = "Downloaded again"
+        self.update_bulk_actions_bar()
+
+    def look(stop):
+        try:
+            return find_releases(releases, spt, stop)
+        except Exception:
+            return None
+
+    self.run_forge(look, found_them)
+
+
+def remember_needs(self):
+    """Save what the installed mods need while the Forge can still say. Asks only about mods where that isn't known."""
+    spt = forge_version(getattr(self, "installed_spt_ver", None))
+    asked = self.__dict__.setdefault("needs_asked", set())  # the Forge didn't know these, so don't ask all day
+    if not spt or getattr(self, "installing", None) or getattr(self, "export_thread", None) is not None or getattr(self, "needs_running", False):
+        return
+    stash = paths.STAGED_CLIENT
+    releases = {k: p for k, p in unknown_needs().items() if k not in asked}
+    if not releases:
+        return
+    self.needs_running = True
+
+    def look(stop):
+        try:
+            return fetch_needs(releases, spt, stop)
+        except Exception:
+            return None  # try again later
+
+    def answered(needs):
+        if needs is not None and stash == paths.STAGED_CLIENT:  # still the same profile
+            save_needs(releases, needs)
+            asked.update(releases.keys() - needs.keys())
+
+    def ended():
+        self.needs_running = False
+
+    self.run_forge(look, answered).finished.connect(ended)
+
+
+def export_selected(self):
+    """Save the selected mods as .zip files in a folder the user picks, in a subfolder named after the profile."""
+    if getattr(self, "export_thread", None) is not None:
+        self.export_thread.requestInterruption()
+        self.btn_bulk_export.setEnabled(False)
+        return
+    mods = [(m["name"], [i[0] for i in m["client_items"] + m["server_items"]]) for m in self.get_selected_installed_mods()]
+    mods = [(name, parts) for name, parts in mods if not all(map(is_leftover, parts))]
+    cfg = load_config()
+    folder = QFileDialog.getExistingDirectory(self, "Where should the .zip files go?", cfg.get("export_dir") or str(Path.home())) if mods else ""
+    if not folder:
+        return
+    cfg["export_dir"] = folder
+    save_config(cfg)
+    spt = forge_version(getattr(self, "installed_spt_ver", None)) or ""
+    target = profile_folder(folder, cfg.get("active_profile") or "Default")
+    self.export_thread = ExportThread(mods, target, spt, self)
+    self.export_thread.progress.connect(lambda n, title: self.show_download_progress(f"Exporting {title} ({n + 1} of {len(mods)})...", 100 * n // len(mods)))
+    self.export_thread.done.connect(lambda n, failed, unsure: _exported(self, n, failed, unsure, len(mods), target))
+    self.update_bulk_actions_bar()
+    self.show_download_progress("Reading what these mods need...")
+    self.export_thread.start()
+
+
+def _exported(self, written, failed, unsure, total, target):
+    self.export_thread.wait()
+    self.export_thread = None
+    self.hide_download_progress()
+    self.update_bulk_actions_bar()
+    if failed:
+        lines = "<br>".join(f"- {html.escape(t)}: {html.escape(why)}" for t, why in failed[:15])
+        more = f"<br>- and {len(failed) - 15} more" if len(failed) > 15 else ""
+        QMessageBox.warning(self, "Some Mods Were Not Exported", f"{written} of {total} exported to {html.escape(str(target))}.<br><br>{lines}{more}")
+    elif written < total:
+        self.toast.info(f"Stopped. {written} of {total} exported to {target}")
+    elif unsure:
+        QMessageBox.warning(
+            self,
+            "Exported Without Some Dependencies",
+            f"{written} exported to {html.escape(str(target))}.<br><br>The Forge didn't say what {unsure} of them need, so that isn't in their "
+            ".zip files. They still install. Export them again while the Forge is online to add it.",
+        )
+    else:
+        self.toast.success(f"{written} exported to {target}")
 
 
 def get_selected_installed_mods(self):
@@ -1377,15 +1631,21 @@ def toggle_mod(self, mod):
         return
     meta = load_mod_meta(mod.get("staged_path")) or {}
     matched = mod["disabled"] and (catalog_entry(meta.get("link")) or find_best_catalog_match_global(name))
+    saved = saved_dependencies(meta) if mod["disabled"] else None
     if not matched:
-        return _toggle_mod(self, mod, [])
+        return _toggle_mod(self, mod, saved or [])
     self.enabling.add(name)
 
     def fetched(deps):
         self.enabling.discard(name)
         _toggle_mod(self, mod, deps or [])
 
-    self.run_forge(lambda stop: fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}), fetched)
+    def look(stop):
+        errors = []
+        deps = fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}, errors)
+        return saved if errors else deps
+
+    self.run_forge(look, fetched)
 
 
 def _toggle_mod(self, mod, deps):
@@ -1451,12 +1711,15 @@ def audit_installed_dependencies(self):
             QMessageBox.information(self, "Audit Dependencies", "No installed mods found to audit.")
         return
 
+    saved = {}  # {mod: what it needs, from the .zip it was restored from}
     wanted, newest = {}, {}  # {mod: (Forge id, installed version)}, {mod: (Forge id, newest version)}
     for mod in self.all_installed_mods:
         if not mod.get("track_updates", True):
             continue  # pinned: never looked up on the Forge
         meta = load_mod_meta(mod["staged_path"]) or {}
         matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+        if matched or meta.get("link"):
+            saved[mod["name"]] = saved_dependencies(meta)
         if matched:
             mod_id = mod_id_from_link(matched["link"])
             newest[mod["name"]] = (mod_id, matched["version"])
@@ -1496,8 +1759,9 @@ def audit_installed_dependencies(self):
     progress.close()
 
     issues, failed = [], []  # failed: the Forge didn't answer, or has no such release; those mods were NOT checked
-    for name in wanted:
-        deps = found.get(wanted[name], found.get(newest[name]))
+    for name, from_zip in saved.items():
+        deps = found.get(wanted[name], found.get(newest[name])) if name in wanted else None
+        deps = from_zip if deps is None else deps
         if deps is None:
             failed.append(name)
             continue
@@ -1508,12 +1772,12 @@ def audit_installed_dependencies(self):
     if canceled and not issues:
         return
 
-    if failed and not issues and (unanswered or not spt):
+    if failed and not issues and (unanswered or not spt or len(failed) == len(saved)):
         QMessageBox.warning(
             self,
             "Audit Incomplete",
-            f"The Forge didn't answer for {len(failed)} mod(s), probably because it is busy, so those mods were "
-            "not checked. Wait a minute and run the audit again.",
+            f"The Forge didn't say what {len(failed)} mod(s) need, so those mods were not checked. It may be busy or offline. "
+            "Wait a minute and run the audit again.",
         )
         return
     self.dep_issues = issues_by_mod(issues, ignored_deps())

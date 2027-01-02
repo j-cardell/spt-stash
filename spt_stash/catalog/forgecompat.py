@@ -12,10 +12,11 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 
 from .. import paths
-from ..version import version_key
+from ..version import spt_versions_matching, version_key
 from .http import urlopen_retry
 
 API = "https://sp-mod.com/api/v0"
@@ -198,6 +199,66 @@ def update_answer(mod_id, current, spt_version, installed, fresh=False):
     return rels
 
 
+def build_for(release, spt):
+    """The download link of a release for this SPT: one version can have a build for 4.1 and another for 5.0."""
+    for b in release.get("builds") or []:
+        if spt and spt_versions_matching(b.get("spt_version_constraint"), {spt}) and str(b.get("link", "")).startswith("https://sp-mod.com/"):
+            return b["link"]
+    return release.get("link") or ""
+
+
+def find_releases(wanted, spt, stop=None):
+    """{(mod id, version): {"id", "link", "size"}} for the (mod id, version) pairs the Forge still has. One request for
+    every 50 mods, and one more for each version that is not among its mod's latest. Raises when the Forge can't be asked."""
+    wanted, found, listed = list(dict.fromkeys(wanted)), {}, set()
+
+    def take(mod_id, releases):
+        for r in releases or []:
+            key = (mod_id, str(r.get("version") or "").strip())
+            link = build_for(r, spt)
+            if key in wanted and link.startswith("https://sp-mod.com/"):
+                found.setdefault(key, {"id": int(r["id"]), "link": link, "size": r.get("content_length") or 0})
+
+    ids = list(dict.fromkeys(i for i, _ in wanted))
+    for n in range(0, len(ids), 50):
+        if stop and stop():
+            raise InterruptedError
+        for mod in api_get(f"/mods?filter[id]={','.join(map(str, ids[n : n + 50]))}&include=versions&per_page=50", timeout=20, tries=3):
+            listed.add(mod["id"])
+            take(mod["id"], mod.get("versions"))
+    for mod_id, ver in wanted:
+        if mod_id in listed and (mod_id, ver) not in found and re.fullmatch(r"[0-9A-Za-z][\w.+-]*", ver):
+            if stop and stop():
+                raise InterruptedError
+            take(mod_id, api_get(f"/mod/{mod_id}/versions?filter[version]={urllib.parse.quote(ver, safe='')}", timeout=20, tries=3))
+    return found
+
+
+def file_list(mod_id, version_id):
+    """Every file in a release's download, [] when the Forge has no list of it. Kept for good: a release doesn't change."""
+    saved_in = paths.CACHE_DIR / "file_lists.json"
+    try:
+        saved = json.loads(saved_in.read_text(encoding="utf-8"))
+        saved = saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError):
+        saved = {}
+    if str(version_id) in saved:
+        return saved[str(version_id)]
+    try:
+        files = [str(f) for f in api_get(f"/mod/{int(mod_id)}/versions/{int(version_id)}/file-tree", timeout=20, tries=3)["files"]]
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        return []  # not checked by the Forge yet, so ask again another time
+    saved[str(version_id)] = files
+    try:
+        saved_in.parent.mkdir(parents=True, exist_ok=True)
+        saved_in.write_text(json.dumps(saved), encoding="utf-8")
+    except OSError:
+        pass
+    return files
+
+
 def compatible_releases(mod_id, spt_version, stop=None):
     """[{"version", "link"}] of the mod's releases that work with this SPT, newest first ([] = none do), or None."""
     ver = forge_version(spt_version)
@@ -209,7 +270,7 @@ def compatible_releases(mod_id, spt_version, stop=None):
     try:
         found = _pages(f"{API}/mod/{int(mod_id)}/versions?filter[spt_version]={ver}", stop)
         rels = [
-            {"version": str(r["version"]).strip(), "link": r["link"]}
+            {"version": str(r["version"]).strip(), "link": build_for(r, ver)}
             for r in found
             if str(r.get("version", "")).strip() and str(r.get("link", "")).startswith("https://sp-mod.com/")
         ]  # links are handed to the downloader: only ever the Forge's own

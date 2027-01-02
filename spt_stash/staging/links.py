@@ -54,6 +54,19 @@ def held_game_files(staged_item):
     return staged_item.parent / f".{staged_item.name}.gameroot"
 
 
+OTHER = ".other"  # in that copy: files the download has for anywhere else. Never installed, only there for an export
+
+
+def kept_files(staged_item):
+    """{path in the download: file} of everything kept next to a mod."""
+    held = held_game_files(staged_item)
+    other = held / OTHER
+    return {
+        **{rel: held / rel for rel in _files_in(held)},
+        **{p.relative_to(other).as_posix(): p for p in sorted(other.rglob("*")) if p.is_file()},
+    }
+
+
 ADDED_NAME = ".added.json"  # in that copy: the files Stash itself put in the game, so never one the game or the user had
 
 
@@ -92,8 +105,8 @@ def _take_out_of_game(held, files):
             live.unlink()
 
 
-def keep_game_files(extract_dir, staged_item):
-    """Record what a fresh download ships for the game folder. What the release before it added and this one dropped goes."""
+def keep_game_files(extract_dir, staged_item, others=()):
+    """`others`: paths of files in extract_dir that go nowhere, to keep for an export. Record what a fresh download ships for the game folder. What the release before it added and this one dropped goes."""
     held, extract_dir = held_game_files(staged_item), Path(extract_dir)
     files, added = _files_in(extract_dir), _added(held)
     _take_out_of_game(held, added - set(files))
@@ -101,6 +114,9 @@ def keep_game_files(extract_dir, staged_item):
     for rel in files:
         (held / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(extract_dir / rel, held / rel)
+    for rel in others:
+        (held / OTHER / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(extract_dir / rel, held / OTHER / rel)
     if files:
         _set_added(held, added & set(files))
 

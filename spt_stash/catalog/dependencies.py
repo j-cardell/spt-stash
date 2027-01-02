@@ -115,6 +115,19 @@ def _dependency(node):
     return {"title": node["name"], "link": link, "status": status, "path": path, "installed": status == "ENABLED"}
 
 
+def saved_dependencies(meta):
+    """What a mod needs according to the .zip it was restored from, for when the Forge can't say. None when that isn't known."""
+    saved = ((meta or {}).get("forge") or {}).get("dependencies")
+    if not isinstance(saved, list):
+        return None
+    out = []
+    for d in saved:
+        mod_id = mod_id_from_link(d.get("link")) if isinstance(d, dict) and isinstance(d.get("link"), str) else None
+        if mod_id is not None and d["link"].startswith("https://sp-mod.com/mod/"):
+            out.append(_dependency({"id": mod_id, "name": str(d.get("title") or "Unknown mod"), "detail_url": d["link"]}))
+    return out
+
+
 def fetch_about(link, tries=1, timeout=10):
     """{"about", "guid", "license", "source_code"} of a mod: the author's own description (cleaned) and what is known about it."""
     data = api_get(f"/mod/{mod_id_from_link(link)}?include=license,source_code_links", timeout=timeout, tries=tries)

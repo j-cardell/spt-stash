@@ -63,6 +63,15 @@ Mods you already have and mods that aren't marked for your SPT version are skipp
 
 ---
 
+### Export mods as `.zip`
+Select mods in Installed and click **Export Selected**. Each one becomes a `.zip` in the folder you pick, for example on a NAS, in a subfolder named after your profile. It holds the mod's files as they are in your stash, with your config changes, and a `spt-stash.json` with its title, author, version, description, Forge link, dependencies and supported SPT versions.
+
+To restore a profile, for example after reinstalling SPT, drop that subfolder or its files on the Install tab. Every mod comes back with its details, and mods that were off stay off. That doesn't need the Forge. Stash saves what each mod needs as soon as it can ask the Forge, so a `.zip` made later has it too. Without the Forge, **Audit Dependencies** uses the dependencies saved in the `.zip` files.
+
+Mods installed before this version may have shipped files outside the two mod folders that the stash didn't keep. Select them and use **Files > Check for missing files** to find them, then **Download again**. That gets the same version, keeps the settings you changed, and only works while the Forge is online.
+
+---
+
 ### Install a local archive
 A mod that also puts files in the game folder (`BepInEx/patchers` or `EscapeFromTarkov_Data`) gets a **Game files** badge in Installed. Hover over it to see which ones. Deleting the mod removes them again, unless another mod needs them. This only works for mods installed or updated with a version that has the badge.
 
