@@ -1029,6 +1029,31 @@ class TestSPTModManagerCore(unittest.TestCase):
                 http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
             self.assertEqual(len(sent), 3)  # the pause is over: it asks again
 
+    def test_descriptions_stay_under_the_limits(self):
+        import io
+
+        from spt_stash.catalog import dependencies, http
+
+        now, sent = [1_000_000.0], []
+
+        def answer(req, **kw):
+            sent.append(now[0])
+            return io.BytesIO(b'{"success": true, "data": {"description": "<p>Hi</p>"}}')
+
+        self._own_request_log()
+        with mock.patch.object(http.urllib.request, "urlopen", answer), mock.patch.object(http.time, "time", lambda: now[0]), \
+                mock.patch.object(http.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)):
+            for i in range(50):
+                self.assertEqual(dependencies.fetch_about(f"https://sp-mod.com/mod/{i + 1}"), {"about": "<p>Hi</p>"})
+            self.assertGreaterEqual(min(b - a for a, b in zip(sent, sent[1:])), 60 / http.PER_MINUTE)
+            with mock.patch.object(http, "PER_DAY", 50), self.assertRaises(http.ForgeBusy):
+                dependencies.fetch_about("https://sp-mod.com/mod/51")
+            self.assertEqual(len(sent), 50)  # over the day's share: not sent at all
+            http._pause("https://sp-mod.com/api/v0/x", 3600)
+            with self.assertRaises(http.ForgeBusy):
+                dependencies.fetch_about("https://sp-mod.com/mod/51")
+            self.assertEqual(len(sent), 50)
+
     def _own_request_log(self):
         from spt_stash.catalog import http
 

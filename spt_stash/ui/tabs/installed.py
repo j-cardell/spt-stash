@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog import dependencies
+from ...catalog.authorhtml import clean_author_html
 from ...catalog.dependencies import fetch_about, fetch_dependencies_of, fetch_mod_dependencies_sync, saved_dependencies
 from ...catalog.forgecompat import (
     cached_releases,
@@ -44,6 +45,7 @@ from ...catalog.forgecompat import (
     mod_id_from_link,
     update_answer,
 )
+from ...catalog.http import PER_MINUTE
 from ...catalog.matching import (
     catalog_entry,
     find_exact_catalog_match,
@@ -67,7 +69,7 @@ from ...staging.links import (
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
 from ...staging.modupdates import find_mod_updates
-from ...staging.needs import fetch_needs, save_needs, save_sources, unknown_needs
+from ...staging.needs import fetch_needs, save_description, save_needs, save_sources, unknown_needs, without_description
 from ...staging.versions import detect_version
 from ...system.procenv import external_env
 from ...version import is_version_newer
@@ -331,7 +333,10 @@ def setup_installed_tab(self):
     self.act_check_files = files_menu.addAction("Check for missing files", lambda: check_files(self))
     self.act_again = files_menu.addAction("Download again", lambda: download_again(self))
     self.act_again_stop = files_menu.addAction("Stop after this mod", lambda: _bulk_stop(self))
+    self.act_about = files_menu.addAction("Save full descriptions", lambda: save_descriptions(self))
+    self.about_queue = []  # [((mod id, version), [staged part, ...]), ...] whose description is still to be asked for
     files_menu.aboutToShow.connect(lambda: self.act_again_stop.setVisible(bool(self.dep_bulk and self.dep_queue)))
+    files_menu.aboutToShow.connect(lambda: self.act_about.setText("Stop saving descriptions" if self.about_queue else "Save full descriptions"))
     self.btn_bulk_files.setMenu(files_menu)
     self.btn_bulk_files.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_files)
@@ -781,7 +786,7 @@ def update_bulk_actions_bar(self):
         self.btn_bulk_enable.setEnabled(cnt > 0)
         self.btn_bulk_disable.setEnabled(cnt > 0)
         self.btn_bulk_delete.setEnabled(cnt > 0)
-        self.btn_bulk_files.setEnabled(cnt > 0 or getattr(self, "dep_bulk", False))
+        self.btn_bulk_files.setEnabled(cnt > 0 or getattr(self, "dep_bulk", False) or bool(self.about_queue))
         exporting = getattr(self, "export_thread", None) is not None
         self.btn_bulk_export.setText("Stop Export" if exporting else "Export Zips")
         self.btn_bulk_export.setEnabled(exporting or cnt > 0)
@@ -869,6 +874,74 @@ def check_files(self):
     timer.timeout.connect(lambda: progress.setValue(min(step[0], len(releases) - 1)))
     timer.start(200)
     progress.canceled.connect(thread.requestInterruption)
+
+
+def save_descriptions(self):
+    """Keep the author's whole description of each selected mod, or stop doing that. Only when asked to: it is a request per mod."""
+    if self.about_queue:
+        self.about_queue = []
+        _descriptions_done(self, "Stopped.")
+        return
+    releases, _ = _selected_releases(self)
+    parts = stash_by_release()
+    queue = list(without_description({k: parts[k] for k in releases}).items())
+    if not queue:
+        self.toast.info("Their descriptions are already saved" if releases else "None of these came from the Forge")
+        return
+    minutes = max(1, round(len(queue) / PER_MINUTE))
+    if QMessageBox.question(
+        self, "Save Full Descriptions?",
+        f"This asks the Forge about {len(queue)} mod{'s' if len(queue) != 1 else ''}, one at a time, and takes about {minutes} minute{'s' if minutes != 1 else ''}.<br><br>"
+        "You can keep using the app. To stop, open <b>Files</b> again. What is saved stays saved, and the next time goes on from there.",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+    ) != QMessageBox.Yes:
+        return
+    self.about_queue, self.about_total, self.about_saved = queue, len(queue), 0
+    self.update_bulk_actions_bar()
+    _next_description(self)
+
+
+def _next_description(self):
+    queue = self.about_queue
+    if not queue:
+        return
+    if not getattr(self, "installing", None) and getattr(self, "export_thread", None) is None:  # those show their own progress
+        n = self.about_total - len(queue)
+        self.show_download_progress(f"Saving descriptions ({n + 1} of {self.about_total})...", 100 * n // self.about_total)
+    key, parts = queue[0]
+
+    def look(stop):
+        try:
+            return fetch_about(f"https://sp-mod.com/mod/{key[0]}", tries=2), ""
+        except Exception as e:
+            return None, "" if getattr(e, "code", None) == 404 else str(e) or "The Forge can't be reached"  # 404: not there anymore
+
+    def answered(got):
+        if self.about_queue is not queue or not got:  # stopped, or another profile now
+            return
+        found, error = got
+        if error:
+            self.about_queue = []
+            _descriptions_done(self, f"{error} The rest can be saved another time.")
+            return
+        if found is not None:
+            save_description(key, parts, found)
+            self.about_saved += 1
+        queue.pop(0)
+        if queue:
+            QTimer.singleShot(500, lambda: _next_description(self) if self.about_queue is queue else None)  # lets a click go first
+        else:
+            _descriptions_done(self, "")
+
+    self.run_forge(look, answered)
+
+
+def _descriptions_done(self, why):
+    if not getattr(self, "installing", None) and getattr(self, "export_thread", None) is None:
+        self.hide_download_progress()
+    self.update_bulk_actions_bar()
+    gone = self.about_total - self.about_saved if not why else 0
+    self.toast.info(f"{self.about_saved} description{'s' if self.about_saved != 1 else ''} saved. {why or (f'{gone} no longer on the Forge.' if gone else '')}".strip())
 
 
 def download_again(self, releases=None):
@@ -1238,6 +1311,10 @@ def show_installed_mod_detail(self, mod):
     desc_html = re.sub(r'<p[^>]*>\s*<a[^>]*href=[^>]*sp-mod\.com[^>]*>.*?</a>\s*</p>', '', desc_html, count=1, flags=re.IGNORECASE | re.DOTALL)
     text = html.unescape(re.sub(r"<[^>]+>", "", desc_html)).strip()
     self._detail_body = f"<p>{html.escape(text)}</p>" if text else ""
+    own = load_mod_meta(mod.get("staged_path")) or {}
+    saved = (own.get("forge") or {}).get("about") if not own.get("bundled_in") else None
+    if saved and isinstance(saved, str):
+        self._detail_body = clean_author_html(saved)  # again: it may come from someone else's .zip
 
     mod_link = matched.get("link", "") if matched else ""
 
@@ -1276,7 +1353,7 @@ def show_installed_mod_detail(self, mod):
 
     self.current_selected_installed_mod = mod
 
-    if mod_link:
+    if mod_link and not saved:
         self.run_forge(lambda stop: fetch_about(mod_link).get("about"), lambda about: self._on_full_description_fetched(mod["name"], about))
 
     def show_author(_url):

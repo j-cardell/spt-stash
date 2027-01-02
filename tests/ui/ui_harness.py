@@ -4188,13 +4188,60 @@ OPENED.clear()
 w.open_mod_web({"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"})
 check("installed: the page button opens the source code, not the Forge", OPENED == ["https://github.com/a/b?x=1&y=2"] and ">Source Code</a>" in shown26, OPENED)
 check("details: the saved source link and license show without the Forge", "github.com/a/b?x=1&amp;y=2</a>" in shown26 and "MIT" in shown26, shown26)
+ABOUT26, real_about26 = [], installed_tab.fetch_about
+
+
+def about26(link, tries=1, timeout=10):
+    ABOUT26.append(link)
+    if link.endswith("/2602"):
+        raise urllib.error.HTTPError(link, 404, "Not Found", {}, None)
+    return {"about": "<p>Press F7 <script>x</script>to open it</p>"}
+
+
+installed_tab.fetch_about = about26
+installed_tab.remember_needs(w)
+pump(0.3)
+check("descriptions: nothing is asked unless you choose to", not ABOUT26, ABOUT26)
+w.load_installed_mods()
+w.select_all_installed_mods()
+DIALOGS.clear()
+ANSWER["seq"] = [QMessageBox.No]
+w.act_about.trigger()
+pump(0.3)
+check("descriptions: says how long it takes, and No asks nothing", DIALOGS and "one at a time" in DIALOGS[-1]["text"] and not ABOUT26 and not w.about_queue, (DIALOGS, ABOUT26))
+BUSY26 = []
+
+
+def busy26(link, tries=1, timeout=10):
+    BUSY26.append(link)
+    raise OSError("The Forge asked us to wait about 60 minutes.")
+
+
+installed_tab.fetch_about = busy26
+w.act_about.trigger()
+wait_for(lambda: not w.about_queue, 20)
+pump(1.0)
+check("descriptions: a pause stops it at once, the other mods are not tried", len(BUSY26) == 1 and not w.dl_frame.isVisible(), BUSY26)
+installed_tab.fetch_about = about26
+w.act_about.trigger()
+wait_for(lambda: not w.about_queue, 40)
+pump(0.3)
+got26 = load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]
+check("descriptions: saved next to the dependencies, and a mod that left the Forge doesn't stop it", "Press F7" in got26["about"] and got26["dependencies"] and any(u.endswith("/2602") for u in ABOUT26), (got26, ABOUT26))
+n26 = len(ABOUT26)
+installed_tab.show_installed_mod_detail(w, {"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"})
+pump(0.5)
+check("descriptions: the saved one shows without asking, cleaned again", "Press F7" in w.installed_detail.toPlainText() and "<script" not in w._detail_body and len(ABOUT26) == n26, (w._detail_body, ABOUT26))
+w._installed_detail_popup.hide()
+installed_tab.fetch_about = real_about26
+DIALOGS.clear()
 EX26.fetch_dependencies_of = down26  # the Forge is gone: an export still has them
 DIALOGS.clear()
 w.btn_bulk_export.click()
 wait_for(lambda: w.export_thread is None, 60)
 z26 = next((OUT / "nas2").rglob("ExpForge*.zip"))
 f26 = json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]
-check("needs: they are in a .zip made without the Forge", not DIALOGS and f26["dependencies"][0]["title"] == "Lib" and f26["source_code"].startswith("https://github.com/a/b"), DIALOGS)
+check("needs: they are in a .zip made without the Forge", not DIALOGS and f26["dependencies"][0]["title"] == "Lib" and f26["source_code"].startswith("https://github.com/a/b") and "Press F7" in f26["about"], DIALOGS)
 EX26.fetch_dependencies_of = real_fetch26
 QFileDialog.getExistingDirectory = real_dir
 DIALOGS.clear()

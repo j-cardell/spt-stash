@@ -3,7 +3,7 @@
 import re
 
 from ..catalog.dependencies import fetch_dependencies_of, saved_dependencies
-from ..catalog.forgecompat import BATCH
+from ..catalog.forgecompat import BATCH, mod_id_from_link
 from ..catalog.matching import catalog_entry
 from .filecheck import stash_by_release
 from .metadata import load_mod_meta, save_mod_meta
@@ -29,6 +29,21 @@ def save_sources():
             if any(forge.get(k) != v for k, v in known.items()):
                 meta["forge"] = {**entry, **forge, **known}
                 save_mod_meta(part, meta)
+
+
+def without_description(releases):
+    """Those of {(mod id, version): [staged part, ...]} whose author's own, full description isn't saved yet."""
+    return {k: parts for k, parts in releases.items() if not any("about" in ((load_mod_meta(p) or {}).get("forge") or {}) for p in parts)}
+
+
+def save_description(key, parts, found):
+    """Keep what fetch_about() said about the mod `key` with its parts. One the author left empty is saved as empty."""
+    for part in parts:
+        meta = load_mod_meta(part) or {}  # read again: it may have been updated or deleted while the Forge was asked
+        came_as = meta.get("bundled_in") or meta
+        if (mod_id_from_link(came_as.get("link")), str(came_as.get("version"))) == key:
+            meta["forge"] = {**(catalog_entry(came_as["link"]) or {"link": came_as["link"]}), **(meta.get("forge") or {}), "about": "", **found}
+            save_mod_meta(part, meta)
 
 
 def fetch_needs(releases, spt, stop=lambda: False):

@@ -68,6 +68,8 @@ Select mods in Installed and click **Export Zips**. Each one becomes a `.zip` in
 
 To restore a profile, for example after reinstalling SPT, drop that subfolder or its files on the Install tab. Every mod comes back with its details, and mods that were off stay off. That doesn't need the Forge. Stash saves what each mod needs as soon as it can ask the Forge, so a `.zip` made later has it too. Without the Forge, **Audit Dependencies** uses the dependencies saved in the `.zip` files.
 
+Exports have each mod's short summary. To keep the author's full description too, select mods and use **Files > Save full descriptions** first. It asks the Forge about one mod at a time, every 3 seconds at most, so it is off unless you start it.
+
 Mods installed before this version may have shipped files outside the two mod folders that the stash didn't keep. Select them and use **Files > Check for missing files** to find them, then **Download again**. That gets the same version, keeps the settings you changed, and only works while the Forge is online.
 
 ---

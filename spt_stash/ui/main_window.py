@@ -721,6 +721,9 @@ class SPTModManagerWindow(QMainWindow):
         ensure_dirs()
         dependencies._index_cache = (0.0, {})  # the 'installed by Forge id' index belongs to the previous install
         self._drop_forge_lookups()
+        if self.about_queue:
+            self.about_queue = []
+            self.hide_download_progress()
         self.dep_issues = {}
         self.picked = {}
         self.selected_mod_keys = set()  # ticked rows are matched by name: the other install's same-named mods must not look ticked
