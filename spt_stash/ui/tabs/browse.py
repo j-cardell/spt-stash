@@ -309,9 +309,9 @@ def _on_catalog_page(self, mods, ids, total):
     scope = _browse_scope(self)
     name = "every SPT version" if scope == ALL else f"SPT {html.escape(scope or '')}"
     if self.first_load:
-        slow = "a minute or so" if total > 1500 else "a little while"
+        slow = "a few minutes" if total > 1500 else "a little while"
         line = (
-            f"This can take {slow}. The Forge only sends 50 mods at a time and allows 100 requests a minute, so Stash paces "
+            f"This can take {slow}. The Forge only sends 50 mods at a time and allows 50 requests a minute, so Stash paces "
             "itself to stay under that. You only have to wait for this once, and you can keep browsing while it loads."
         )
         self.scope_ids = ids

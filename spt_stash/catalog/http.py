@@ -23,10 +23,11 @@ def https_context():
 
 
 LONGEST_WAIT = 60  # seconds a request waits out a "slow down"; when the Forge wants longer, nothing is sent until then
-# The Forge blocks an address for an hour over 100 API requests in a minute, and bans it for a day or more over 2,500 in
-# 24 hours (https://sp-mod.com/docs/#rate-limits). Its X-RateLimit headers describe another, looser limit.
-PER_MINUTE = 80
-PER_DAY = 2000
+# The Forge blocks an address for an hour over 50 API requests in a minute, and bans it for a day or more over 1,500 in
+# 24 hours (announced January 1, 2027; https://sp-mod.com/docs/#rate-limits still says 100 a minute). Its X-RateLimit
+# headers describe another, looser limit.
+PER_MINUTE = 40
+PER_DAY = 1200
 BLOCKED_FOR = 3600  # how long a block lasts; a ban is looked at again this often
 
 this_thread = threading.local()  # .stop: a callable that is true once this thread should finish, for waits deep inside a request
