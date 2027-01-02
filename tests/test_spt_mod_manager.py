@@ -699,7 +699,7 @@ class TestSPTModManagerCore(unittest.TestCase):
                     http._memory.clear()  # the app was started again: what it sent before still counts
             busiest = max(sum(t <= x < t + 60 for x in sent) for t in sent)
             self.assertEqual(busiest, http.PER_MINUTE)
-            self.assertLess(http.PER_MINUTE, 100)
+            self.assertLess(http.PER_MINUTE, 50)
             n = len(sent)
             before = now[0]
             for _ in range(200):
@@ -711,7 +711,7 @@ class TestSPTModManagerCore(unittest.TestCase):
     def test_api_requests_stop_before_the_forges_daily_ban(self):
         from spt_stash.catalog import http
 
-        self.assertLess(http.PER_DAY, 2500)
+        self.assertLess(http.PER_DAY, 1500)
         self._own_request_log()
         now, sent = self._forge_clock()
         with mock.patch.object(http, "PER_DAY", 200), self.assertRaises(http.ForgeBusy) as got:
@@ -768,11 +768,11 @@ class TestSPTModManagerCore(unittest.TestCase):
         log = self._own_request_log()
         code = ("import sys; from pathlib import Path; from spt_stash import paths; from spt_stash.catalog import http; "
                 "paths.CACHE_DIR = Path(sys.argv[1]); http._urlopen = lambda *a: None; "
-                "[http.urlopen_with_certs('https://sp-mod.com/api/v0/mods') for _ in range(30)]")
+                "[http.urlopen_with_certs('https://sp-mod.com/api/v0/mods') for _ in range(15)]")
         root = Path(__file__).resolve().parent.parent
         copies = [subprocess.Popen([sys.executable, "-c", code, str(log.parent)], cwd=root) for _ in range(2)]
         self.assertEqual([c.wait(30) for c in copies], [0, 0])
-        self.assertEqual(len(json.loads(log.read_text())["times"]), 60)
+        self.assertEqual(len(json.loads(log.read_text())["times"]), 30)
 
     def test_urlopen_retry_backs_off_on_429(self):
         import io
