@@ -4,7 +4,7 @@
 import re
 
 from ..catalog.forgecompat import mod_id_from_link
-from ..catalog.matching import catalog_entry, find_best_catalog_match_global
+from ..catalog.matching import installed_entry
 from ..version import is_version_newer, spt_compatible
 from .metadata import load_mod_meta
 from .versions import detect_version
@@ -31,7 +31,7 @@ def find_mod_updates(mods, installed_spt=None):
             continue
         staged = mod.get("staged_path")
         meta = (load_mod_meta(staged) if staged else None) or {}
-        matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+        matched = installed_entry(meta, mod["name"])
         latest = matched.get("version") if matched else None
         if not latest:
             continue

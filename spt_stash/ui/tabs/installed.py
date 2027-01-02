@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from ... import paths
 from ...catalog import dependencies
+from ...catalog.authorhtml import clean_author_html
 from ...catalog.dependencies import fetch_about, fetch_dependencies_of, fetch_mod_dependencies_sync, saved_dependencies
 from ...catalog.forgecompat import (
     cached_releases,
@@ -44,13 +45,16 @@ from ...catalog.forgecompat import (
     mod_id_from_link,
     update_answer,
 )
+from ...catalog.http import PER_MINUTE
 from ...catalog.matching import (
     catalog_entry,
-    find_best_catalog_match_global,
     find_exact_catalog_match,
+    installed_entry,
+    original_entry,
     resolve_author_profile_url,
+    source_link,
 )
-from ...catalog.workers import spt_versions
+from ...catalog.workers import has_links, spt_versions
 from ...config import load_config, save_config
 from ...staging.depissues import active_count, ignore_dep, ignored_deps, issues_by_mod, unignore_dep
 from ...staging.export import ExportThread, is_leftover, profile_folder
@@ -65,7 +69,7 @@ from ...staging.links import (
 )
 from ...staging.metadata import load_mod_meta, save_mod_meta
 from ...staging.modupdates import find_mod_updates
-from ...staging.needs import fetch_needs, save_needs, unknown_needs
+from ...staging.needs import fetch_needs, save_description, save_needs, save_sources, unknown_needs, without_description
 from ...staging.versions import detect_version
 from ...system.procenv import external_env
 from ...version import is_version_newer
@@ -302,21 +306,21 @@ def setup_installed_tab(self):
 
     bulk_layout.addStretch()
 
-    self.btn_bulk_update = QPushButton("Update Selected")
+    self.btn_bulk_update = QPushButton("Update")
     self.btn_bulk_update.setProperty("role", "success")
     self.btn_bulk_update.setProperty("size", "sm")
     self.btn_bulk_update.clicked.connect(lambda: self.update_selected_mods())
     self.btn_bulk_update.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_update)
 
-    self.btn_bulk_enable = QPushButton("Enable Selected")
+    self.btn_bulk_enable = QPushButton("Enable")
     self.btn_bulk_enable.setProperty("role", "success")
     self.btn_bulk_enable.setProperty("size", "sm")
     self.btn_bulk_enable.clicked.connect(lambda: self.bulk_enable_selected())
     self.btn_bulk_enable.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_enable)
 
-    self.btn_bulk_disable = QPushButton("Disable Selected")
+    self.btn_bulk_disable = QPushButton("Disable")
     self.btn_bulk_disable.setProperty("size", "sm")
     self.btn_bulk_disable.clicked.connect(lambda: self.bulk_disable_selected())
     self.btn_bulk_disable.setEnabled(False)
@@ -329,20 +333,23 @@ def setup_installed_tab(self):
     self.act_check_files = files_menu.addAction("Check for missing files", lambda: check_files(self))
     self.act_again = files_menu.addAction("Download again", lambda: download_again(self))
     self.act_again_stop = files_menu.addAction("Stop after this mod", lambda: _bulk_stop(self))
+    self.act_about = files_menu.addAction("Save full descriptions", lambda: save_descriptions(self))
+    self.about_queue = []  # [((mod id, version), [staged part, ...]), ...] whose description is still to be asked for
     files_menu.aboutToShow.connect(lambda: self.act_again_stop.setVisible(bool(self.dep_bulk and self.dep_queue)))
+    files_menu.aboutToShow.connect(lambda: self.act_about.setText("Stop saving descriptions" if self.about_queue else "Save full descriptions"))
     self.btn_bulk_files.setMenu(files_menu)
     self.btn_bulk_files.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_files)
     self.missing_files = {}  # mod name -> files the Forge lists and the stash doesn't have
 
-    self.btn_bulk_export = QPushButton("Export Selected")
+    self.btn_bulk_export = QPushButton("Export Zips")
     self.btn_bulk_export.setProperty("size", "sm")
     self.btn_bulk_export.setToolTip("Save each mod as a .zip with its details, to keep or to install again without the Forge")
     self.btn_bulk_export.clicked.connect(lambda: export_selected(self))
     self.btn_bulk_export.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_export)
 
-    self.btn_bulk_delete = QPushButton("Delete Selected")
+    self.btn_bulk_delete = QPushButton("Delete")
     self.btn_bulk_delete.setProperty("role", "danger")
     self.btn_bulk_delete.setProperty("size", "sm")
     self.btn_bulk_delete.clicked.connect(lambda: self.bulk_delete_selected())
@@ -380,8 +387,12 @@ def load_installed_mods(self):
         meta = load_mod_meta(item) or {}
         tracked = meta.get("check_updates", True)
         # Mods switched off for update checks are never looked up on the Forge, so they can't be mis-matched.
-        matched = find_best_catalog_match_global(item.name) if tracked else None
-        changed = False
+        original = original_entry(meta) if tracked else None
+        if original:  # what was saved since is about the other mod
+            meta = {k: v for k, v in meta.items() if k not in ("link", "forge", "skip_version", "skip_latest")}
+            meta.update({k: original[k] for k in ("category", "fika_status") if original.get(k)})
+        matched = original or (installed_entry(meta, item.name) if tracked else None)
+        changed = bool(original)
 
         if matched and matched.get("title"):
             official_title = matched.get("title").strip()
@@ -399,7 +410,8 @@ def load_installed_mods(self):
         # Self-repair: an installed copy can't be newer than the Forge's latest release. When it claims to be (an old
         # install stamped a bundle's version on a part, e.g. Project Refresh "5.0.4"), trust the plugin's own version.
         exact = find_exact_catalog_match(item.name) if tracked else None
-        if exact and meta.get("version") and is_version_newer(meta["version"], exact.get("version", "")):
+        same = exact and mod_id_from_link(exact.get("link")) == mod_id_from_link(meta.get("link"))
+        if same and meta.get("version") and is_version_newer(meta["version"], exact.get("version", "")):
             read = detect_version(item, "")
             if read and read != meta["version"]:
                 meta["version"] = read
@@ -546,7 +558,7 @@ def render_installed_mods(self, mods):
         meta = load_mod_meta(mod["staged_path"]) or {}
         author_str = meta.get("author")
         if not author_str or author_str == "Community":
-            matched = find_best_catalog_match_global(mod["name"])
+            matched = installed_entry(meta, mod["name"])
             if matched and matched.get("creator"):
                 author_str = matched.get("creator")
         if not author_str:
@@ -679,7 +691,7 @@ def render_installed_mods(self, mods):
             server_meta = load_mod_meta(mod["server_staged"]) or {}
             f_stat = server_meta.get("fika_status")
         if not f_stat or f_stat == "Unknown":
-            matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+            matched = installed_entry(meta, mod["name"])
             if matched and matched.get("fika_status") and matched.get("fika_status") != "Unknown":
                 f_stat = matched.get("fika_status")
                 meta["fika_status"] = f_stat
@@ -729,7 +741,7 @@ def render_installed_mods(self, mods):
         btn_web = QPushButton()
         btn_web.setIcon(QIcon(_nav_pixmap("external", size=14, color=TEXT_MUTED)))
         btn_web.setIconSize(QSize(14, 14))
-        btn_web.setToolTip("View on sp-mod.com Forge")
+        btn_web.setToolTip("Open its source code, or its Forge page when the author linked none")
         btn_web.setProperty("iconBtn", "true")
         btn_web.clicked.connect(lambda _, m=mod: self.open_mod_web(m))
         actions_layout.addWidget(btn_web)
@@ -767,16 +779,16 @@ def update_bulk_actions_bar(self):
 
     if hasattr(self, "btn_bulk_update"):
         n_upd = sum(1 for m in selected_mods if m["name"] in getattr(self, "update_info", {}))
-        self.btn_bulk_update.setText(f"Update Selected ({n_upd})" if n_upd else "Update Selected")
+        self.btn_bulk_update.setText(f"Update ({n_upd})" if n_upd else "Update")
         self.btn_bulk_update.setEnabled(n_upd > 0)
 
     if hasattr(self, "btn_bulk_enable"):
         self.btn_bulk_enable.setEnabled(cnt > 0)
         self.btn_bulk_disable.setEnabled(cnt > 0)
         self.btn_bulk_delete.setEnabled(cnt > 0)
-        self.btn_bulk_files.setEnabled(cnt > 0 or getattr(self, "dep_bulk", False))
+        self.btn_bulk_files.setEnabled(cnt > 0 or getattr(self, "dep_bulk", False) or bool(self.about_queue))
         exporting = getattr(self, "export_thread", None) is not None
-        self.btn_bulk_export.setText("Stop Export" if exporting else "Export Selected")
+        self.btn_bulk_export.setText("Stop Export" if exporting else "Export Zips")
         self.btn_bulk_export.setEnabled(exporting or cnt > 0)
 
 
@@ -864,6 +876,74 @@ def check_files(self):
     progress.canceled.connect(thread.requestInterruption)
 
 
+def save_descriptions(self):
+    """Keep the author's whole description of each selected mod, or stop doing that. Only when asked to: it is a request per mod."""
+    if self.about_queue:
+        self.about_queue = []
+        _descriptions_done(self, "Stopped.")
+        return
+    releases, _ = _selected_releases(self)
+    parts = stash_by_release()
+    queue = list(without_description({k: parts[k] for k in releases}).items())
+    if not queue:
+        self.toast.info("Their descriptions are already saved" if releases else "None of these came from the Forge")
+        return
+    minutes = max(1, round(len(queue) / PER_MINUTE))
+    if QMessageBox.question(
+        self, "Save Full Descriptions?",
+        f"This asks the Forge about {len(queue)} mod{'s' if len(queue) != 1 else ''}, one at a time, and takes about {minutes} minute{'s' if minutes != 1 else ''}.<br><br>"
+        "You can keep using the app. To stop, open <b>Files</b> again. What is saved stays saved, and the next time goes on from there.",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+    ) != QMessageBox.Yes:
+        return
+    self.about_queue, self.about_total, self.about_saved = queue, len(queue), 0
+    self.update_bulk_actions_bar()
+    _next_description(self)
+
+
+def _next_description(self):
+    queue = self.about_queue
+    if not queue:
+        return
+    if not getattr(self, "installing", None) and getattr(self, "export_thread", None) is None:  # those show their own progress
+        n = self.about_total - len(queue)
+        self.show_download_progress(f"Saving descriptions ({n + 1} of {self.about_total})...", 100 * n // self.about_total)
+    key, parts = queue[0]
+
+    def look(stop):
+        try:
+            return fetch_about(f"https://sp-mod.com/mod/{key[0]}", tries=2), ""
+        except Exception as e:
+            return None, "" if getattr(e, "code", None) == 404 else str(e) or "The Forge can't be reached"  # 404: not there anymore
+
+    def answered(got):
+        if self.about_queue is not queue or not got:  # stopped, or another profile now
+            return
+        found, error = got
+        if error:
+            self.about_queue = []
+            _descriptions_done(self, f"{error} The rest can be saved another time.")
+            return
+        if found is not None:
+            save_description(key, parts, found)
+            self.about_saved += 1
+        queue.pop(0)
+        if queue:
+            QTimer.singleShot(500, lambda: _next_description(self) if self.about_queue is queue else None)  # lets a click go first
+        else:
+            _descriptions_done(self, "")
+
+    self.run_forge(look, answered)
+
+
+def _descriptions_done(self, why):
+    if not getattr(self, "installing", None) and getattr(self, "export_thread", None) is None:
+        self.hide_download_progress()
+    self.update_bulk_actions_bar()
+    gone = self.about_total - self.about_saved if not why else 0
+    self.toast.info(f"{self.about_saved} description{'s' if self.about_saved != 1 else ''} saved. {why or (f'{gone} no longer on the Forge.' if gone else '')}".strip())
+
+
 def download_again(self, releases=None):
     """Get the same versions once more: files the stash never kept come along, and your edited settings stay."""
     if getattr(self, "installing", None):
@@ -923,13 +1003,21 @@ def remember_needs(self):
     """Save what the installed mods need while the Forge can still say. Asks only about mods where that isn't known."""
     spt = forge_version(getattr(self, "installed_spt_ver", None))
     asked = self.__dict__.setdefault("needs_asked", set())  # the Forge didn't know these, so don't ask all day
-    if not spt or getattr(self, "installing", None) or getattr(self, "export_thread", None) is not None or getattr(self, "needs_running", False):
+    if getattr(self, "installing", None) or getattr(self, "export_thread", None) is not None or getattr(self, "needs_running", False):
         return
+    if not spt or not stash_by_release():
+        self.show_info("")
+        return
+    save_sources()
     stash = paths.STAGED_CLIENT
     releases = {k: p for k, p in unknown_needs().items() if k not in asked}
     if not releases:
+        _show_saved(self)
         return
     self.needs_running = True
+    self.show_info("wait")
+    self.show_activity()
+    answer = []
 
     def look(stop):
         try:
@@ -941,11 +1029,29 @@ def remember_needs(self):
         if needs is not None and stash == paths.STAGED_CLIENT:  # still the same profile
             save_needs(releases, needs)
             asked.update(releases.keys() - needs.keys())
+            answer.append(needs)
 
     def ended():
         self.needs_running = False
+        self.show_activity()
+        if stash == paths.STAGED_CLIENT:
+            _show_saved(self) if answer else self.show_info("failed")
 
     self.run_forge(look, answered).finished.connect(ended)
+
+
+def _show_saved(self):
+    """Say that the mods' info is saved, unless the mod list, which has their source links, is still loading."""
+    thread = getattr(self, "rss_thread", None)
+    if thread is not None and thread.isRunning() and not thread.dropped:
+        self.show_info("wait")  # its end starts remember_needs again
+        return
+    if not has_links(forge_version(self.installed_spt_ver)):
+        self.show_info("links")
+        return
+    gone = sorted({(load_mod_meta(parts[0]) or {}).get("title") or parts[0].name for parts in unknown_needs().values()})
+    names = ", ".join(gone[:10]) + (f" and {len(gone) - 10} more" if len(gone) > 10 else "")
+    self.show_info("saved", f"You can export them now. The Forge doesn't say what these need: {names}" if gone else "You can export them now")
 
 
 def export_selected(self):
@@ -1123,9 +1229,9 @@ def open_mod_folder(self, mod):
 
 
 def open_mod_web(self, mod):
-    meta = load_mod_meta(mod["staged_path"]) if mod.get("staged_path") else {}
-    matched = find_best_catalog_match_global(mod["name"])
-    link = meta.get("link") or (matched.get("link") if matched else None)
+    meta = load_mod_meta(mod.get("staged_path")) or {}
+    matched = installed_entry(meta, mod["name"])
+    link = source_link(matched, meta.get("forge")) or meta.get("link") or (matched.get("link") if matched else None)
     if not link:
         query = urllib.parse.quote(mod["name"])
         link = f"https://sp-mod.com/mods?query={query}"
@@ -1162,14 +1268,29 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
         fika_color = WARNING
 
     web_url = self.author_urls.get(mod["name"], "") if author != "Community" else ""
-    mod_link = matched.get("link", "") if matched else ""
+    mod_link = (matched or meta).get("link") or ""
+
+    saved = meta.get("forge") or {}
+    source, license_name = source_link(matched, saved), (matched or {}).get("license") or saved.get("license")
 
     open_page_html = (
-        f"<a href=\"{html.escape(mod_link)}\" style=\"display:inline-block; background-color:rgba(124,140,255,0.10); border:1px solid rgba(124,140,255,0.25); border-radius:6px; padding:6px 12px; color:{ACCENT}; text-decoration:none; font-weight:600; font-size:12px; margin-bottom:14px;\">Open Page</a>"
-        if mod_link else ""
+        f"<a href=\"{html.escape(source or mod_link)}\" style=\"display:inline-block; background-color:rgba(124,140,255,0.10); border:1px solid rgba(124,140,255,0.25); border-radius:6px; padding:6px 12px; color:{ACCENT}; text-decoration:none; font-weight:600; font-size:12px; margin-bottom:14px;\">{'Source Code' if source else 'Forge Page'}</a>"
+        if source or mod_link else ""
     )
 
     spt_row = f"<tr><td style=\"color:{TEXT_MUTED};\"><b>SPT Version:</b></td><td>{html.escape(spt_ver)}</td></tr>" if spt_ver else ""
+
+    def row(name, value):
+        return f"<tr><td style=\"color:{TEXT_MUTED};\"><b>{name}:</b></td><td>{value}</td></tr>"
+
+    source_row = ""
+    if source:
+        shown = html.escape(re.sub(r"^https?://(www\.)?", "", source))
+        source_row = row("Source", f"<a href=\"{html.escape(source)}\" style=\"color:{ACCENT};\">{shown}</a>")
+        if mod_link:
+            source_row += row("Forge", f"<a href=\"{html.escape(mod_link)}\" style=\"color:{TEXT_MUTED};\">Mod page</a>")
+    if isinstance(license_name, str):
+        source_row += row("License", html.escape(license_name))
     author_link = f"| <a href=\"{html.escape(web_url)}\" style=\"color:{ACCENT};\">Author profile</a>" if web_url else ""
 
     return f"""<div style=\"color:{TEXT}; font-size:13px; line-height:1.5;\">
@@ -1183,6 +1304,7 @@ def _render_installed_detail_html(self, mod, matched, desc_html):
                 <tr><td style=\"color:{TEXT_MUTED};\"><b>Category:</b></td><td>{html.escape(cat)}</td></tr>
                 {spt_row}
                 <tr><td style=\"color:{TEXT_MUTED};\"><b>Fika:</b></td><td><span style=\"color:{fika_color}; font-weight:600;\">{html.escape(fika)}</span></td></tr>
+                {source_row}
             </table>
         </div>
         {desc_html}
@@ -1197,13 +1319,13 @@ def _on_full_description_fetched(self, mod_name, full_desc):
         return
     if not full_desc:
         return  # the summary stays
-    matched = find_best_catalog_match_global(mod_name)
+    matched = installed_entry(load_mod_meta(current.get("staged_path")), mod_name)
     self._detail_body = full_desc
     self.installed_detail.setHtml(self._render_installed_detail_html(current, matched, self._detail_body))
 
 
 def show_installed_mod_detail(self, mod):
-    matched = find_best_catalog_match_global(mod["name"])
+    matched = installed_entry(load_mod_meta(mod.get("staged_path")), mod["name"])
     desc_html = matched.get("description", "") if matched else ""
 
     # Strip the cached catalog wrapper (image, title, author, hr) and leave only the body excerpt.
@@ -1214,6 +1336,10 @@ def show_installed_mod_detail(self, mod):
     desc_html = re.sub(r'<p[^>]*>\s*<a[^>]*href=[^>]*sp-mod\.com[^>]*>.*?</a>\s*</p>', '', desc_html, count=1, flags=re.IGNORECASE | re.DOTALL)
     text = html.unescape(re.sub(r"<[^>]+>", "", desc_html)).strip()
     self._detail_body = f"<p>{html.escape(text)}</p>" if text else ""
+    own = load_mod_meta(mod.get("staged_path")) or {}
+    saved = (own.get("forge") or {}).get("about") if not own.get("bundled_in") else None
+    if saved and isinstance(saved, str):
+        self._detail_body = clean_author_html(saved)  # again: it may come from someone else's .zip
 
     mod_link = matched.get("link", "") if matched else ""
 
@@ -1252,7 +1378,7 @@ def show_installed_mod_detail(self, mod):
 
     self.current_selected_installed_mod = mod
 
-    if mod_link:
+    if mod_link and not saved:
         self.run_forge(lambda stop: fetch_about(mod_link).get("about"), lambda about: self._on_full_description_fetched(mod["name"], about))
 
     def show_author(_url):
@@ -1285,12 +1411,12 @@ def show_installed_table_context_menu(self, pos):
     """)
 
     act_open_folder = menu.addAction("Open Folder in File Manager")
-    act_open_web = menu.addAction("Open Web Page on sp-mod.com")
+    act_open_web = menu.addAction("Open Source Code or Web Page")
 
     meta = load_mod_meta(mod["staged_path"]) or {}
     author_str = meta.get("author")
     if not author_str or author_str == "Community":
-        matched = find_best_catalog_match_global(mod["name"])
+        matched = installed_entry(meta, mod["name"])
         if matched:
             author_str = matched.get("creator")
 
@@ -1625,14 +1751,14 @@ def filter_installed_mods(self, text=None):
 
 
 def toggle_mod(self, mod):
-    """Disable a mod, or enable it once the Forge has said which dependencies it needs."""
+    """Disable a mod, or enable it once it is known what it needs: from what is saved with it, else from the Forge."""
     name = mod["name"]
     if name in self.enabling:
         return
     meta = load_mod_meta(mod.get("staged_path")) or {}
-    matched = mod["disabled"] and (catalog_entry(meta.get("link")) or find_best_catalog_match_global(name))
+    matched = mod["disabled"] and installed_entry(meta, name)
     saved = saved_dependencies(meta) if mod["disabled"] else None
-    if not matched:
+    if not matched or saved is not None:
         return _toggle_mod(self, mod, saved or [])
     self.enabling.add(name)
 
@@ -1640,12 +1766,7 @@ def toggle_mod(self, mod):
         self.enabling.discard(name)
         _toggle_mod(self, mod, deps or [])
 
-    def look(stop):
-        errors = []
-        deps = fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}, errors)
-        return saved if errors else deps
-
-    self.run_forge(look, fetched)
+    self.run_forge(lambda stop: fetch_mod_dependencies_sync({"link": matched["link"], "version": meta.get("version")}), fetched)
 
 
 def _toggle_mod(self, mod, deps):
@@ -1717,7 +1838,7 @@ def audit_installed_dependencies(self):
         if not mod.get("track_updates", True):
             continue  # pinned: never looked up on the Forge
         meta = load_mod_meta(mod["staged_path"]) or {}
-        matched = catalog_entry(meta.get("link")) or find_best_catalog_match_global(mod["name"])
+        matched = installed_entry(meta, mod["name"])
         if matched or meta.get("link"):
             saved[mod["name"]] = saved_dependencies(meta)
         if matched:

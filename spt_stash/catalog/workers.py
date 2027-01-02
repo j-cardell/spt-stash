@@ -13,16 +13,16 @@ from PySide6.QtCore import QThread, Signal
 from .. import paths
 from ..staging.metadata import load_mod_meta
 from ..version import parse_version_tuple, spt_badge, spt_versions_matching, version_key
-from .forgecompat import API, iter_pages, mod_id_from_link
+from .forgecompat import API, iter_pages, mod_id_from_link, source_and_license
 from .http import this_thread
 from .matching import _names, _targets, author_url, find_exact_catalog_match
 
-LIST_URL = f"{API}/mods?per_page=50&sort=-updated_at&include=versions,category"  # 50 is the most the Forge sends
+LIST_URL = f"{API}/mods?per_page=50&sort=-updated_at&include=versions,category,license,source_code_links"  # 50 is the most the Forge sends
 PAGE_DELAY = 2.0  # seconds between pages, so a long load leaves room for other requests (see http.PER_MINUTE)
 FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
 VERSIONS_TTL = 24 * 3600
 MAX_SEARCHES = 20  # names looked up on the Forge per run; the rest have their turn the next time
-ENTRY_FORMAT = 3  # raised when entries hold something new: lists saved before that are loaded in full once
+ENTRY_FORMAT = 4  # raised when entries hold something new: lists saved before that are loaded in full once
 ALL = "all"  # the scope that holds every SPT version
 
 
@@ -69,6 +69,12 @@ def scope_ids(scope):
     return set(saved["ids"]) if saved and paths.CATALOG_CACHE_FILE.exists() else None
 
 
+def has_links(scope):
+    """Whether a list that covers this SPT version was fully loaded since lists have the mods' source links."""
+    saved = _read_json(_scopes_file(), {})
+    return any((saved.get(s) or {}).get("format") == ENTRY_FORMAT for s in (scope, ALL))
+
+
 def near_ids(scope):
     """The mod ids listed for another patch of the same SPT line (5.0.0 when `scope` is 5.0.1), but not for `scope`."""
     return set((_read_json(_scopes_file(), {}).get(scope) or {}).get("near") or ())
@@ -107,6 +113,7 @@ def api_entry(mod, known):
         "description": f"<p>{html.escape(str(mod.get('teaser') or ''))}</p>",
         "date": mod.get("published_at") or "",
         "updated": mod.get("updated_at") or "",
+        **source_and_license(mod),
     }
 
 

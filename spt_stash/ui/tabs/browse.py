@@ -4,7 +4,7 @@
 import html
 import re
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -32,6 +32,7 @@ from ...catalog.forgecompat import (
     last_releases,
     mod_id_from_link,
 )
+from ...catalog.matching import source_link
 from ...catalog.workers import ALL, CatalogThread, ForgeQueryThread, near_ids, scope_ids, spt_versions
 from ...staging.links import create_relative_symlink
 from ...staging.workers import ModDownloaderThread, ModInstallerThread
@@ -581,6 +582,8 @@ def fetch_remote_mods(self, force_refresh=False):
     thread.waiting.connect(current(waiting))
     thread.error.connect(current(failed))
     thread.finished.connect(current(self.show_activity))
+    if getattr(self, "needs_timer", None):
+        thread.finished.connect(current(lambda: self.needs_timer.start(1000)))  # the list brought source links: save them now
     thread.start()
     self.show_activity()
 
@@ -865,8 +868,10 @@ def render_mod_detail_html(self, mod):
         return f"<a href='{html.escape(url)}'>{html.escape(text)}</a>"
 
     rows = []
-    if mod.get("source_code"):
-        rows.append(("Source", link(mod["source_code"], re.sub(r"^https?://(www\.)?", "", mod["source_code"]))))
+    source = source_link(mod)
+    if source:
+        rows.append(("Source", link(source, re.sub(r"^https?://(www\.)?", "", source))))
+        rows.append(("Forge", link(mod["link"], "Mod page")))  # the button opens the source
     if mod.get("license"):
         rows.append(("License", html.escape(mod["license"])))
     if mod.get("virustotal"):
@@ -925,6 +930,7 @@ def on_remote_mod_selected(self):
     mod = items[0].data(Qt.UserRole)
     self.current_selected_remote_mod = mod
     self.btn_open_web.setEnabled(True)
+    self.btn_open_web.setText("Source Code" if source_link(mod) else "Forge Page")
     self.detail_action_card.setVisible(True)
     self.lbl_detail_title.setText(_mod_header_html(mod))
 
@@ -1386,8 +1392,11 @@ def on_remote_mod_installed(self, success, message, mod_info):
 
 
 def open_mod_in_browser(self):
-    if hasattr(self, "current_selected_remote_mod") and self.current_selected_remote_mod.get("link"):
-        QDesktopServices.openUrl(self.current_selected_remote_mod["link"])
+    """The source code when the author linked it, which outlives the Forge; otherwise the mod's Forge page."""
+    mod = getattr(self, "current_selected_remote_mod", None) or {}
+    url = source_link(mod) or mod.get("link")
+    if url:
+        QDesktopServices.openUrl(QUrl(url))
 
 
 # ------------------ Installer Tab ------------------

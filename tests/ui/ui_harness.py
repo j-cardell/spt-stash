@@ -406,6 +406,15 @@ check("(setup) wrong version on disk", meta_of("client", "ProjectRefresh").get("
 w.load_installed_mods()
 pump(0.5)
 check("a reload repairs it to 1.0.0", meta_of("client", "ProjectRefresh").get("version") == "1.0.0", meta_of("client", "ProjectRefresh").get("version"))
+from spt_stash.catalog.matching import find_exact_catalog_match as exact6  # noqa: E402
+
+pr6 = exact6("ProjectRefresh")
+bad = {**meta_of("client", "ProjectRefresh"), "title": "SAIN", "link": exact6("SAIN")["link"] if exact6("SAIN") else meta_of("client", "SAIN")["link"], "description": f"<a href='{pr6['link']}'>page</a>", "forge": {"title": "SAIN"}}
+save_mod_meta(paths.STAGED_CLIENT / "ProjectRefresh", bad)
+w.load_installed_mods()
+pump(0.5)
+fixed6 = meta_of("client", "ProjectRefresh")
+check("a reload gives a mod its own identity back", fixed6.get("link") == pr6["link"] and fixed6.get("title") == "Project Refresh" and "forge" not in fixed6, fixed6)
 
 # ================================================================================================
 section("7. Game-folder files, Windows paths, and .7z with the app's library path leaking in")
@@ -565,7 +574,17 @@ pump(0.2)
 check("a selected mod with no update does not enable it", not w.btn_bulk_update.isEnabled(), w.btn_bulk_update.text())
 w._on_mod_row_checked(mod_named("Test Plugin 11"), True)
 pump(0.2)
-check("selecting an outdated mod enables 'Update Selected (1)'", w.btn_bulk_update.isEnabled() and w.btn_bulk_update.text() == "Update Selected (1)", w.btn_bulk_update.text())
+count_ = w.lbl_bulk_count.text()
+w.lbl_bulk_count.setText("1091 of 1091 selected")
+w.btn_bulk_update.setText("Update (34)")
+pump(0.3)
+shot(w, "bulk_bar")
+bar_ = w.btn_bulk_update.parentWidget()
+need_ = w.width() - bar_.width() + bar_.sizeHint().width()
+check("bulk bar: its labels fit in a 1276 px window", need_ <= 1276, need_)
+w.lbl_bulk_count.setText(count_)
+w.update_bulk_actions_bar()
+check("selecting an outdated mod enables 'Update (1)'", w.btn_bulk_update.isEnabled() and w.btn_bulk_update.text() == "Update (1)", w.btn_bulk_update.text())
 w.btn_bulk_update.click()
 pump(0.3)
 check("Update Selected queues only the selected outdated mod", len(QUEUED) == 1 and [q["title"] for q in QUEUED[0]] == ["Test Plugin 11"], QUEUED)
@@ -3634,13 +3653,13 @@ with Stall() as st:
 check("opening an installed mod's details does not freeze", st.worst < STALL_OK, f"{st.worst:.2f}s")
 check("...and the author's own description arrives, without pictures", "Told by the author." in w.installed_detail.toPlainText() and "<img" not in w.installed_detail.toHtml(), w.installed_detail.toPlainText())
 shot(w._installed_detail_popup, "installed_details")
-find36 = installed_tab.find_best_catalog_match_global
-installed_tab.find_best_catalog_match_global = lambda name: {
-    **(find36(name) or {}), "link": "https://sp-mod.com/mod/1/x",
+find36 = installed_tab.installed_entry
+installed_tab.installed_entry = lambda meta, name: {
+    **(find36(meta, name) or {}), "link": "https://sp-mod.com/mod/1/x",
     "description": "<h2>X</h2><p><b>Created by:</b> Y</p><hr/><p>Rare stock & more...</p><p><a href='https://sp-mod.com/mod/1/x'>Click here</a></p>",
 }  # laid out like a real catalog entry
 installed_tab.show_installed_mod_detail(w, picked)  # as first shown, before the full description arrives
-installed_tab.find_best_catalog_match_global = find36
+installed_tab.installed_entry = find36
 text_ = w.installed_detail.toPlainText()
 check("the details popup shows the description without its HTML tags", "Rare stock & more..." in text_ and "<" not in text_ and "Click here" not in text_, text_)
 w.web_detail.setHtml("<a href='https://sp-mod.com/'>link</a>")
@@ -4116,7 +4135,7 @@ check("export: it can be stopped, and the profile can't be switched meanwhile", 
 wait_for(lambda: w.export_thread is None, 60)
 zips = sorted(NAS.rglob("*.zip"))
 check("export: one .zip per mod, in a folder with the profile's name", len(zips) == n26 and {z.parent.name for z in zips} == {CFGM.active_profile_name()} and not DIALOGS, (zips, DIALOGS, n26))
-check("export: says where they are and the button is back", toasts26 and str(NAS) in toasts26[-1] and w.btn_bulk_export.text() == "Export Selected", toasts26)
+check("export: says where they are and the button is back", toasts26 and str(NAS) in toasts26[-1] and w.btn_bulk_export.text() == "Export Zips", toasts26)
 check("export: the details are in it", any(json.loads(zf26.ZipFile(z).read("spt-stash.json"))["parts"].get("client/ExpOne", {}).get("title") == "ExpOne" for z in zips))
 check("export: the folder is remembered", CFGM.load_config().get("export_dir") == str(NAS))
 QFileDialog.getExistingDirectory, w.toast.success = real_dir, toast26
@@ -4150,17 +4169,105 @@ def up26(pairs, spt, tries=1):
 EX26.fetch_dependencies_of = up26
 stage_mod({"title": "ExpGone", "link": "https://sp-mod.com/mod/2602/expgone"}, "1.0.0", folder="ExpGone")
 w.installed_spt_ver = "SPT 4.1.6"
+EX26.fetch_dependencies_of, NEEDS26 = down26, installed_tab.fetch_needs
+installed_tab.fetch_needs = lambda *a: (time.sleep(0.5), down26([], ""))
+installed_tab.remember_needs(w)
+check("info: the sidebar says it is being saved, and to keep the app open", w.lbl_info.isVisibleTo(w) and "Keep Stash open" in w.lbl_info.text() and w.activity.isVisibleTo(w) and "what your mods need" in w.lbl_activity.text(), (w.lbl_info.text(), w.lbl_activity.text()))
+shot(w, "info_wait")
+wait_for(lambda: not w.needs_running, 20)
+pump(0.2)
+check("info: says so when it didn't work", "Couldn't get" in w.lbl_info.text() and not w.activity.isVisibleTo(w), w.lbl_info.text())
+installed_tab.fetch_needs, EX26.fetch_dependencies_of = NEEDS26, up26
+ASKED26.clear()
+links26, installed_tab.has_links = installed_tab.has_links, lambda scope: False
 for _ in range(3):
     installed_tab.remember_needs(w)
     wait_for(lambda: not w.needs_running, 20)
     pump(0.2)
+check("info: never says saved when the list with the source links didn't load", "source links aren't saved" in w.lbl_info.text(), w.lbl_info.text())
+shot(w, "info_links")
+installed_tab.has_links = lambda scope: True
+installed_tab.remember_needs(w)
+check("info: then that it is saved, and which mods the Forge knows nothing of", "is saved" in w.lbl_info.text() and "ExpGone" in w.lbl_info.toolTip() and not w.activity.isVisibleTo(w), (w.lbl_info.text(), w.lbl_info.toolTip()))
+shot(w, "info_saved")
+installed_tab.has_links = links26
 check("needs: saved in the stash with one request, and nothing is asked twice", len(ASKED26) == 1 and load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]["dependencies"] == [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}], ASKED26)
+m26 = load_mod_meta(paths.STAGED_CLIENT / "ExpForge")
+m26["forge"].update(source_code="https://github.com/a/b?x=1&y=2", license="MIT")
+save_mod_meta(paths.STAGED_CLIENT / "ExpForge", m26)
+shown26 = installed_tab._render_installed_detail_html(w, {"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"}, None, "")
+for entry26, text26, url26 in (({"source_code": "https://github.com/a/b"}, "Source Code", "https://github.com/a/b"), ({}, "Forge Page", "https://sp-mod.com/mod/9/x")):
+    OPENED.clear()
+    w.current_selected_remote_mod = {"title": "X", "link": "https://sp-mod.com/mod/9/x", **entry26}
+    w.open_mod_in_browser()
+    check(f"browse: {text26} is what the page button opens", OPENED == [url26], OPENED)
+w.current_selected_remote_mod = None
+OPENED.clear()
+w.open_mod_web({"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"})
+check("installed: the page button opens the source code, not the Forge", OPENED == ["https://github.com/a/b?x=1&y=2"] and ">Source Code</a>" in shown26, OPENED)
+check("details: the saved source link and license show without the Forge", "github.com/a/b?x=1&amp;y=2</a>" in shown26 and "MIT" in shown26, shown26)
+real_sync26, SYNC26, live26 = installed_tab.fetch_mod_dependencies_sync, [], paths.CLIENT_MODS_DIR / "ExpForge"
+installed_tab.fetch_mod_dependencies_sync = lambda *a, **k: SYNC26.append(a) or []
+for _ in range(2):
+    w.toggle_mod(next(m for m in w.all_installed_mods if m["name"] == "ExpForge"))
+    SYNC26.append(live26.is_symlink())
+    pump(0.3)
+check("turning a mod on uses the dependencies saved with it, without asking the Forge", SYNC26 == [False, True], SYNC26)
+installed_tab.fetch_mod_dependencies_sync = real_sync26
+ABOUT26, real_about26 = [], installed_tab.fetch_about
+
+
+def about26(link, tries=1, timeout=10):
+    ABOUT26.append(link)
+    if link.endswith("/2602"):
+        raise urllib.error.HTTPError(link, 404, "Not Found", {}, None)
+    return {"about": "<p>Press F7 <script>x</script>to open it</p>"}
+
+
+installed_tab.fetch_about = about26
+installed_tab.remember_needs(w)
+pump(0.3)
+check("descriptions: nothing is asked unless you choose to", not ABOUT26, ABOUT26)
+w.load_installed_mods()
+w.select_all_installed_mods()
+DIALOGS.clear()
+ANSWER["seq"] = [QMessageBox.No]
+w.act_about.trigger()
+pump(0.3)
+check("descriptions: says how long it takes, and No asks nothing", DIALOGS and "one at a time" in DIALOGS[-1]["text"] and not ABOUT26 and not w.about_queue, (DIALOGS, ABOUT26))
+BUSY26 = []
+
+
+def busy26(link, tries=1, timeout=10):
+    BUSY26.append(link)
+    raise OSError("The Forge asked us to wait about 60 minutes.")
+
+
+installed_tab.fetch_about = busy26
+w.act_about.trigger()
+wait_for(lambda: not w.about_queue, 20)
+pump(1.0)
+check("descriptions: a pause stops it at once, the other mods are not tried", len(BUSY26) == 1 and not w.dl_frame.isVisible(), BUSY26)
+installed_tab.fetch_about = about26
+w.act_about.trigger()
+wait_for(lambda: not w.about_queue, 40)
+pump(0.3)
+got26 = load_mod_meta(paths.STAGED_CLIENT / "ExpForge")["forge"]
+check("descriptions: saved next to the dependencies, and a mod that left the Forge doesn't stop it", "Press F7" in got26["about"] and got26["dependencies"] and any(u.endswith("/2602") for u in ABOUT26), (got26, ABOUT26))
+n26 = len(ABOUT26)
+installed_tab.show_installed_mod_detail(w, {"name": "ExpForge", "staged_path": paths.STAGED_CLIENT / "ExpForge"})
+pump(0.5)
+check("descriptions: the saved one shows without asking, cleaned again", "Press F7" in w.installed_detail.toPlainText() and "<script" not in w._detail_body and len(ABOUT26) == n26, (w._detail_body, ABOUT26))
+w._installed_detail_popup.hide()
+installed_tab.fetch_about = real_about26
+DIALOGS.clear()
 EX26.fetch_dependencies_of = down26  # the Forge is gone: an export still has them
 DIALOGS.clear()
 w.btn_bulk_export.click()
 wait_for(lambda: w.export_thread is None, 60)
 z26 = next((OUT / "nas2").rglob("ExpForge*.zip"))
-check("needs: they are in a .zip made without the Forge", not DIALOGS and json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]["dependencies"][0]["title"] == "Lib", DIALOGS)
+f26 = json.loads(zf26.ZipFile(z26).read("spt-stash.json"))["forge"]
+check("needs: they are in a .zip made without the Forge, which only warns about the mod the Forge never knew", len(DIALOGS) == 1 and "what 1 of them need" in DIALOGS[0]["text"] and f26["dependencies"][0]["title"] == "Lib" and f26["source_code"].startswith("https://github.com/a/b") and "Press F7" in f26["about"], DIALOGS)
 EX26.fetch_dependencies_of = real_fetch26
 QFileDialog.getExistingDirectory = real_dir
 DIALOGS.clear()

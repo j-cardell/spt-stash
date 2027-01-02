@@ -4,6 +4,7 @@ SPT Stash — Native Unit Tests Suite
 Tests catalog matching, semver parsing, metadata sidecars, preset exports, and staging helpers.
 """
 
+import atexit
 import json
 import os
 import re
@@ -16,6 +17,12 @@ from unittest import mock
 
 # Add repo root to path
 ROOT_DIR = Path(__file__).resolve().parent.parent
+# The app finds its folders from HOME as it is imported. Opening the window loads, and may repair, the mods there: never the real ones.
+_home = tempfile.TemporaryDirectory(prefix="spt-stash-tests-")
+atexit.register(_home.cleanup)
+os.environ["HOME"] = _home.name
+os.environ.pop("SPT_PATH", None)
+
 sys.path.insert(0, str(ROOT_DIR))
 
 # Set headless Qt rendering environment
@@ -742,6 +749,46 @@ class TestSPTModManagerCore(unittest.TestCase):
         bad = self._api_mod(3)
         bad["versions"][0]["link"] = "https://evil.example/x.zip"
         self.assertEqual(W.api_entry(bad, known)["download_url"], "")  # only the Forge's own links reach the downloader
+        self.assertNotIn("source_code", e)
+        links = [{"url": "javascript:alert(1)"}, {"url": "https://github.com/a/b"}, {"url": "https://codeberg.org/a/b"}]
+        src = W.api_entry(self._api_mod(3, source_code_links=links, license={"name": "MIT"}), known)
+        self.assertEqual((src["source_code"], len(src["source_links"]), src["license"]), ("https://github.com/a/b", 2, "MIT"))
+
+    def test_a_saved_link_beats_a_look_alike_name(self):
+        from spt_stash.catalog import matching as M
+
+        def entry(i, title, ver, desc):
+            return {"title": title, "link": f"https://sp-mod.com/mod/{i}/{title.lower()}", "version": ver, "description": desc}
+
+        mods = [entry(1, "Aster", "1.1.0", "<p>A trader for you</p>"), entry(2, "Quartermaster", "0.1.0", "<p>Sell everything</p>")]
+        with mock.patch.object(M, "_catalog", lambda: (M._names(mods), {M.mod_id_from_link(m["link"]): m for m in mods})):
+            self.assertIsNone(M.find_best_catalog_match_global("ZZMasterProgressionThing"))  # has "aster" in it
+            good = {"link": mods[1]["link"], "version": "0.1.0", "description": "<p>Sell everything</p>"}
+            self.assertEqual(M.installed_entry(good, "Aster")["title"], "Quartermaster")
+            self.assertIsNone(M.installed_entry({"link": "https://sp-mod.com/mod/9/gone"}, "Aster"))  # left the Forge
+            self.assertIsNone(M.original_entry(good))
+            self.assertEqual(M.original_entry({**good, "link": mods[0]["link"]})["title"], "Quartermaster")
+            self.assertEqual(M.original_entry({**good, "link": mods[0]["link"], "description": "x https://sp-mod.com/mod/2/q"})["title"], "Quartermaster")
+            self.assertIsNone(M.original_entry({**good, "link": mods[0]["link"], "description": "<p>An old teaser of Aster</p>"}))
+
+    def test_sources_are_kept_in_the_stash(self):
+        from spt_stash.staging import needs as N
+        from spt_stash.staging.metadata import load_mod_meta, save_mod_meta
+
+        link = "https://sp-mod.com/mod/3/m3"
+        with tempfile.TemporaryDirectory() as d:
+            part = Path(d) / "Mod3"
+            part.mkdir()
+            deps = [{"title": "Lib", "link": "https://sp-mod.com/mod/7/lib"}]
+            save_mod_meta(part, {"title": "Mod 3", "link": link, "version": "1.0.0", "forge": {"link": link, "dependencies": deps}})
+            entry = {"link": link, "title": "Mod 3", "source_code": "https://github.com/a/b", "license": "MIT"}
+            with mock.patch.object(N, "stash_by_release", lambda: {(3, "1.0.0"): [part]}):
+                with mock.patch.object(N, "catalog_entry", lambda _: dict(entry)):
+                    N.save_sources()
+                with mock.patch.object(N, "catalog_entry", lambda _: None):  # gone from the Forge
+                    N.save_sources()
+            forge = load_mod_meta(part)["forge"]
+            self.assertEqual((forge["source_code"], forge["license"], forge["dependencies"]), ("https://github.com/a/b", "MIT", deps))
 
     def test_spt_versions_matching(self):
         known = ["3.11.4", "4.0.0", "4.0.10", "4.0.13", "4.1.0", "4.1.1", "4.1.3", "4.1.6", "4.1.7", "5.0.0", "5.0.1"]
@@ -857,8 +904,12 @@ class TestSPTModManagerCore(unittest.TestCase):
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
             self.assertEqual(len(self._load("4.1.6")["page"]), 3)  # due again
             saved = json.loads((Path(d) / "catalog_scopes.json").read_text())
+            self.assertTrue(W.has_links("4.1.6"))
             del saved["4.1.6"]["format"]  # as 1.6.3 saved it: its entries lack author links and Fika
             (Path(d) / "catalog_scopes.json").write_text(json.dumps(saved))
+            self.assertTrue(W.has_links("4.1.6"))  # the list of every version, loaded above, has them
+            with mock.patch.object(W, "ALL", "not loaded"):
+                self.assertFalse(W.has_links("4.1.6"))
             self.assertEqual((len(self._load("4.1.6")["page"]), len(self._load("4.1.6")["page"])), (3, 0))  # once
             # an unknown installed version gets the newest one the Forge has
             forge["5.0.1"] = [self._api_mod(20, spt="5.0.1")]
@@ -981,6 +1032,31 @@ class TestSPTModManagerCore(unittest.TestCase):
             with self.assertRaises(http.ForgeBusy):
                 http.urlopen_with_certs("https://sp-mod.com/api/v0/mods?page=1")
             self.assertEqual(len(sent), 3)  # the pause is over: it asks again
+
+    def test_descriptions_stay_under_the_limits(self):
+        import io
+
+        from spt_stash.catalog import dependencies, http
+
+        now, sent = [1_000_000.0], []
+
+        def answer(req, **kw):
+            sent.append(now[0])
+            return io.BytesIO(b'{"success": true, "data": {"description": "<p>Hi</p>"}}')
+
+        self._own_request_log()
+        with mock.patch.object(http.urllib.request, "urlopen", answer), mock.patch.object(http.time, "time", lambda: now[0]), \
+                mock.patch.object(http.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)):
+            for i in range(50):
+                self.assertEqual(dependencies.fetch_about(f"https://sp-mod.com/mod/{i + 1}"), {"about": "<p>Hi</p>"})
+            self.assertGreaterEqual(min(b - a for a, b in zip(sent, sent[1:])), 60 / http.PER_MINUTE)
+            with mock.patch.object(http, "PER_DAY", 50), self.assertRaises(http.ForgeBusy):
+                dependencies.fetch_about("https://sp-mod.com/mod/51")
+            self.assertEqual(len(sent), 50)  # over the day's share: not sent at all
+            http._pause("https://sp-mod.com/api/v0/x", 3600)
+            with self.assertRaises(http.ForgeBusy):
+                dependencies.fetch_about("https://sp-mod.com/mod/51")
+            self.assertEqual(len(sent), 50)
 
     def _own_request_log(self):
         from spt_stash.catalog import http
