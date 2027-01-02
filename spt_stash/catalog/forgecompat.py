@@ -230,7 +230,11 @@ def find_releases(wanted, spt, stop=None):
         if mod_id in listed and (mod_id, ver) not in found and re.fullmatch(r"[0-9A-Za-z][\w.+-]*", ver):
             if stop and stop():
                 raise InterruptedError
-            take(mod_id, api_get(f"/mod/{mod_id}/versions?filter[version]={urllib.parse.quote(ver, safe='')}", timeout=20, tries=3))
+            try:
+                take(mod_id, api_get(f"/mod/{mod_id}/versions?filter[version]={urllib.parse.quote(ver, safe='')}", timeout=20, tries=3))
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise  # 404: removed since, but still in the Forge's cached list. Go on with the others
     return found
 
 

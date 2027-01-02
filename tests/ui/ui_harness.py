@@ -1276,6 +1276,10 @@ for b in w.dep_popup.findChildren(QPushButton):
 pump(0.5)
 # Fika Server is still missing (the Install click above only queued a download, nothing was fetched), so the pill stays 'Needs 1'
 check("it can be ignored again (toggle works both ways)", load_config().get("ignored_deps") == [FIKA["link"]] and [i["dep"]["title"] for i in w.dep_issues[T0]["ignored"]] == ["Project Fika"] and "Needs 1" in name_cell_pills(T0), (w.dep_issues[T0], name_cell_pills(T0)))
+for m_ in w.all_installed_mods:  # as if the earlier audits had saved nothing
+    meta_ = load_mod_meta(m_["staged_path"])
+    if meta_ and meta_.pop("forge", None):
+        save_mod_meta(m_["staged_path"], meta_)
 REFUSE.add(P0_ID)  # the Forge rate-limits the app
 DIALOGS.clear()
 w.audit_installed_dependencies()
@@ -2495,6 +2499,9 @@ check("A: the dependency index sees A's mod (and remembers it for a moment)", ch
 w.dep_issues = {"Mod Only A": {"missing": [], "disabled": [], "ignored": []}}  # an audit result of A
 PLOG.unlink(missing_ok=True)
 DIALOGS.clear()
+asked_needs = []
+w.needs_timer = mw.QTimer(w)
+w.needs_timer.timeout.connect(lambda: (w.needs_timer.stop(), asked_needs.append(paths.STAGED_CLIENT)))
 INPUT[:] = [("  Install B ", True), str(SPT_B)]
 ANSWER["question"] = QMessageBox.Yes
 w.act_profile_new.trigger()
@@ -2509,6 +2516,8 @@ check("B: the Installed tab shows only B's mod, and A's update does not follow",
 check("B: SPT version everywhere (sidebar, Browse label)", w.installed_spt_ver == "SPT 5.0.0" and w.lbl_profile_spt.text() == "SPT 5.0.0" and w.combo_version.itemText(0) == "My SPT (5.0.0)", (w.installed_spt_ver, w.lbl_profile_spt.text()))
 idle()
 check("B: Browse lists what the Forge has for 5.0.0, not A's", w.forge_ids == {7001} and shown() == ["Five Only Mod"], (w.forge_ids, shown()))
+check("B: what its mods need is asked within seconds", wait_for(lambda: asked_needs, 6) and asked_needs == [SPT_B / ".staged/client"], asked_needs)
+w.needs_timer = None
 check("B: A's mod is not found by the dependency check (its cached index is dropped), and A's audit result is gone", check_dep_status("Mod Only A", MA["link"])[0] == "MISSING" and check_dep_status("Mod Only B", MB["link"])[0] == "ENABLED" and w.dep_issues == {}, (check_dep_status("Mod Only A", MA["link"]), w.dep_issues))
 check("B: no presets of A, no ignored dependencies of A", w.list_presets.count() == 0 and depissues.ignored_deps() == set() and w.dep_issues == {}, (w.list_presets.count(), depissues.ignored_deps()))
 check("B: its presets go to their own folder under presets/profiles/", CFGM.presets_dir() != paths.PRESETS_DIR and CFGM.presets_dir().parent == paths.PRESETS_DIR / "profiles")
@@ -4277,12 +4286,29 @@ kept28 = dict(H28._memory)
 H28._memory.clear()
 w.show_pause()
 check("pause: nothing is shown without one", w.lbl_pause.isHidden(), w.lbl_pause.text())
-H28._waits[threading.get_ident()] = (time.time() + 25, False)
-check("pause: a short wait counts down in the sidebar by itself", wait_for(lambda: "to stay under the Forge's limit" in w.lbl_pause.text(), 5) and not w.lbl_pause.isHidden(), w.lbl_pause.text())
+H28._waits[threading.get_ident()] = (time.time() + 25, time.time() - 3)
+check("pause: waiting longer than usual shows in the sidebar by itself", wait_for(lambda: "to stay under the Forge's limit" in w.lbl_pause.text(), 5) and not w.lbl_pause.isHidden(), w.lbl_pause.text())
 shot(w, "pause")
 H28._waits.clear()
 check("pause: and goes away", wait_for(lambda: w.lbl_pause.isHidden(), 5), w.lbl_pause.text())
 H28._memory.update(kept28)
+
+stage_mod({"title": "AudOne", "link": "https://sp-mod.com/mod/2801/a"}, "1.0.0", folder="AudOne")
+stage_mod({"title": "AudTwo", "link": "https://sp-mod.com/mod/2802/b"}, "1.0.0", folder="AudTwo")
+w.load_installed_mods()
+real28, installed_tab.fetch_dependencies_of = installed_tab.fetch_dependencies_of, lambda pairs, spt, **k: {p: [] for p in pairs if p[0] == 2801}
+DIALOGS.clear()
+w.installed_spt_ver = "SPT 4.1.6"
+w.audit_installed_dependencies()
+pump(0.3)
+said28 = next((d["text"] for d in DIALOGS if d["title"] == "Dependencies Saved"), "")
+check("audit: what it learned is saved", load_mod_meta(paths.STAGED_CLIENT / "AudOne").get("forge", {}).get("dependencies") == [])
+check("audit: says which mods have nothing saved", "AudTwo" in said28 and "AudOne" not in said28, DIALOGS)
+installed_tab.fetch_dependencies_of = real28
+DIALOGS.clear()
+reset_sandbox()
+paths.ensure_dirs()
+w.load_installed_mods()
 
 # ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")

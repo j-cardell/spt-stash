@@ -576,6 +576,8 @@ class TestSPTModManagerCore(unittest.TestCase):
             if path.startswith("/mods?"):
                 ids = [int(i) for i in re.search(r"filter\[id\]=([\d,]+)", path).group(1).split(",")]
                 return [{"id": i, "versions": [{"id": i * 10, "version": "2.0.0", "link": dl.format(i, "2.0.0"), "content_length": 5, "builds": two if i == 1 else []}]} for i in ids if i != 3]
+            if "filter[version]=9.9.9" in path:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
             if "filter[version]=1.0.0" in path:
                 return [{"id": 77, "version": "1.0.0", "link": dl.format(2, "1.0.0"), "content_length": None}]
             if path.endswith("/versions/404/file-tree"):
@@ -583,9 +585,9 @@ class TestSPTModManagerCore(unittest.TestCase):
             return {"files": ["a/b.dll"]}
 
         with tempfile.TemporaryDirectory() as d, mock.patch.object(F, "api_get", api), mock.patch.object(paths, "CACHE_DIR", Path(d)):
-            got = F.find_releases([(1, "2.0.0"), (2, "1.0.0"), (3, "2.0.0")], "4.1.6")
+            got = F.find_releases([(1, "2.0.0"), (4, "9.9.9"), (2, "1.0.0"), (3, "2.0.0")], "4.1.6")
             self.assertEqual(got, {(1, "2.0.0"): {"id": 10, "link": two[1]["link"], "size": 5}, (2, "1.0.0"): {"id": 77, "link": dl.format(2, "1.0.0"), "size": 0}})
-            self.assertEqual(len(asked), 2)
+            self.assertEqual(len(asked), 3)
             asked.clear()
             F.find_releases([(i, "2.0.0") for i in range(10, 110)], "4.1.6")
             self.assertEqual(len(asked), 2)  # 100 mods
@@ -1020,8 +1022,8 @@ class TestSPTModManagerCore(unittest.TestCase):
                 if i % 70 == 0 and not broken_cache:
                     http._memory.clear()  # the app was started again: what it sent before still counts
             busiest = max(sum(t <= x < t + 60 for x in sent) for t in sent)
-            self.assertEqual(busiest, http.PER_MINUTE)
-            self.assertLess(http.PER_MINUTE, 50)
+            self.assertLessEqual(busiest, 20)
+            self.assertGreaterEqual(min(b - a for a, b in zip(sent, sent[1:])), 3)  # no bursts
             n = len(sent)
             before = now[0]
             for _ in range(200):
@@ -1050,7 +1052,7 @@ class TestSPTModManagerCore(unittest.TestCase):
 
         from spt_stash.catalog import http
 
-        for code, body, says in ((429, b'{"code": "RATE_LIMITED"}', "The Forge asked us to wait about 60 minutes."),
+        for code, body, says in ((429, b'{"code": "RATE_LIMITED", "message": "Too <b>many</b> requests."}', 'The Forge asked us to wait about 60 minutes. It said: "Too b many /b requests."'),
                                  (403, b'{"code": "API_BANNED"}', "The Forge banned your network")):
             self._own_request_log()
 
@@ -1064,6 +1066,7 @@ class TestSPTModManagerCore(unittest.TestCase):
                 http._memory.clear()
             self.assertTrue(str(got.exception).startswith(says), str(got.exception))
             self.assertEqual(len(sent), 1)
+            self.assertEqual(json.loads((paths.CACHE_DIR / "forge_requests.json").read_text())["block"]["last_300s"], 1)
             now[0] += 3601
             with self.assertRaises(http.ForgeBusy):
                 http.urlopen_retry("https://sp-mod.com/api/v0/mods")
@@ -1097,13 +1100,17 @@ class TestSPTModManagerCore(unittest.TestCase):
             tick(s)
 
         with mock.patch.object(http.time, "sleep", sleep):
-            for _ in range(http.PER_MINUTE):
+            for _ in range(5):
                 http.urlopen_with_certs(url)
-            self.assertEqual((http.pause_note(), notes), ("", []))
-            http.urlopen_with_certs(url)
-        self.assertRegex(notes[0], r"^Waiting \d+s to stay under the Forge's limit$")
+            self.assertEqual(set(notes), {""})  # the usual seconds in between
+            notes.clear()
+            with mock.patch.object(http, "PER_MINUTE", 2):
+                http.urlopen_with_certs(url)
+        self.assertEqual(notes[-1], "Going slowly to stay under the Forge's limit")
         self.assertEqual(http.pause_note(), "")  # gone once it goes on
-        with mock.patch.object(http, "PER_DAY", 41):
+        with http._waiting(now[0] + 20):
+            self.assertEqual(http.pause_note(), "The Forge asked us to wait 20s")
+        with mock.patch.object(http, "PER_DAY", 6):
             self.assertEqual(http.pause_note(), "Paused to stay under the Forge's daily limit. Back in about 24 hours")
         http._pause(url, 3600)
         self.assertEqual(http.pause_note(), "The Forge asked us to pause. Back in about 60 minutes")
@@ -1117,7 +1124,7 @@ class TestSPTModManagerCore(unittest.TestCase):
 
         log = self._own_request_log()
         code = ("import sys; from pathlib import Path; from spt_stash import paths; from spt_stash.catalog import http; "
-                "paths.CACHE_DIR = Path(sys.argv[1]); http._urlopen = lambda *a: None; "
+                "paths.CACHE_DIR = Path(sys.argv[1]); http.PER_MINUTE = 6000; http._urlopen = lambda *a: None; "
                 "[http.urlopen_with_certs('https://sp-mod.com/api/v0/mods') for _ in range(15)]")
         root = Path(__file__).resolve().parent.parent
         copies = [subprocess.Popen([sys.executable, "-c", code, str(log.parent)], cwd=root) for _ in range(2)]

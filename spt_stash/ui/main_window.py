@@ -261,6 +261,7 @@ class SPTModManagerWindow(QMainWindow):
         sidebar_layout.addWidget(self.activity)
         self.lbl_pause = QLabel("")  # why the Forge isn't being asked anything right now
         self.lbl_pause.setWordWrap(True)
+        self.lbl_pause.setTextFormat(Qt.PlainText)
         self.lbl_pause.setContentsMargins(6, 0, 6, 8)
         self.lbl_pause.setStyleSheet(f"color: {WARNING}; font-size: 11px; background: transparent;")
         self.lbl_pause.hide()
@@ -732,6 +733,8 @@ class SPTModManagerWindow(QMainWindow):
         self.load_presets_list()
         self._refresh_profile_ui()
         self.check_server_status()
+        if getattr(self, "needs_timer", None):
+            self.needs_timer.start(3000)  # this profile's mods may not have been asked about yet
 
     def switch_profile(self, name):
         """Make `name` the active profile. Returns whether it is now active; says why if not."""
@@ -974,8 +977,7 @@ def main():
     app.setStyleSheet(get_app_stylesheet())
     window = SPTModManagerWindow()
     window.show()
-    needs_timer = QTimer(window)  # asks the Forge only while something in the stash is still unknown
-    needs_timer.timeout.connect(lambda: installed_tab.remember_needs(window))
-    needs_timer.start(5 * 60 * 1000)
-    QTimer.singleShot(20000, lambda: installed_tab.remember_needs(window))
+    window.needs_timer = QTimer(window)  # asks the Forge only while something in the stash is still unknown
+    window.needs_timer.timeout.connect(lambda: (window.needs_timer.start(5 * 60 * 1000), installed_tab.remember_needs(window)))
+    window.needs_timer.start(20000)
     sys.exit(app.exec())

@@ -1724,6 +1724,8 @@ def audit_installed_dependencies(self):
             mod_id = mod_id_from_link(matched["link"])
             newest[mod["name"]] = (mod_id, matched["version"])
             wanted[mod["name"]] = (mod_id, meta.get("version") or matched["version"])
+        elif mod_id_from_link(meta.get("link")) is not None and meta.get("version"):  # not in the saved list, e.g. made for another SPT
+            wanted[mod["name"]] = newest[mod["name"]] = (mod_id_from_link(meta["link"]), meta["version"])
 
     known, mine = spt_versions(), forge_version(getattr(self, "installed_spt_ver", None))
     spt = mine if mine in known or not known else known[0]  # which mods are needed is the same whatever the version
@@ -1754,6 +1756,12 @@ def audit_installed_dependencies(self):
         ask(wanted.values())
     if spt and not unanswered:
         ask(newest[n] for n in wanted if wanted[n] not in found and newest[n] != wanted[n])  # installed from elsewhere
+    unknown = unknown_needs()
+    answers = {k: found[k] for k in unknown if k in found}
+    for n, key in wanted.items():
+        if key in unknown and key not in answers and newest[n] in found:
+            answers[key] = found[newest[n]]
+    save_needs(unknown, answers)
     canceled = progress.wasCanceled()
     progress.setValue(len(wanted))
     progress.close()
@@ -1784,6 +1792,17 @@ def audit_installed_dependencies(self):
     self.load_installed_mods()  # draws a "Needs N" pill beside each mod with a problem
     needing = [n for n, e in self.dep_issues.items() if active_count(e)]
     note = f" ({len(failed)} mod(s) could not be checked)" if failed else ""
+    unsaved = [m["name"] for m in self.all_installed_mods if saved_dependencies(load_mod_meta(m["staged_path"])) is None]
+    if unsaved:
+        QMessageBox.information(
+            self,
+            "Dependencies Saved",
+            f"What they need is saved for <b>{len(self.all_installed_mods) - len(unsaved)} of {len(self.all_installed_mods)}</b> mods, "
+            f"so it is still known once the Forge is gone.<br><br>Not for: {_name_list(unsaved)}. "
+            + ("The Forge didn't answer. Try again later." if unanswered or not spt else "The Forge doesn't know these, or not this version."),
+        )
+    else:
+        note += " What they need is saved for all of them."
     if not needing:
         if hasattr(self, "toast"):
             self.toast.success(f"All dependencies satisfied!{note}")
