@@ -674,6 +674,7 @@ class SPTModManagerWindow(QMainWindow):
         if (
             any(getattr(self, t, None) is not None and getattr(self, t).isRunning() for t in threads)
             or getattr(self, "dep_queue", None)
+            or getattr(self, "installing", None)
             or getattr(self, "target_mod_after_deps", None)
             or getattr(self, "_launch_pending", False)
         ):
@@ -703,6 +704,7 @@ class SPTModManagerWindow(QMainWindow):
         dependencies._index_cache = (0.0, {})  # the 'installed by Forge id' index belongs to the previous install
         self._drop_forge_lookups()
         self.dep_issues = {}
+        self.picked = {}
         self.selected_mod_keys = set()  # ticked rows are matched by name: the other install's same-named mods must not look ticked
         self.current_selected_installed_mod = None
         self.current_selected_preset = None

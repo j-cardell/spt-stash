@@ -15,7 +15,7 @@ from ..catalog.http import urlopen_retry
 from ..catalog.matching import find_best_catalog_match_global, find_exact_catalog_match
 from ..paths import DOWNLOADS_CACHE_DIR
 from ..system.procenv import external_env
-from .links import create_relative_symlink
+from .links import create_relative_symlink, held_game_files, install_game_root_files
 from .metadata import load_mod_meta, save_mod_meta
 from .shipped import build_manifest, file_hash, is_bookkeeping, read_manifest, write_manifest
 from .versions import detect_version
@@ -39,35 +39,6 @@ def normalize_windows_paths(root):
         shutil.move(str(p), str(dest))
         fixed += 1
     return fixed
-
-
-# Archive folders (relative to the game root) whose files belong in the game folder, not in the mod stash.
-GAME_ROOT_DIRS = ("EscapeFromTarkov_Data", "BepInEx/patchers")
-
-
-def install_game_root_files(extract_dir, game_root):
-    """Copy files an archive ships for the game folder (e.g. EscapeFromTarkov_Data/Managed/*.dll).
-
-    Dynamic Maps needs Unity.VectorGraphics.dll there. Existing files are never overwritten, and nothing
-    outside GAME_ROOT_DIRS is touched. shortcut: these files aren't tracked per mod, so deleting a mod leaves
-    them behind, add a manifest in .meta.json if that ever matters.
-    Returns the relative paths added.
-    """
-    extract_dir, game_root = Path(extract_dir).resolve(), Path(game_root).resolve()
-    added = []
-    for sub in GAME_ROOT_DIRS:
-        src_root = extract_dir / sub
-        if not src_root.is_dir():
-            continue
-        for src in sorted(p for p in src_root.rglob("*") if p.is_file()):
-            rel = src.relative_to(extract_dir)
-            dest = (game_root / rel).resolve()
-            if game_root not in dest.parents or dest.exists():
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-            added.append(rel.as_posix())
-    return added
 
 
 _CODE_SUFFIXES = (".dll", ".exe", ".so", ".pdb", ".deps.json", ".runtimeconfig.json")
@@ -155,13 +126,21 @@ def swap_in_staged(item, target_staged):
 class ModInstallerThread(QThread):
     finished = Signal(bool, str)
 
-    def __init__(self, archive_path, mod_info=None, excluded_files=None, track_updates=True):
+    def __init__(self, archive_path, mod_info=None, excluded_files=None, track_updates=True, enable=True):
         super().__init__()
+        self.enable = enable  # False: only put it in the stash, turned off
         self.archive_path = Path(archive_path)
         self.mod_info = mod_info
         self.track_updates = track_updates  # False: keep this exact version, never look it up on the Forge
         self.excluded_files = set(excluded_files) if excluded_files else set()
         self._staged_parts = []
+        self._in_game = False  # whether any part of it is turned on
+
+    def _link(self, target_staged, live):
+        """Turn a part on, unless it is only being downloaded. One that was on already stays on."""
+        if self.enable or live.exists():
+            create_relative_symlink(target_staged, live)
+            self._in_game = True
 
     def _share_version_between_parts(self):
         """A client+server archive is one mod: give parts with no detectable version the version a sibling has."""
@@ -294,8 +273,6 @@ class ModInstallerThread(QThread):
             if user_mods_src:
                 self._stage_items(user_mods_src, paths.STAGED_SERVER, paths.SERVER_MODS_DIR, temp_extract=temp_extract)
 
-            install_game_root_files(temp_extract, paths.CLIENT_MODS_DIR.parent.parent)
-
             if not bepin_src and not user_mods_src:
                 top_items = [p for p in temp_extract.iterdir() if not p.name.startswith(".")]
                 for item in top_items:
@@ -306,8 +283,14 @@ class ModInstallerThread(QThread):
                     target_staged = target_staged_dir / item.name
                     swap_in_staged(item, target_staged)
 
-                    create_relative_symlink(target_staged, target_live_dir / item.name)
+                    self._link(target_staged, target_live_dir / item.name)
                     self._save_staged_metadata(target_staged)
+
+            if self._in_game or not self._staged_parts:
+                install_game_root_files(temp_extract, paths.CLIENT_MODS_DIR.parent.parent)
+            else:
+                for part in self._staged_parts:
+                    install_game_root_files(temp_extract, held_game_files(part))
 
             if not self.mod_info:
                 self._share_version_between_parts()
@@ -340,7 +323,7 @@ class ModInstallerThread(QThread):
             target_staged = staged_dir / item.name
             swap_in_staged(item, target_staged)
 
-            create_relative_symlink(target_staged, live_dir / item.name)
+            self._link(target_staged, live_dir / item.name)
             self._save_staged_metadata(target_staged)
 
 

@@ -7,6 +7,7 @@ from PySide6.QtCore import Property, QEasingCurve, QPointF, QPropertyAnimation, 
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QAbstractItemView,
     QComboBox,
     QGraphicsOpacityEffect,
     QLabel,
@@ -417,6 +418,7 @@ class ModItemDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
+        picking = option.widget is not None and option.widget.selectionMode() == QAbstractItemView.MultiSelection
         status, _ = check_dep_status(mod.get("title", ""), mod.get("link"))
 
         if status == "ENABLED":
@@ -441,12 +443,23 @@ class ModItemDelegate(QStyledItemDelegate):
         painter.setPen(QPen(border_color, 1.0))
         painter.drawRoundedRect(rect, 8, 8)
 
+        full = rect
+        if picking:
+            box = QRectF(rect.left() + 12, rect.center().y() - 8, 16, 16)
+            painter.setBrush(QBrush(QColor(ACCENT) if is_selected else Qt.NoBrush))
+            painter.setPen(QPen(QColor(ACCENT if is_selected else TEXT_MUTED), 1.2))
+            painter.drawRoundedRect(box, 4, 4)
+            if is_selected:
+                painter.setPen(QPen(QColor(BG), 2.0))
+                painter.drawPolyline([box.topLeft() + QPointF(4, 8), box.topLeft() + QPointF(7, 11), box.topLeft() + QPointF(12, 5)])
+            rect = rect.adjusted(26, 0, 0, 0)
+
         near = index.data(Qt.UserRole + 1)  # listed for another patch of this SPT line: said on a line of its own
         if near:
             painter.setFont(QFont("Ubuntu", 9, QFont.Bold))
             painter.setPen(QPen(QColor(WARNING)))
             painter.drawText(rect.adjusted(12, 50, -12, -6), Qt.AlignLeft | Qt.AlignVCenter, near)
-        full, rect = rect, rect.adjusted(0, 0, 0, -20 if near else 0)
+        rect = rect.adjusted(0, 0, 0, -20 if near else 0)
 
         font_title = QFont("Ubuntu", 11, QFont.Bold)
         painter.setFont(font_title)

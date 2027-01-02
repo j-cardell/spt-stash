@@ -7,6 +7,7 @@ import re
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ... import config, paths
-from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync
+from ...catalog.dependencies import check_dep_status, fetch_mod_dependencies_sync, fetch_needed_by
 from ...catalog.forgecompat import (
     compatible_mod_ids,
     compatible_releases,
@@ -137,6 +138,7 @@ def setup_browse_tab(self):
     no_match_layout.addStretch(1)
     self.no_match.hide()
     left_layout.addWidget(self.no_match)
+    left_layout.addWidget(_bulk_bar(self))
     splitter.addWidget(left_widget)
 
     right_widget = QWidget()
@@ -209,6 +211,187 @@ def setup_browse_tab(self):
     self.previous_choice = None  # the version to go back to when a first load is canceled
     self.set_installed_spt_ver(detect_installed_spt_version())
     self.fetch_remote_mods(force_refresh=False)
+
+
+def _bulk_bar(self):
+    """Under the list: pick several mods and download them in one go."""
+    self.picking, self.picked = False, {}  # picked: {link: mod}, kept while you search or filter
+    self.dep_bulk = False
+
+    def button(text, role, slot, tip=""):
+        b = QPushButton(text)
+        b.setProperty("role", role)
+        b.setProperty("size", "sm")
+        b.setToolTip(tip)
+        b.clicked.connect(slot)
+        return b
+
+    bar = QWidget()
+    rows = QVBoxLayout(bar)
+    rows.setContentsMargins(4, 8, 4, 0)
+    rows.setSpacing(8)
+    self.btn_pick = button("Select several", "ghost", lambda: _set_picking(self, not self.picking), "Pick mods to download together")
+    self.btn_pick_all = button("Select all", "ghost", lambda: _pick_all(self), "Every mod in the list that is marked for your SPT and not in your stash yet")
+    self.btn_pick_none = button("Clear", "ghost", lambda: _clear_picks(self))
+    self.lbl_picked = QLabel()
+    self.lbl_picked.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+    self.btn_pick_stash = button("Download only", "ghost", lambda: _bulk_download(self, False), "Put them in your stash, turned off")
+    self.btn_pick_enable = button("Download and enable", "success", lambda: _bulk_download(self, True), "Put them in your stash and turn them on")
+    self.btn_pick_stop = button("Stop", "danger", lambda: _bulk_stop(self), "Finish the current mod, then stop")
+    for widgets in ((self.btn_pick, self.btn_pick_all, self.btn_pick_none), (self.lbl_picked, self.btn_pick_stash, self.btn_pick_enable, self.btn_pick_stop)):
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for x in widgets:
+            row.addWidget(x, 1 if x is self.lbl_picked else 0)
+        if widgets[0] is self.btn_pick:
+            row.addStretch(1)
+        rows.addLayout(row)
+    _show_picks(self)
+    return bar
+
+
+def _set_picking(self, on):
+    """Clicks tick mods instead of opening them, and nothing is asked from the Forge while they do."""
+    self.picking = on
+    self.picked = {}
+    self.list_remote.blockSignals(True)
+    self.list_remote.clearSelection()
+    self.list_remote.setSelectionMode(QAbstractItemView.MultiSelection if on else QAbstractItemView.SingleSelection)
+    self.list_remote.blockSignals(False)
+    self.install_lookup = None
+    self.on_remote_mod_selected()
+    _show_picks(self)
+
+
+def _mark_picked(self):
+    """Tick the rows of what is picked, after either changed."""
+    self.list_remote.blockSignals(True)
+    for i in range(self.list_remote.count()):
+        item = self.list_remote.item(i)
+        item.setSelected(item.data(Qt.UserRole).get("link") in self.picked)
+    self.list_remote.blockSignals(False)
+    _show_picks(self)
+
+
+def _read_picks(self):
+    for i in range(self.list_remote.count()):
+        item = self.list_remote.item(i)
+        mod = item.data(Qt.UserRole)
+        if item.isSelected():
+            self.picked[mod["link"]] = mod
+        else:
+            self.picked.pop(mod["link"], None)
+    _show_picks(self)
+
+
+def _in_stash(mod):
+    return check_dep_status(mod.get("title", ""), mod.get("link"))[0] != "MISSING"
+
+
+def _pick_all(self):
+    self.picked.update({m["link"]: m for m in self.shown_mods if m["link"] not in self.shown_near and not _in_stash(m)})
+    _mark_picked(self)
+
+
+def _clear_picks(self):
+    self.picked = {}
+    _mark_picked(self)
+
+
+def _show_picks(self):
+    n, running = len(self.picked), self.dep_bulk
+    for x in (self.btn_pick_all, self.btn_pick_none, self.lbl_picked, self.btn_pick_stash, self.btn_pick_enable):
+        x.setVisible(self.picking)
+    self.btn_pick_stop.setVisible(running)
+    self.lbl_picked.setVisible(self.picking or running)
+    for x in (self.btn_pick_stash, self.btn_pick_enable):
+        x.setVisible(self.picking and not running)
+        x.setEnabled(bool(n) and not getattr(self, "installing", None))
+    self.btn_pick.setText("Done" if self.picking else "Select several")
+    self.lbl_picked.setText("Downloading..." if running else f"{n:,} selected")
+    if not self.picking:
+        return
+    self.detail_action_card.setVisible(False)
+    names = "".join(f"<div>{html.escape(m['title'])}</div>" for m in list(self.picked.values())[:200])
+    more = f"<div>and {n - 200:,} more</div>" if n > 200 else ""
+    self.web_detail.setHtml(
+        f"<div style='color:{TEXT}; font-weight:600;'>{n:,} selected</div><div style='color:{TEXT_MUTED};'>"
+        + (names + more if n else "Click the mods you want. Your selection stays while you search or filter.")
+        + "</div>"
+    )
+
+
+def _bulk_download(self, enable):
+    """Download every picked mod and what they need: one request about their dependencies, then one question, then the queue."""
+    if getattr(self, "installing", None):
+        self.toast.info("Another install is still running. Try again when it is done")
+        return
+    ver, mods, have, other = forge_version(getattr(self, "installed_spt_ver", None)), [], 0, 0
+    for mod in self.picked.values():
+        if _in_stash(mod):
+            have += 1
+        elif not ver or _spt_mismatch(self, mod):
+            other += 1
+        elif ver in (mod.get("spt_versions") or ()):
+            mods.append(dict(mod, resolved=True))  # its newest release fits: no need to ask the Forge which one does
+        else:
+            mods.append(mod)
+    skipped = []
+    if have:
+        skipped.append(f"{have} already in your stash")
+    if other:
+        skipped.append(f"{other} not marked for SPT {ver}" if ver else f"{other} because your SPT version is unknown")
+    skipped = f"Skipped: {', '.join(skipped)}." if skipped else ""
+    if not mods:
+        QMessageBox.information(self, "Nothing to Download", skipped)
+        return
+    _install_busy(self, "Checking dependencies...")
+    _show_picks(self)
+    self.show_download_progress("Checking what these mods need...")
+    pairs = [(mod_id_from_link(m["link"]), m.get("version")) for m in mods]
+    run_forge(self, lambda stop: fetch_needed_by(pairs, ver), lambda needed: _confirm_bulk(self, mods, needed, enable, skipped))
+
+
+def _confirm_bulk(self, mods, needed, enable, skipped):
+    self.hide_download_progress()
+    _install_idle(self)
+    picked = {mod_id_from_link(m["link"]) for m in mods}
+    needed = {i: d for i, d in (needed or {}).items() if i not in picked} if needed is not None else None
+    extra = [d for d in (needed or {}).values() if d["status"] == "MISSING"]
+    off = [d for d in (needed or {}).values() if d["status"] == "STAGED_DISABLED"] if enable else []
+
+    def names(deps):
+        return html.escape(", ".join(d["title"] for d in deps[:10])) + (f" and {len(deps) - 10} more" if len(deps) > 10 else "")
+
+    what = f"Download <b>{len(mods):,} mod{'s' if len(mods) != 1 else ''}</b> and turn them on?" if enable else (
+        f"Download <b>{len(mods):,} mod{'s' if len(mods) != 1 else ''}</b> to your stash? They stay off until you enable them.")
+    parts = [what]
+    if extra:
+        parts.append(f"They also need these, which are downloaded too: {names(extra)}.")
+    if off:
+        parts.append(f"They need these from your stash, which are turned on too: {names(off)}.")
+    if needed is None:
+        parts.append("The Forge didn't say what they need. Run Audit Dependencies afterwards.")
+    if skipped:
+        parts.append(skipped)
+    parts.append("They are downloaded one at a time, so the Forge doesn't block you. You can stop at any time.")
+    reply = QMessageBox.question(self, "Download Selected Mods?", "<br><br>".join(parts), QMessageBox.Yes | QMessageBox.No)
+    if reply != QMessageBox.Yes:
+        _show_picks(self)
+        return
+    for d in off:
+        staged = d["path"]
+        create_relative_symlink(staged, (paths.SERVER_MODS_DIR if staged.parent == paths.STAGED_SERVER else paths.CLIENT_MODS_DIR) / staged.name)
+    self.dep_bulk = True
+    self.start_dependency_queue_download(extra + mods, None, enable=enable)
+    _show_picks(self)
+
+
+def _bulk_stop(self):
+    self.dep_left = len(self.dep_queue)
+    self.dep_queue = []
+    self.btn_pick_stop.setVisible(False)
+    self.lbl_picked.setText("Stopping...")
 
 
 def set_installed_spt_ver(self, ver, refresh=True):
@@ -505,6 +688,8 @@ def filter_remote_mods(self):
 
     if filtered and self.list_remote.count() == len(filtered) and (filtered, near) == (self.shown_mods, self.shown_near):
         self.list_remote.viewport().update()  # same mods: only their installed state may differ
+        if self.picking:
+            _mark_picked(self)
         return
     self.shown_mods, self.shown_near = filtered, near
     selected = [i.data(Qt.UserRole) for i in self.list_remote.selectedItems()]
@@ -518,6 +703,10 @@ def filter_remote_mods(self):
         self.list_remote.addItem(item)
         if selected and mod.get("link") == selected[0].get("link"):
             kept = item
+    if self.picking:
+        self.list_remote.blockSignals(False)
+        _mark_picked(self)
+        return
     if kept:
         self.list_remote.setCurrentItem(kept)
         self.list_remote.scrollToItem(kept)
@@ -714,6 +903,9 @@ def _install_idle(self):
 
 
 def on_remote_mod_selected(self):
+    if self.picking:
+        _read_picks(self)
+        return
     self.install_lookup = None  # an Install click still waiting for the Forge belongs to the old selection
     items = self.list_remote.selectedItems()
     if not items:
@@ -941,7 +1133,7 @@ def execute_single_mod_download(self, mod):
     self.downloader_thread.start()
 
 
-def start_dependency_queue_download(self, missing_deps, target_mod):
+def start_dependency_queue_download(self, missing_deps, target_mod, enable=True):
     if getattr(self, "installing", None):
         self.toast.info("Another install is still running. Try again when it is done")
         return
@@ -966,11 +1158,14 @@ def start_dependency_queue_download(self, missing_deps, target_mod):
                     "download_url": dep["link"].replace("/mod/", "/mod/download/"),
                     "version": "latest",
                     "spt_version": "",
+                    **({k: dep[k] for k in ("download_url", "version", "resolved")} if dep.get("resolved") else {}),
                 }
             )
 
     self.dep_total = len(self.dep_queue)
     self.dep_failures = []
+    self.dep_enable = enable
+    self.dep_left = self.dep_streak = 0  # not tried because it was stopped; downloads that failed in a row
     self.target_mod_after_deps = target_mod
     self.process_next_dependency_in_queue()
 
@@ -985,18 +1180,28 @@ def process_next_dependency_in_queue(self):
             _install_idle(self)
             self.hide_download_progress()
             self.load_installed_mods()
-            failures = getattr(self, "dep_failures", [])
+            failures, left = getattr(self, "dep_failures", []), getattr(self, "dep_left", 0)
+            bulk, self.dep_bulk = self.dep_bulk, False
+            if bulk:  # what is left ticked is what still isn't in the stash
+                self.picked = {k: m for k, m in self.picked.items() if not _in_stash(m)}
+                _mark_picked(self)
             if failures:
-                done = self.dep_total - len(failures)
-                lines = "\n".join(f"- {t}: {why}" for t, why in failures)
+                done = self.dep_total - len(failures) - left
+                lines = "\n".join(f"- {t}: {why}" for t, why in failures[:15])
+                if len(failures) > 15:
+                    lines += f"\n- and {len(failures) - 15} more"
+                if left:
+                    lines += f"\n\n{left} more were not tried."
                 QMessageBox.warning(
                     self,
                     "Some downloads did not install",
                     f"{done} of {self.dep_total} installed. These did not, and the rest were not affected:\n\n{lines}",
                 )
                 self.dep_failures = []
+            elif left:
+                self.toast.info(f"Stopped. {self.dep_total - left} of {self.dep_total} downloaded")
             else:
-                self.toast.success("All downloads installed")
+                self.toast.success("All downloads installed" if getattr(self, "dep_enable", True) else "All downloads are in your stash, turned off")
         return
 
     dep_mod = self.dep_queue.pop(0)
@@ -1093,7 +1298,10 @@ def _queue_item_failed(self, dep_mod, message):
 
 def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
     self.hide_download_progress()
+    self.dep_streak = 0 if success else getattr(self, "dep_streak", 0) + 1
     if not success:
+        if self.dep_bulk and self.dep_streak == 3 and self.dep_queue:  # the Forge is down or has had enough of us
+            _bulk_stop(self)
         if _queue_item_failed(self, dep_mod, f"download failed ({message})"):
             return
         QMessageBox.critical(
@@ -1105,7 +1313,7 @@ def on_dependency_downloaded(self, success, message, archive_path, dep_mod):
     # Queued installs (dependencies, presets, updates) were already confirmed up front; no per-mod dialog.
     _install_busy(self, f"Installing: {dep_mod['title']}...")
     self.show_download_progress(f"({self.dep_total - len(self.dep_queue)}/{self.dep_total}) Installing {dep_mod['title']}...")
-    self.dep_installer = ModInstallerThread(archive_path, mod_info=dep_mod)
+    self.dep_installer = ModInstallerThread(archive_path, mod_info=dep_mod, enable=getattr(self, "dep_enable", True))
     self.dep_installer.finished.connect(lambda ok, msg: self.on_dependency_installed(ok, msg, archive_path, dep_mod))
     self.dep_installer.start()
 
@@ -1125,7 +1333,8 @@ def on_dependency_installed(self, success, message, archive_path, dep_mod=None):
         _install_idle(self)
         return
 
-    self.load_installed_mods()
+    if not self.dep_bulk:  # with many mods, once at the end is enough
+        self.load_installed_mods()
     QTimer.singleShot(1500, self.process_next_dependency_in_queue)  # space out requests to avoid 429s
 
 

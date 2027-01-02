@@ -19,6 +19,40 @@ def remove_path(p):
         shutil.rmtree(p)
 
 
+# Archive folders (relative to the game root) whose files belong in the game folder, not in the mod stash.
+GAME_ROOT_DIRS = ("EscapeFromTarkov_Data", "BepInEx/patchers")
+
+
+def install_game_root_files(extract_dir, game_root):
+    """Copy files an archive ships for the game folder (e.g. EscapeFromTarkov_Data/Managed/*.dll).
+
+    Dynamic Maps needs Unity.VectorGraphics.dll there. Existing files are never overwritten, and nothing
+    outside GAME_ROOT_DIRS is touched. shortcut: these files aren't tracked per mod, so deleting a mod leaves
+    them behind, add a manifest in .meta.json if that ever matters.
+    Returns the relative paths added.
+    """
+    extract_dir, game_root = Path(extract_dir).resolve(), Path(game_root).resolve()
+    added = []
+    for sub in GAME_ROOT_DIRS:
+        src_root = extract_dir / sub
+        if not src_root.is_dir():
+            continue
+        for src in sorted(p for p in src_root.rglob("*") if p.is_file()):
+            rel = src.relative_to(extract_dir)
+            dest = (game_root / rel).resolve()
+            if game_root not in dest.parents or dest.exists():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            added.append(rel.as_posix())
+    return added
+
+
+def held_game_files(staged_item):
+    """Where the game-folder files of a mod that was downloaded without turning it on wait until it is."""
+    return staged_item.parent / f".{staged_item.name}.gameroot"
+
+
 def create_relative_symlink(src_staged, dst_live):
     """Create dst_live → src_staged as a relative in-tree symlink (abs fallback)."""
     src = Path(src_staged).resolve()
@@ -31,6 +65,10 @@ def create_relative_symlink(src_staged, dst_live):
         os.symlink(rel_target, dst)
     except Exception:
         os.symlink(str(src), str(dst))
+    held = held_game_files(src)
+    if held.is_dir():
+        install_game_root_files(held, paths.CLIENT_MODS_DIR.parent.parent)
+        shutil.rmtree(held)
 
 
 def _purge_single(staged_item, live_link):
@@ -44,6 +82,7 @@ def _purge_single(staged_item, live_link):
     meta_p = staged_item.parent / f".{staged_item.name}.meta.json"
     if meta_p.exists():
         meta_p.unlink()
+    remove_path(held_game_files(staged_item))
 
 
 def purge_mod_files_and_symlinks(mod_data):

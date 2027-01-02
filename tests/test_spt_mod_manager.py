@@ -367,6 +367,65 @@ class TestSPTModManagerCore(unittest.TestCase):
             self.assertEqual(create_backslash_aliases(mod, "database/a.json"), 0)  # idempotent
             self.assertEqual(find_backslash_failures("Could not find file '/nope/x\\y.json'"), [])
 
+    def test_download_only_puts_nothing_in_the_game_until_it_is_enabled(self):
+        import zipfile
+
+        from spt_stash.staging.links import _purge_single, create_relative_symlink, held_game_files
+        from spt_stash.staging.workers import ModInstallerThread
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            game = root / "SPT"
+            patches = {"STAGED_CLIENT": root / "stash/client", "STAGED_SERVER": root / "stash/server", "CLIENT_MODS_DIR": game / "BepInEx/plugins",
+                       "SERVER_MODS_DIR": game / "SPT_Runtime/user/mods"}
+            for k, p in patches.items():
+                p.mkdir(parents=True)
+                patch = mock.patch.object(paths, k, p)
+                patch.start()
+                self.addCleanup(patch.stop)
+
+            def install(**kw):
+                z = root / "m.zip"
+                with zipfile.ZipFile(z, "w") as f:
+                    f.writestr("BepInEx/plugins/Mod/Mod.dll", b"MZ")
+                    f.writestr("BepInEx/patchers/ModPatch.dll", b"MZ")
+                done = []
+                t = ModInstallerThread(z, mod_info={"title": "Mod", "link": "https://sp-mod.com/mod/5/mod", "version": "1.0.0"}, **kw)
+                t.finished.connect(lambda ok, msg: done.append((ok, msg)))
+                t.run()
+                self.assertTrue(done[0][0], done)
+
+            staged, live, patcher = patches["STAGED_CLIENT"] / "Mod", patches["CLIENT_MODS_DIR"] / "Mod", game / "BepInEx/patchers/ModPatch.dll"
+            install(enable=False)
+            self.assertTrue((staged / "Mod.dll").exists())
+            self.assertFalse(live.is_symlink() or patcher.exists())  # a patcher runs even without its plugin
+            create_relative_symlink(staged, live)
+            self.assertTrue((live / "Mod.dll").exists() and patcher.exists())
+            self.assertFalse(held_game_files(staged).exists())
+            patcher.unlink()
+            install(enable=False)  # it was on: it stays on
+            self.assertTrue(live.is_symlink() and patcher.exists() and not held_game_files(staged).exists())
+            live.unlink()
+            install(enable=False)
+            self.assertTrue(held_game_files(staged).exists())
+            _purge_single(staged, live)
+            self.assertEqual(list(patches["STAGED_CLIENT"].iterdir()), [])
+
+    def test_everything_many_mods_need_in_one_request(self):
+        from spt_stash.catalog import dependencies as D
+
+        node = lambda i, v, deps=(): {"id": i, "name": f"Dep {i}", "slug": f"d{i}", "dependencies": list(deps),  # noqa: E731
+                                      "latest_compatible_version": v and {"version": v, "link": f"https://sp-mod.com/mod/download/{i}/d/{v}"}}
+        asked = []
+        answer = {"1:1.0.0": [node(7, "2.0.0", [node(8, "3.0.0")])], "2:1.0.0": [node(7, "2.0.0"), node(9, None)]}
+        with mock.patch.object(D, "api_get", lambda path, **k: asked.append(path) or answer), mock.patch.object(D, "check_dep_status", lambda *a: ("MISSING", None)):
+            got = D.fetch_needed_by([(1, "1.0.0"), (2, "1.0.0"), (3, "1,4:2")], "5.0.1")
+            self.assertEqual(len(asked), 1)
+            self.assertNotIn("4%3A2", asked[0])
+            self.assertEqual({i: (d.get("version"), d.get("resolved")) for i, d in got.items()}, {7: ("2.0.0", True), 8: ("3.0.0", True), 9: (None, None)})
+            D.fetch_needed_by([(i, "1.0.0") for i in range(1, 251)], "5.0.1")
+            self.assertEqual(len(asked), 4)
+
     def test_install_game_root_files(self):
         from spt_stash.staging.workers import install_game_root_files
 

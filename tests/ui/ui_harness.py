@@ -3921,6 +3921,158 @@ settled()
 FC.urlopen_retry = real41
 
 # ================================================================================================
+section("25. Browse: pick several mods and download them together")
+
+
+def bulk_mod(i, **kw):
+    return {"title": f"Bulk {i}", "link": f"https://sp-mod.com/mod/{i}/bulk-{i}", "download_url": f"https://sp-mod.com/mod/download/{i}/bulk-{i}/1.0.0", "creator": "Someone", "version": "1.0.0",
+            "spt_version": "SPT 4.1.6", "spt_versions": ["4.1.6"], "spt_all": ["4.1.6"], "category": "QoL", "downloads": 1, "date": f"2026-01-{i - 1000:02d}", "author_url": "", "description": "<p>x</p>", **kw}
+
+
+BULK = [bulk_mod(i) for i in range(1001, 1007)] + [bulk_mod(1007, spt_version="SPT 4.1.5", spt_versions=["4.1.5"], spt_all=["4.1.5"])]
+BULKREQ, BULKDL, BULKBAD = [], [], set()
+
+
+def bulk_api(url, **kw):
+    import urllib.parse
+
+    BULKREQ.append(url)
+    if "/mods/dependencies?" not in url:
+        raise OSError("not in this test")
+    if FORGE.get("nodeps"):
+        raise OSError("down")
+    asked_ = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))["mods"].split(",")
+    dep_ = {"id": 1099, "name": "Bulk Lib", "slug": "bulk-lib", "dependencies": [], "latest_compatible_version": {"version": "3.0.0", "link": "https://sp-mod.com/mod/download/1099/bulk-lib/3.0.0"}}
+    return FakeApi({"success": True, "data": {p: [dep_] if p.startswith("1001:") else [] for p in asked_}})
+
+
+def bulk_download(url, timeout=10, tries=1, on_wait=None, stop=None):
+    import zipfile as zf_
+
+    i = url.split("/download/")[1].split("/")[0]
+    BULKDL.append(int(i))
+    if int(i) in BULKBAD:
+        raise OSError("refused")
+    buf = io.BytesIO()
+    with zf_.ZipFile(buf, "w") as z_:
+        z_.writestr(f"SPT_Runtime/user/mods/Bulk{i}/a.dll" if i == "1002" else f"BepInEx/plugins/Bulk{i}/Bulk{i}.dll", b"MZ")
+    res = FakeDownload.__new__(FakeDownload)
+    res.url, res._b, res.headers = url, io.BytesIO(buf.getvalue()), {"Content-Disposition": f'attachment; filename="bulk{i}.zip"'}
+    return res
+
+
+def ticked():
+    return sorted(i.data(Qt.UserRole)["title"] for i in w.list_remote.selectedItems())
+
+
+def bulk_reset():
+    reset_sandbox()
+    paths.ensure_dirs()
+    DIALOGS.clear()
+    toasts.clear()
+    BULKREQ.clear()
+    BULKDL.clear()
+    BULKBAD.clear()
+    FC.clear_cache()
+    deps36._index_cache = (0.0, {})
+    w.load_installed_mods()
+    w.remote_mods, w.near_ids = list(BULK), {1007}
+    w.forge_ids = w.scope_ids = {1001, 1002, 1003, 1004, 1005, 1006}
+    w.first_load = False
+    w.filter_remote_mods()
+
+
+def bulk_wait():
+    return wait_for(lambda: not w.dep_bulk and not w.installing, 60)
+
+
+saved25 = (FC.urlopen_retry, SW.urlopen_retry, deps36.api_get, w.toast.success, w.toast.info)
+FC.urlopen_retry, SW.urlopen_retry, deps36.api_get = bulk_api, bulk_download, FC.api_get
+w.toast.success = w.toast.info = lambda m, *a, **k: toasts.append(m)
+w.__dict__.pop("start_dependency_queue_download", None)
+ANSWER["question"], ANSWER["seq"] = None, []
+w.installed_spt_ver = "SPT 4.1.6"
+w.combo_version.blockSignals(True)
+w.combo_version.setCurrentIndex(0)
+w.combo_version.blockSignals(False)
+go(2)
+w.browse_search.setText("")
+bulk_reset()
+check("several: the download buttons only show while selecting", w.btn_pick.isVisibleTo(w.tab_browse) and not w.btn_pick_stash.isVisibleTo(w.tab_browse))
+w.btn_pick.click()
+stage_mod(BULK[4], "1.0.0", folder="Bulk1005")  # already in the stash
+deps36._index_cache = (0.0, {})
+w.list_remote.item(5).setSelected(True)
+w.list_remote.item(4).setSelected(True)
+pump(0.6)
+check("several: clicks tick mods and ask the Forge nothing", len(ticked()) == 2 and not BULKREQ and w.lbl_picked.text() == "2 selected", (ticked(), BULKREQ))
+w.browse_search.setText("1003")
+pump(0.5)
+w.list_remote.item(0).setSelected(True)
+w.browse_search.setText("")
+pump(0.5)
+check("several: the selection stays while searching", w.lbl_picked.text() == "3 selected" and len(ticked()) == 3, (w.lbl_picked.text(), ticked()))
+w.btn_pick_none.click()
+w.btn_pick_all.click()
+check("several: Select all leaves out what is in the stash and what isn't marked for this SPT", ticked() == ["Bulk 1001", "Bulk 1002", "Bulk 1003", "Bulk 1004", "Bulk 1006"], ticked())
+shot(w, "browse_several")
+ANSWER["question"] = QMessageBox.No
+w.btn_pick_stash.click()
+check("several: it asks first", wait_for(lambda: DIALOGS, 10) and "5 mods" in DIALOGS[-1]["text"] and "Bulk Lib" in DIALOGS[-1]["text"], DIALOGS)
+pump(0.3)
+check("several: No downloads nothing and keeps the selection", not BULKDL and len(w.picked) == 5 and w.btn_pick_stash.isEnabled() and not w.installing, (BULKDL, len(w.picked), w.installing))
+ANSWER["question"] = None
+BULKREQ.clear()
+w.btn_pick_stash.click()
+wait_for(lambda: w.dep_bulk, 10)
+check("several: Stop shows and the profile can't be switched while it runs", w.btn_pick_stop.isVisibleTo(w.tab_browse) and not w.btn_pick_stash.isVisibleTo(w.tab_browse) and w._profile_switch_blocker() is not None)
+bulk_wait()
+live_ = lambda n: (paths.CLIENT_MODS_DIR / n).exists() or (paths.SERVER_MODS_DIR / n).exists()  # noqa: E731
+staged_ = lambda n: (paths.STAGED_CLIENT / n).exists() or (paths.STAGED_SERVER / n).exists()  # noqa: E731
+all25 = [f"Bulk{i}" for i in (1001, 1002, 1003, 1004, 1006, 1099)]
+check("several: Download only puts all of them and what they need in the stash, turned off", all(staged_(n) and not live_(n) for n in all25), [(n, staged_(n), live_(n)) for n in all25])
+check("several: one request to the API for all of them, and each file once", len(BULKREQ) == 1 and sorted(BULKDL) == [1001, 1002, 1003, 1004, 1006, 1099], (BULKREQ, BULKDL))
+check("several: nothing is left selected, and it says they are off", not w.picked and "turned off" in toasts[-1], (list(w.picked), toasts))
+
+bulk_reset()
+BULKBAD.add(1003)
+w.btn_pick_all.click()
+w.btn_pick_enable.click()
+wait_for(lambda: w.dep_bulk, 10)
+bulk_wait()
+check("several: Download and enable turns them on", all(live_(f"Bulk{i}") for i in (1001, 1002, 1004, 1005, 1006, 1099)))
+check("several: one that fails is named, the rest go on, and it stays selected", "Bulk 1003" in DIALOGS[-1]["text"] and "6 of 7" in DIALOGS[-1]["text"] and ticked() == ["Bulk 1003"], (DIALOGS[-1], ticked()))
+
+bulk_reset()
+BULKBAD.update(range(1001, 1100))
+FORGE["nodeps"] = True
+w.btn_pick_all.click()
+w.btn_pick_stash.click()
+wait_for(lambda: w.dep_bulk, 10)
+bulk_wait()
+check("several: without an answer about dependencies it says so", any("didn't say what they need" in d["text"] for d in DIALOGS), DIALOGS)
+check("several: three failed downloads in a row stop it", len(BULKDL) == 3 and "3 more were not tried" in DIALOGS[-1]["text"] and len(w.picked) == 6, (BULKDL, DIALOGS[-1]))
+
+bulk_reset()
+FORGE["nodeps"] = False
+w.btn_pick_all.click()
+w.btn_pick_stash.click()
+wait_for(lambda: BULKDL, 10)
+w.btn_pick_stop.click()
+bulk_wait()
+check("several: Stop ends it after the current mod", len(BULKDL) == 1 and "Stopped. 1 of 7" in toasts[-1], (BULKDL, toasts))
+w.btn_pick.click()
+check("several: Done goes back to opening one mod at a time", not w.btn_pick_stash.isVisibleTo(w.tab_browse) and not w.list_remote.selectedItems())
+w.list_remote.setCurrentRow(0)
+check("...and a click opens it again", w.detail_action_card.isVisibleTo(w.tab_browse))
+w.list_remote.clearSelection()
+FC.urlopen_retry, SW.urlopen_retry, deps36.api_get, w.toast.success, w.toast.info = saved25
+reset_sandbox()
+paths.ensure_dirs()
+core_dll.write_bytes(b"4.1.6-RELEASE+731d7a2.20260918\x00")
+w.load_installed_mods()
+
+# ================================================================================================
 section("20b. Closing the window with Forge requests in flight does not hang or abort")
 forge_fresh("ok")
 FORGE["ids"]["4.1.6"] = list(range(1, 101))  # 50 pages

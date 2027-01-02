@@ -52,6 +52,13 @@ Save, apply, export, and import loadouts. The detail view shows which mods in a 
 ### Browse the Forge
 Search sp-mod.com, filter by category and SPT version, and install with dependencies resolved for you.
 
+**Select several** lets you tick mods and download them together, with everything they need. Your selection stays while you search or filter.
+
+- **Download only** puts them in your stash, turned off. Nothing goes into the game until you enable them.
+- **Download and enable** also turns them on.
+
+Mods you already have and mods that aren't marked for your SPT version are skipped. They are downloaded one at a time, and you can stop at any point.
+
 ![Browse sp-mod.com Forge Catalog](docs/screenshots/browse_forge.png)
 
 ---
