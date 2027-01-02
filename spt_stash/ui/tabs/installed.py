@@ -303,21 +303,21 @@ def setup_installed_tab(self):
 
     bulk_layout.addStretch()
 
-    self.btn_bulk_update = QPushButton("Update Selected")
+    self.btn_bulk_update = QPushButton("Update")
     self.btn_bulk_update.setProperty("role", "success")
     self.btn_bulk_update.setProperty("size", "sm")
     self.btn_bulk_update.clicked.connect(lambda: self.update_selected_mods())
     self.btn_bulk_update.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_update)
 
-    self.btn_bulk_enable = QPushButton("Enable Selected")
+    self.btn_bulk_enable = QPushButton("Enable")
     self.btn_bulk_enable.setProperty("role", "success")
     self.btn_bulk_enable.setProperty("size", "sm")
     self.btn_bulk_enable.clicked.connect(lambda: self.bulk_enable_selected())
     self.btn_bulk_enable.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_enable)
 
-    self.btn_bulk_disable = QPushButton("Disable Selected")
+    self.btn_bulk_disable = QPushButton("Disable")
     self.btn_bulk_disable.setProperty("size", "sm")
     self.btn_bulk_disable.clicked.connect(lambda: self.bulk_disable_selected())
     self.btn_bulk_disable.setEnabled(False)
@@ -336,14 +336,14 @@ def setup_installed_tab(self):
     bulk_layout.addWidget(self.btn_bulk_files)
     self.missing_files = {}  # mod name -> files the Forge lists and the stash doesn't have
 
-    self.btn_bulk_export = QPushButton("Export Selected")
+    self.btn_bulk_export = QPushButton("Export Zips")
     self.btn_bulk_export.setProperty("size", "sm")
     self.btn_bulk_export.setToolTip("Save each mod as a .zip with its details, to keep or to install again without the Forge")
     self.btn_bulk_export.clicked.connect(lambda: export_selected(self))
     self.btn_bulk_export.setEnabled(False)
     bulk_layout.addWidget(self.btn_bulk_export)
 
-    self.btn_bulk_delete = QPushButton("Delete Selected")
+    self.btn_bulk_delete = QPushButton("Delete")
     self.btn_bulk_delete.setProperty("role", "danger")
     self.btn_bulk_delete.setProperty("size", "sm")
     self.btn_bulk_delete.clicked.connect(lambda: self.bulk_delete_selected())
@@ -768,7 +768,7 @@ def update_bulk_actions_bar(self):
 
     if hasattr(self, "btn_bulk_update"):
         n_upd = sum(1 for m in selected_mods if m["name"] in getattr(self, "update_info", {}))
-        self.btn_bulk_update.setText(f"Update Selected ({n_upd})" if n_upd else "Update Selected")
+        self.btn_bulk_update.setText(f"Update ({n_upd})" if n_upd else "Update")
         self.btn_bulk_update.setEnabled(n_upd > 0)
 
     if hasattr(self, "btn_bulk_enable"):
@@ -777,7 +777,7 @@ def update_bulk_actions_bar(self):
         self.btn_bulk_delete.setEnabled(cnt > 0)
         self.btn_bulk_files.setEnabled(cnt > 0 or getattr(self, "dep_bulk", False))
         exporting = getattr(self, "export_thread", None) is not None
-        self.btn_bulk_export.setText("Stop Export" if exporting else "Export Selected")
+        self.btn_bulk_export.setText("Stop Export" if exporting else "Export Zips")
         self.btn_bulk_export.setEnabled(exporting or cnt > 0)
 
 
