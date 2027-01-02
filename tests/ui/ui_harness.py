@@ -3743,7 +3743,7 @@ GATE["hold"] = 2
 w.fetch_remote_mods()
 check("#41 the very first load shows mods before it is done", wait_for(lambda: w.list_remote.count() == 2, 10), titles41())
 banner = plain(w.lbl_load.text())
-check("#41 ...says what it is doing and why it takes a while, with the Forge's own numbers", w.load_banner.isVisibleTo(w.tab_browse) and "Loading mods for SPT 4.1.6" in banner and "50 mods at a time" in banner and "100 requests a minute" in banner and "2 of 6 loaded" in banner, banner)
+check("#41 ...says what it is doing and why it takes a while, with the Forge's own numbers", w.load_banner.isVisibleTo(w.tab_browse) and "Loading mods for SPT 4.1.6" in banner and "50 mods at a time" in banner and "50 requests a minute" in banner and "2 of 6 loaded" in banner, banner)
 check("#41 ...and has no Cancel: there is no other list to go back to", not w.btn_cancel_load.isVisibleTo(w.load_banner))
 GATE["hold"] = None
 settled()

@@ -18,7 +18,7 @@ from .http import this_thread
 from .matching import _names, _targets, author_url, find_exact_catalog_match
 
 LIST_URL = f"{API}/mods?per_page=50&sort=-updated_at&include=versions,category"  # 50 is the most the Forge sends
-PAGE_DELAY = 1.0  # seconds between pages, so a long load leaves room for other requests (see http.PER_MINUTE)
+PAGE_DELAY = 2.0  # seconds between pages, so a long load leaves room for other requests (see http.PER_MINUTE)
 FULL_REFRESH_DAYS = 14  # background full re-fetch interval (catches deleted mods and refreshed counts)
 VERSIONS_TTL = 24 * 3600
 MAX_SEARCHES = 20  # names looked up on the Forge per run; the rest have their turn the next time
